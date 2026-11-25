@@ -6,7 +6,19 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ---
 
-## [Unreleased]
+## [v0.5.0] - 2026-11-25
+
+### 🧭 True north and georeferencing
+- **Solar compass**: the sun seen in the calibrated 360 photos gives the heading from its computed position, offline.
+  It is reported as unresolved when the sun is near the zenith or bright directions compete. On the test capture it
+  gave 76.5 ± 2.9 degrees, against a confirmed 77.
+- A solar or GPS heading bounds the search of the aerial imagery registration (`--offline` keeps the imagery lookup
+  off).
+- **GPS fixes are placed by time**: the sync is read from the project around the scan, records from before the
+  recording are dropped and a repeated position counts once. A short walk asks for review instead of setting north.
+- **Photos are geotagged only when the north is resolved.** `georeference` wrote GPS into the photos of the COLMAP
+  dataset in place even when the rotation was arbitrary or waiting for review. The report says why they were skipped
+  (`exif_skipped_reason`).
 
 ### 🎯 Photo alignment for the colours and the 3DGS export
 - **The fisheye photos are aligned and their rolling shutter is removed before the cloud is coloured and before the

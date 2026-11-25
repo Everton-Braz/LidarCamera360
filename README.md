@@ -4,7 +4,7 @@
 
 **Unified LiDAR-Inertial SLAM, 360° Camera Telemetry, Rig Calibration, and 3D Colorization Suite**
 
-[![Release](https://img.shields.io/badge/Release-v0.4.0-brightgreen.svg)](https://github.com/Everton-Braz/LidarCamera360/releases/tag/v0.4.0)
+[![Release](https://img.shields.io/badge/Release-v0.5.0-brightgreen.svg)](https://github.com/Everton-Braz/LidarCamera360/releases/tag/v0.5.0)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![C++17 MSVC](https://img.shields.io/badge/C%2B%2B-17%20MSVC-orange.svg)](https://visualstudio.microsoft.com/)
 [![Vulkan](https://img.shields.io/badge/GPU-Vulkan%20Compute-red.svg)](https://www.vulkan.org/)
@@ -33,21 +33,15 @@
 
 ---
 
-## 🆕 What's New in v0.4.0
+## 🆕 What's New in v0.5.0
 
-- **Rig profiles v2 and a New rig wizard**: one file describes the scanner and every camera, with model, intrinsics, mount and clock.
-- **Per-capture calibration**: time offset and mount are refined by photometric consistency and used only when held-out frames improve.
-- **Any camera model**: fisheye, pinhole and equirectangular, including phones and auxiliary cameras.
-- **Cleaner clouds**: time-gated colorization, `--remove-dynamic` people removal, and person masks that also find passers-by.
-- **Timelapse captures** work end to end.
-- **SLAM**: sturdier loop closure, gravity leveling for recordings that start while walking, and `--slam-dir` to import an existing SLAM.
-- **3DGS export**: upright images from upside-down cameras, bundle-adjusted poses, and optional RoMa v2 densification (`--densify roma`).
 - **Photo alignment**: the fisheye photos are aligned to the SfM tracks and the scan, and their rolling shutter is removed, before the cloud is coloured and before the 3DGS export.
 - **Dense photogrammetry (optional)**: a dense cloud, and a textured mesh of it, from whole fisheye photos with their rolling shutter removed, with a patched OpenMVS (bundled; needs an NVIDIA GPU and driver 580 or newer; [source and build](third_party/openmvs/README.md)), and exports for RealityScan and Metashape. Normal maps of the photos, when there are any, smooth the mesh.
-- **Project folder and `export`**: write PCD, LAZ/LAS, GeoJSON, GPS track and trajectory after the run.
-- **Trim and chunks** also cut the second lens file and auxiliary videos.
+- **True north from the sun**: a solar compass reads the heading from the 360 photos without the internet, and reports the north as unresolved when it cannot tell.
+- **Safer geotags**: photos get GPS only when the north is resolved.
+- **Short captures** get the lever arm refinement too.
 
-Details: [release notes](docs/releases/v0.4.0.md) and [CHANGELOG](CHANGELOG.md).
+Details: [release notes](docs/releases/v0.5.0.md) and [CHANGELOG](CHANGELOG.md).
 
 ---
 
@@ -187,9 +181,9 @@ python lidarcamera360.py
 
 ### Running the Standalone Windows Executable (No Python Required)
 
-Pre-compiled standalone packages and portable executables are available on [GitHub Releases](https://github.com/Everton-Braz/LidarCamera360/releases/tag/v0.4.0):
-- 📥 **Direct Portable Download:** [LidarCamera360_portable.exe (v0.4.0)](https://github.com/Everton-Braz/LidarCamera360/releases/download/v0.4.0/LidarCamera360_portable.exe)
-- 📦 **Folder bundle:** [LidarCamera360-v0.4.0-windows-x64.zip](https://github.com/Everton-Braz/LidarCamera360/releases/download/v0.4.0/LidarCamera360-v0.4.0-windows-x64.zip)
+Pre-compiled standalone packages and portable executables are available on [GitHub Releases](https://github.com/Everton-Braz/LidarCamera360/releases/tag/v0.5.0):
+- 📥 **Direct Portable Download:** [LidarCamera360_portable.exe (v0.5.0)](https://github.com/Everton-Braz/LidarCamera360/releases/download/v0.5.0/LidarCamera360_portable.exe)
+- 📦 **Folder bundle:** [LidarCamera360-v0.5.0-windows-x64.zip](https://github.com/Everton-Braz/LidarCamera360/releases/download/v0.5.0/LidarCamera360-v0.5.0-windows-x64.zip)
 
 From the folder bundle:
 
