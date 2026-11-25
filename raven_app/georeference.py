@@ -697,7 +697,12 @@ def georeference_colmap(
     output_dir: str | Path,
     geotag_images: bool = True,
 ) -> Dict[str, Any]:
-    """Transform COLMAP camera poses to UTM, reproject to WGS84, and export manifest and geotags."""
+    """Transform COLMAP camera poses to UTM, reproject to WGS84, and export manifest and geotags.
+
+    The photos are tagged in place, so they are left alone unless the north is resolved: a rotation
+    that is arbitrary or waiting for review would write wrong positions and headings into them.
+    """
+    north_resolved = transform_dict.get("north_status") == "resolved"
     base_dir = Path(colmap_dir)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -746,7 +751,7 @@ def georeference_colmap(
         geotagged_cameras.append(cam_rec)
 
         # Inject EXIF tags if piexif is available and images exist
-        if geotag_images and piexif is not None:
+        if geotag_images and north_resolved and piexif is not None:
             img_path = colmap_images_dir / f["name"]
             if img_path.is_file():
                 try:
@@ -791,6 +796,7 @@ def georeference_colmap(
         "cameras": geotagged_cameras,
         "images_geotagged_csv": str(out_csv),
         "exif_updated_count": exif_updated_count,
+        "exif_skipped_reason": "north_not_resolved" if geotag_images and not north_resolved else None,
     }
 
 

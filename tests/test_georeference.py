@@ -185,6 +185,36 @@ class GeoReferenceTests(unittest.TestCase):
             self.assertEqual(without_north["status"], "location_only")
             self.assertEqual(without_north["transform"]["north_status"], "unresolved")
 
+    def test_photos_are_tagged_only_when_north_is_resolved(self):
+        import piexif
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            colmap = root / "colmap"
+            (colmap / "sparse" / "0").mkdir(parents=True)
+            (colmap / "images" / "cam0").mkdir(parents=True)
+            (colmap / "sparse" / "0" / "images.txt").write_text(
+                "1 1 0 0 0 0 0 0 1 cam0/000001.jpg\n\n", encoding="utf-8")
+            photo = colmap / "images" / "cam0" / "000001.jpg"
+            Image.new("RGB", (8, 8)).save(photo)
+            before = photo.read_bytes()
+            transform = {
+                "rotation_matrix": np.eye(3).tolist(),
+                "translation_utm_m": [500000.0, 9590000.0, 0.0],
+                "target_horizontal_crs": "EPSG:32724",
+            }
+            for status in ("unresolved", "needs_review"):
+                res = georeference_colmap(colmap, {**transform, "north_status": status}, root / status)
+                self.assertEqual((res["cameras_count"], res["exif_updated_count"]), (1, 0))
+                self.assertEqual(res["exif_skipped_reason"], "north_not_resolved")
+                self.assertEqual(photo.read_bytes(), before)
+
+            res = georeference_colmap(colmap, {**transform, "north_status": "resolved"}, root / "resolved")
+            self.assertEqual(res["exif_updated_count"], 1)
+            self.assertIsNone(res["exif_skipped_reason"])
+            self.assertIn(piexif.GPSIFD.GPSLatitude, piexif.load(str(photo))["GPS"])
+
     def test_sync_recorded_with_the_scan_is_found(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

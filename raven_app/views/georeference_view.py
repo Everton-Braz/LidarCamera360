@@ -305,7 +305,7 @@ class GeoreferenceView(QWidget):
         self.export_cloud_check.setChecked(True)
         opt_layout.addWidget(self.export_cloud_check, 3, 0, 1, 3)
 
-        self.export_colmap_check = CheckBox(tr("Georeference COLMAP dataset (reproject cameras, export CSV and embed EXIF GPS)"))
+        self.export_colmap_check = CheckBox(tr("Georeference COLMAP dataset (reproject cameras, export CSV and embed EXIF GPS once north is resolved)"))
         self.export_colmap_check.setChecked(True)
         opt_layout.addWidget(self.export_colmap_check, 4, 0, 1, 3)
 
@@ -804,8 +804,8 @@ class GeoreferenceView(QWidget):
         elif status == "location_only":
             InfoBar.warning(
                 title=tr("North could not be determined"),
-                content=tr("The scan is placed at its GPS location, but its rotation is arbitrary. Enter a street "
-                           "bearing or set the yaw by hand."),
+                content=tr("The scan is placed at its GPS location, but its rotation is arbitrary and the photos "
+                           "were not geotagged. Enter a street bearing or set the yaw by hand."),
                 duration=-1,
                 parent=self,
             )

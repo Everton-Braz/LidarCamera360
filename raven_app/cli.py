@@ -215,7 +215,7 @@ def parse(argv=None):
     geo.add_argument('--ortho-gsd', type=float, default=0.05, help='Orthophoto GSD resolution in meters/pixel (default: 0.05)')
     geo.add_argument('--no-geojson', action='store_true', help='Skip exporting GeoJSON deliverables')
     geo.add_argument('--no-cloud', action='store_true', help='Skip point cloud georeferencing')
-    geo.add_argument('--no-colmap', action='store_true', help='Skip COLMAP dataset georeferencing and geotagging')
+    geo.add_argument('--no-colmap', action='store_true', help='Skip COLMAP dataset georeferencing and geotagging (photos are tagged in place, only when north is resolved)')
     info=sub.add_parser('inspect-bag',help='List bag topics without ROS')
     info.add_argument('--bag',type=Path,nargs='+',required=True)
     export=sub.add_parser('export-bag',help='Convert bags to native FLV2 input')
