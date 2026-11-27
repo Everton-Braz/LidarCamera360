@@ -1712,7 +1712,7 @@ def _aligned_trees(aligned, dataset_dir, masks_dir):
 
 def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=None, operator_radius=0.0,
                            photometric='off', photometric_params=None, time_window=DEFAULT_TIME_WINDOW_S,
-                           remove_dynamic=False, aligned=None):
+                           remove_dynamic=False, aligned=None, calib_json_path=None):
     """Executa a coloração de alta precisão projetando as poses alinhadas do SfM.
 
     With ``time_window`` > 0 each SfM view only colours (and occludes with) points
@@ -1748,6 +1748,8 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
     if al.get('frame_time_source') == 'insv_timelapse':
         from raven_app.timelapse_calibration import direct_poses, rejected_pose_overrides
         rig = dataset_dir / 'rig_calibration.json'
+        if not rig.is_file() and calib_json_path and Path(calib_json_path).is_file():
+            rig = Path(calib_json_path)
         rig = rig if rig.is_file() else None
         pose_overrides = rejected_pose_overrides(dataset_dir, al, images, rig)
         images, extra = _with_unregistered_views(dataset_dir, images)
@@ -2058,11 +2060,11 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
         cfg = json.load(f)
 
     active_alignment = {}
-    if (dataset_dir / 'sparse/0/images.bin').is_file():
+    if (calib_json_path.name in ('rig_calibration.json', 'calibracao_rigida_auto.json')
+            and (dataset_dir / 'sparse/0/images.bin').is_file()):
         active_alignment = current_alignment(dataset_dir, fps)
-        if (calib_json_path.name in ('rig_calibration.json', 'calibracao_rigida_auto.json')
-                and (cfg.get('calibration_version') != CALIBRATION_VERSION
-                     or cfg.get('timelapse_calibration_version') != active_alignment.get('timelapse_calibration_version'))):
+        if (cfg.get('calibration_version') != CALIBRATION_VERSION
+                or cfg.get('timelapse_calibration_version') != active_alignment.get('timelapse_calibration_version')):
             cfg = recalibrate_from_sfm(dataset_dir, fps)
 
     # Support both schema formats: calibracao_rigida (cam0_front_intrinsics/T_lidar_to_cam0_rigid_4x4) and rig_profile (Cam0/Cam1 with T_lidar_cam)

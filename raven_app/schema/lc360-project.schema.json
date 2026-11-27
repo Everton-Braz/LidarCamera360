@@ -42,9 +42,17 @@
       "required": ["cloud"],
       "properties": {
         "cloud": {"type": "string", "minLength": 1},
+        "dense_cloud": {"type": "string"},
+        "dense_photo_cloud": {"type": "string"},
+        "mesh": {"type": "string"},
+        "textured_mesh": {"type": "string"},
         "images": {"type": "string"},
+        "masks": {"type": "string"},
+        "sky_masks": {"type": "string"},
         "camera_poses": {"type": "string"},
         "trajectory": {"type": "string"},
+        "colmap": {"type": "string"},
+        "calibration": {"type": "string"},
         "gaussian_seed": {"type": "string"}
       },
       "additionalProperties": {"type": "string"}

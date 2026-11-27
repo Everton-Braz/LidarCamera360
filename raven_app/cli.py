@@ -331,6 +331,8 @@ def parse(argv=None):
                     help='Photo size of --densify openmvs: 1024, 1664, 2496 or 3328 px')
     wf.add_argument('--dense-mesh',choices=('glb','obj','ply'),default=None,
                     help='with --densify openmvs: also build a surface mesh. glb/obj: textured from the fisheye photos; ply: without texture')
+    wf.add_argument('--keep-dense-work',action='store_true',
+                    help='with --densify openmvs: keep prepared photos and .dmap files in dense_openmvs/work for future reuse')
     wf.add_argument('--slam-profile',choices=('timelapse','classic'),default='timelapse',
                     help='FAST-LIVO2 settings for Raven timelapse captures: timelapse = surface 0.06 m / map 0.20 m; '
                          'classic = 0.10 m / 0.60 m / 2 layers (the 27/09/2026 CASA 374 settings)')
@@ -384,12 +386,17 @@ def parse(argv=None):
     feedback.add_argument('--browser', action='store_true', help='Open pre-filled issue in default web browser')
     feedback.add_argument('--export-bundle', type=Path, default=None, help='Export diagnostic zip bundle to file')
 
-    # Dataset Trim (Temporal Cut)
-    exp = sub.add_parser('export', help='Export extra formats (PCD, LAZ/LAS, georeferenced, GPS, trajectory) from a project')
+    # Project export & workspace cleanup
+    exp = sub.add_parser('export', help='Export extra formats (.lc360 package, PCD, LAZ/LAS, dense, COLMAP, RealityScan, Metashape, georef, GPS, trajectory) from a project')
     exp.add_argument('--project', type=Path, required=True, help='Output folder of a workflow run (contains project.json)')
-    exp.add_argument('--formats', nargs='+', required=True, help='pcd laz las georef gps trajectory')
+    exp.add_argument('--formats', nargs='+', required=True,
+                     help='lc360 pcd laz las dense_laz dense_las dense_pcd colmap realityscan metashape georef gps trajectory')
     exp.add_argument('--dest', type=Path, default=None, help='Destination folder (default: <project>/exports)')
-    dense = sub.add_parser('dense', help='Dense photogrammetry (OpenMVS, fisheye photos, LiDAR-guided) of a 3DGS/COLMAP export')
+    clean = sub.add_parser('clean', help='Audit or prune intermediate processing caches from a workflow output folder while keeping core .lc360 assets')
+    clean.add_argument('--project', type=Path, required=True, help='Output folder of a workflow run')
+    clean.add_argument('--dry-run', action='store_true', help='Report what would be removed and disk space freed without deleting anything')
+    clean.add_argument('--keep-old-slam', action='store_true', help='Keep superseded SLAM folders alongside the active SLAM')
+    dense = sub.add_parser('dense', help='Dense photogrammetry (OpenMVS, fisheye + pinhole photos, LiDAR-guided) of a 3DGS/COLMAP export')
     dense.add_argument('--colmap', type=Path, required=True, help='The colmap_3dgs folder of a run')
     dense.add_argument('--output', type=Path, default=None, help='Default: <colmap>/dense_openmvs')
     dense.add_argument('--openmvs', type=Path, default=None, help='DensifyPointCloud of the fisheye build (default: Settings)')
@@ -397,7 +404,7 @@ def parse(argv=None):
     dense.add_argument('--mode', choices=('fused', 'photo'), default='fused',
                        help='fused: photo points plus LiDAR points where the photos have gaps; photo: photo points only')
     dense.add_argument('--mesh', choices=('glb', 'obj', 'ply'), default=None,
-                       help='Also build a surface mesh. glb/obj: textured from the fisheye photos; ply: without texture')
+                       help='Also build a surface mesh. glb/obj: textured from the photos; ply: without texture')
     dense.add_argument('--normals', type=Path, default=None,
                        help='Normal maps of the photos (as Spirula Studio writes them) that smooth the mesh; default: <colmap>/normals, if any')
     dense.add_argument('--no-normals', action='store_true', help='Do not smooth the mesh with normal maps')
@@ -406,7 +413,12 @@ def parse(argv=None):
                        help="Use the export's poses and lenses as they are; do not align the photos and remove their rolling shutter first")
     dense.add_argument('--run', type=Path, default=None,
                        help='Run folder with the feature tracks and the trajectory (default: the folder that holds --colmap)')
-    dense.add_argument('--keep-work', action='store_true', help='Keep the resampled photos and OpenMVS files')
+    dense.add_argument('--keep-work', action='store_true', help='Keep the resampled photos and OpenMVS depth maps (.dmap) for reuse')
+    dense.add_argument('--no-reuse-dmaps', action='store_true', help='Recompute OpenMVS depth maps even if matching cached .dmap files exist')
+    dense.add_argument('--export-sky-masks', action='store_true', help='Also export per-photo sky masks in original image coordinates under <output>/sky_masks')
+    dense.add_argument('--combine-sky-masks', action='store_true', help='Merge OpenMVS sky masks into <colmap>/masks for 3DGS/photogrammetry reuse')
+    dense.add_argument('--export-depths', action='store_true', help='Decode and export OpenMVS metric depth maps (16-bit mm PNG) under <output>/depths')
+    dense.add_argument('--export-normals', action='store_true', help='Decode and export OpenMVS camera-space normal maps (8-bit RGB PNG) under <output>/normals')
     photo = sub.add_parser('photogrammetry-export',
                            help='Export the fisheye photos, masks, poses and LiDAR for RealityScan or Metashape (optional, not bundled)')
     photo.add_argument('--program', choices=('realityscan', 'metashape'), required=True)
@@ -581,6 +593,15 @@ def run(a):
         from raven_app.project import export_from_project
         made = export_from_project(a.project, a.formats, a.dest)
         print(json.dumps(made, indent=2))
+        return 0
+    if a.command=='clean':
+        from raven_app.project import audit_workspace, cleanup_workspace
+        result = cleanup_workspace(
+            a.project, remove_superseded_slam=not a.keep_old_slam, dry_run=a.dry_run
+        )
+        if a.dry_run:
+            result['audit'] = audit_workspace(a.project)['totals_bytes']
+        print(json.dumps(result, indent=2))
         return 0
     if a.command=='georeference':
         from raven_app.georeference import run_georeference
@@ -907,10 +928,12 @@ def run(a):
             densify_preset=getattr(a, 'densify_preset', 'balanced'),
             dense_quality=getattr(a, 'dense_quality', 'balanced'),
             dense_mesh=getattr(a, 'dense_mesh', None),
+            keep_dense_work=getattr(a, 'keep_dense_work', False),
             photo_alignment=getattr(a, 'photo_alignment', True),
             slam_profile=getattr(a, 'slam_profile', 'timelapse'),
             slam_dir=getattr(a, 'slam_dir', None),
             profile=a.profile,
+            scanner=preset,
             time_window=a.time_window,
             remove_dynamic=a.remove_dynamic,
             rig_refine=a.rig_refine,
@@ -920,7 +943,10 @@ def run(a):
         from raven_app.openmvs_dense import densify_openmvs
         report = densify_openmvs(a.colmap.resolve(), a.openmvs or get_openmvs_bin(), out_dir=a.output, quality=a.quality,
                                  mode=a.mode, use_lidar=not a.no_lidar, mesh=a.mesh, refine=not a.no_refine,
-                                 run_dir=a.run, normals=False if a.no_normals else a.normals, keep_work=a.keep_work)
+                                 run_dir=a.run, normals=False if a.no_normals else a.normals, keep_work=a.keep_work,
+                                 reuse_dmaps=not a.no_reuse_dmaps, export_sky_masks=a.export_sky_masks,
+                                 combine_sky_into_masks=a.combine_sky_masks,
+                                 export_depths=a.export_depths, export_normals=a.export_normals)
         print(json.dumps(report, indent=2))
         return 0
     if a.command == 'photogrammetry-export':

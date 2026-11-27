@@ -1695,7 +1695,7 @@ def _sync_colmap_text_binary(sparse_dir: Path) -> None:
                 stream.write(struct.pack('<4d', *qvec))
                 stream.write(struct.pack('<3d', *tvec))
                 stream.write(struct.pack('<I', camera_id))
-                stream.write(name.encode('ascii') + b'\x00')
+                stream.write(name.encode('utf-8') + b'\x00')
                 stream.write(struct.pack('<Q', len(points2d)))
                 for x, y, point_id in points2d:
                     stream.write(struct.pack('<2dQ', x, y, point_id))
@@ -2556,6 +2556,48 @@ def _build_colmap_3dgs_dataset(dataset_dir, calib_path, fps, dt_sync, max_points
             except Exception as e:
                 print(f"  [!] Warning: Failed to inject {camera.camera_name} poses: {e}")
 
+    aux_alignment_report = None
+    if third_cameras and lidar_xyz is not None and len(lidar_xyz) > 1000 and (sfm_sparse / 'images.bin').is_file():
+        try:
+            from raven_app.openmvs_dense import read_colmap_text
+            from raven_app.photo_refine import refine_auxiliary_cameras
+            cams_cur, imgs_cur = read_colmap_text(sparse_out)
+            new_imgs, aux_alignment_report = refine_auxiliary_cameras(
+                cams_cur, imgs_cur, run_dir=dataset_dir, lidar_xyz=lidar_xyz)
+            if aux_alignment_report.get('status') == 'accepted':
+                by_name = {n: (cid, R, C) for n, cid, R, C in new_imgs}
+                existing_rows = [l.rstrip('\r\n') for l in (sparse_out / 'images.txt').read_text(encoding='utf-8').splitlines()]
+                out_lines = []
+                idx_line = 0
+                while idx_line < len(existing_rows):
+                    row = existing_rows[idx_line]
+                    stripped = row.strip()
+                    if not stripped or stripped.startswith('#'):
+                        out_lines.append(row)
+                        idx_line += 1
+                        continue
+                    parts = stripped.split(maxsplit=9)
+                    if len(parts) == 10 and parts[9] in by_name:
+                        cid, R_cw, C_w = by_name[parts[9]]
+                        t_cw = -R_cw @ C_w
+                        q_cw = Rot.from_matrix(R_cw).as_quat()
+                        out_lines.append(
+                            f"{parts[0]} {q_cw[3]:.17g} {q_cw[0]:.17g} {q_cw[1]:.17g} {q_cw[2]:.17g} "
+                            f"{t_cw[0]:.17g} {t_cw[1]:.17g} {t_cw[2]:.17g} {cid} {parts[9]}"
+                        )
+                    else:
+                        out_lines.append(row)
+                    if idx_line + 1 < len(existing_rows):
+                        out_lines.append(existing_rows[idx_line + 1])
+                        idx_line += 2
+                    else:
+                        out_lines.append('')
+                        idx_line += 1
+                (sparse_out / 'images.txt').write_text('\n'.join(out_lines) + '\n', encoding='utf-8')
+        except Exception as exc:
+            aux_alignment_report = {'status': 'failed', 'reason': str(exc)}
+            print(f"  [!] Auxiliary camera alignment warning: {exc}")
+
     _sync_colmap_text_binary(sparse_out)
     upright_lenses = make_colmap_export_upright(out_dir)
     from scripts.pipeline_auto_calibrator_and_colorizer import load_colmap_images
@@ -2575,6 +2617,8 @@ def _build_colmap_3dgs_dataset(dataset_dir, calib_path, fps, dt_sync, max_points
         'lidar_seed_percent': seed_percent,
         'upright_rotated_cameras': upright_lenses,
     }
+    if aux_alignment_report is not None:
+        report['auxiliary_alignment'] = aux_alignment_report
     if aligned is not None:
         report['photo_alignment'] = aligned.report
     if pose_adjustment is not None:
@@ -2842,6 +2886,124 @@ def validate_calibration_file(calib_path: Optional[Path], max_lever_arm_cm: floa
     return not calibration_gate_failures(calib_path, max_lever_arm_cm, reference_profile)
 
 
+def adapt_calibration_to_frames(calib_path: Optional[Path], output_dir: Path) -> Optional[Path]:
+    """Ensure ``calib_path`` matches the extracted frame resolution in ``output_dir/images``.
+
+    When a hardware profile (e.g. 3840x3840) is used as fallback for a capture recorded at a
+    different resolution (e.g. 2880x2880), writes ``output_dir/rig_profile_adapted.json`` using
+    exact SfM-fitted fisheye intrinsics from ``sparse/0/cameras.bin`` when available (at the
+    frame size), or proportional scaling of ``fx, fy, cx, cy, width, height`` otherwise.
+    Never modifies the source profile JSON.
+    """
+    if not calib_path or not Path(calib_path).is_file():
+        return calib_path
+    output_dir = Path(output_dir)
+    if not (output_dir / 'images').is_dir():
+        return Path(calib_path)
+    import copy
+    from raven_app.photometric_rig import _image_size, calibration_frame_mismatch
+    src_path = Path(calib_path)
+    try:
+        data = json.loads(src_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return src_path
+    adapted_out = output_dir / 'rig_profile_adapted.json'
+    if (src_path.resolve() == adapted_out.resolve()
+            and data.get('intrinsics_source') == 'scaled'
+            and (output_dir / 'sparse' / '0' / 'cameras.bin').is_file()
+            and data.get('adapted_from') and Path(data['adapted_from']).is_file()):
+        src_path = Path(data['adapted_from'])
+        try:
+            data = json.loads(src_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return adapted_out
+    if not calibration_frame_mismatch(data, output_dir):
+        return src_path
+
+    adapted = copy.deepcopy(data)
+    keys = ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2', 'k3', 'k4', 'sx1', 'sy1')
+    sources_used: List[str] = []
+    adapted_sizes: List[str] = []
+
+    sfm_cams: Dict[int, Dict[str, Any]] = {}
+    sfm_imgs: List[Dict[str, Any]] = []
+    cameras_bin = output_dir / 'sparse' / '0' / 'cameras.bin'
+    images_bin = output_dir / 'sparse' / '0' / 'images.bin'
+    if cameras_bin.is_file() and images_bin.is_file():
+        try:
+            from scripts.pipeline_auto_calibrator_and_colorizer import (
+                load_colmap_cameras,
+                load_colmap_images,
+            )
+            sfm_cams = load_colmap_cameras(cameras_bin)
+            sfm_imgs = load_colmap_images(images_bin)
+        except Exception:
+            sfm_cams, sfm_imgs = {}, []
+
+    def _mirror_body_camera(cam_name: str, w: int, h: int, intr_dict: Dict[str, Any]) -> None:
+        for body in adapted.get('bodies') or ():
+            if not isinstance(body, dict):
+                continue
+            for cam_entry in body.get('cameras') or ():
+                if isinstance(cam_entry, dict) and cam_entry.get('name') == cam_name:
+                    cam_entry['width'] = int(w)
+                    cam_entry['height'] = int(h)
+                    cam_entry['intrinsics'] = {k: float(intr_dict[k]) for k in keys if k in intr_dict}
+
+    for prefix, field, cam_name in (('cam0/', 'cam0_front_intrinsics', 'cam0'),
+                                    ('cam1/', 'cam1_rear_intrinsics', 'cam1')):
+        intr = adapted.get(field)
+        if not isinstance(intr, dict) or str(intr.get('camera_model', '')).upper() == 'EQUIRECTANGULAR':
+            continue
+        fw, fh = _image_size(output_dir, cam_name)
+        if not fw or not fh:
+            continue
+        cur_w = int(float(intr.get('width') or 0))
+        cur_h = int(float(intr.get('height') or 0))
+        if (cur_w, cur_h) == (fw, fh):
+            continue
+
+        matched_sfm = None
+        if sfm_cams and sfm_imgs:
+            cids = {im['cam_id'] for im in sfm_imgs if str(im.get('name', '')).replace('\\', '/').startswith(prefix)}
+            if len(cids) == 1:
+                cand = sfm_cams.get(next(iter(cids)))
+                if (cand and int(cand['width']) == fw and int(cand['height']) == fh
+                        and cand.get('model_id') == 10 and len(cand.get('params', ())) >= 12):
+                    matched_sfm = cand
+
+        if matched_sfm is not None:
+            new_intr = {k: float(v) for k, v in zip(keys, matched_sfm['params'][:12])}
+            new_intr['width'] = int(fw)
+            new_intr['height'] = int(fh)
+            new_intr['camera_model'] = str(intr.get('camera_model') or 'THIN_PRISM_FISHEYE')
+            adapted[field] = new_intr
+            _mirror_body_camera(cam_name, fw, fh, new_intr)
+            if 'sfm' not in sources_used:
+                sources_used.append('sfm')
+            adapted_sizes.append(f'{cam_name}:{fw}x{fh}')
+        elif cur_w > 0 and cur_h > 0:
+            sx, sy = fw / float(cur_w), fh / float(cur_h)
+            new_intr = dict(intr)
+            new_intr['fx'] = float(intr.get('fx', 0.0)) * sx
+            new_intr['cx'] = float(intr.get('cx', 0.0)) * sx
+            new_intr['fy'] = float(intr.get('fy', 0.0)) * sy
+            new_intr['cy'] = float(intr.get('cy', 0.0)) * sy
+            new_intr['width'] = int(fw)
+            new_intr['height'] = int(fh)
+            adapted[field] = new_intr
+            _mirror_body_camera(cam_name, fw, fh, new_intr)
+            if 'scaled' not in sources_used:
+                sources_used.append('scaled')
+            adapted_sizes.append(f'{cam_name}:{fw}x{fh}')
+
+    adapted['adapted_from'] = str(src_path)
+    adapted['intrinsics_source'] = '+'.join(sources_used) if sources_used else 'unchanged'
+    adapted_out.write_text(json.dumps(adapted, indent=2), encoding='utf-8')
+    print(f"[*] Adapted calibration {src_path.name} to {', '.join(adapted_sizes)} frames ({adapted['intrinsics_source']})")
+    return adapted_out
+
+
 def resolve_calibration_file(output_dir: Path, is_eagle: bool = False, calib_json: Optional[Path] = None,
                              profile: Optional[str] = None) -> Path:
     """Resolve the calibration to use: explicit file > plausible per-dataset calibration > hardware profile.
@@ -2854,7 +3016,7 @@ def resolve_calibration_file(output_dir: Path, is_eagle: bool = False, calib_jso
     if calib_json and Path(calib_json).is_file():
         reasons = calibration_gate_failures(calib_json, reference_profile=reference)
         if not reasons:
-            return Path(calib_json)
+            return adapt_calibration_to_frames(Path(calib_json), output_dir)
         print(f"[!] Ignoring calibration {Path(calib_json).name}: {'; '.join(reasons)}")
     for name in (PHOTOMETRIC_RIG_FILE, "rig_calibration.json", "calibracao_rigida_auto.json"):
         p = output_dir / name
@@ -2868,18 +3030,20 @@ def resolve_calibration_file(output_dir: Path, is_eagle: bool = False, calib_jso
                     mismatch = 'unreadable'
                 reasons = [mismatch] if mismatch else []
             if not reasons:
-                return p
+                return adapt_calibration_to_frames(p, output_dir)
             print(f"[!] Ignoring {name}: {'; '.join(reasons)}")
+    fallback: Path
     if reference is not None and reference.is_file():
-        return reference
-    if is_eagle and (resources() / "configs/rig_profile_eagle.json").is_file():
-        return resources() / "configs/rig_profile_eagle.json"
-    montagem1 = resources() / "configs/profiles/raven_x4_montagem_1.json"
-    if montagem1.is_file():
-        return montagem1
+        fallback = reference
+    elif is_eagle and (resources() / "configs/rig_profile_eagle.json").is_file():
+        fallback = resources() / "configs/rig_profile_eagle.json"
+    elif (resources() / "configs/profiles/raven_x4_montagem_1.json").is_file():
+        fallback = resources() / "configs/profiles/raven_x4_montagem_1.json"
     elif (resources() / "configs/rig_profile.json").is_file():
-        return resources() / "configs/rig_profile.json"
-    return resources() / "calibracao_rigida_raven_insta360.json"
+        fallback = resources() / "configs/rig_profile.json"
+    else:
+        fallback = resources() / "calibracao_rigida_raven_insta360.json"
+    return adapt_calibration_to_frames(fallback, output_dir)
 
 
 def prepare_fastlivo_config(
@@ -3071,10 +3235,12 @@ def execute_unified_workflow(
     densify_preset: str = 'balanced',
     dense_quality: str = 'balanced',
     dense_mesh: str | None = None,
+    keep_dense_work: bool = False,
     photo_alignment: bool = True,
     slam_profile: str = 'timelapse',
     slam_dir: Optional[Path] = None,
     profile: Optional[str] = None,
+    scanner: str = "",
     time_window: float = DEFAULT_TIME_WINDOW_S,
     rig_refine: str = DEFAULT_RIG_REFINE,
     remove_dynamic: bool = False,
@@ -3125,6 +3291,7 @@ def execute_unified_workflow(
             f"Selected bag '{bag_path.name}' contains no LiDAR point cloud topics (expected '{lidar_topic}').{hint}"
         )
 
+    orig_insv_path = insv_path
     if (trim_start > 0 or trim_end > 0 or trim_end_at > 0) and has_insv:
         from raven_app.dataset_trim import trim_dataset_synchronized
         print(f"[*] Trimming dataset before processing: start at {trim_start}s, "
@@ -3200,7 +3367,8 @@ def execute_unified_workflow(
         from raven_app.dataset_trim import cut_auxiliary_cameras
         third_cfgs = cut_auxiliary_cameras(
             third_cfgs, output_dir / 'trimmed_input', 'trimmed', trimmed['bag_start_sec'],
-            trimmed['bag_kept_sec'], trimmed['dt_sync'], trimmed['video_start_sec'])
+            trimmed['bag_kept_sec'], trimmed['dt_sync'], trimmed['video_start_sec'],
+            primary_video=orig_insv_path)
     if third_cfgs:
         from raven_app.third_camera import expand_auxiliary_camera_configs
         third_cfgs = expand_auxiliary_camera_configs(third_cfgs)
@@ -4030,6 +4198,7 @@ def execute_unified_workflow(
     sfm_done = False
     # SfM projection serves the 360 rig; bag cameras without one are colorized by their
     # calibrated rigid mount, which the per-image SfM poses (Sim3-aligned) cannot beat.
+    calib = adapt_calibration_to_frames(calib, output_dir)
     if method in ("sfm", "all") and sparse_bin.is_file() and alignment_valid and has_insv:
         try:
             aligned = aligned_photos()
@@ -4037,7 +4206,8 @@ def execute_unified_workflow(
                 output_dir, fps=fps, use_vulkan=use_vulkan,
                 masks_dir=active_masks_dir, operator_radius=operator_radius,
                 photometric=photometric, photometric_params=photometric_params,
-                time_window=time_window, remove_dynamic=remove_dynamic, aligned=aligned
+                time_window=time_window, remove_dynamic=remove_dynamic, aligned=aligned,
+                calib_json_path=calib,
             )
             sfm_done = True
         except Exception as e:
@@ -4047,6 +4217,8 @@ def execute_unified_workflow(
         if not alignment_valid or not validate_calibration_file(calib, reference_profile=reference_profile):
             calib = resolve_calibration_file(output_dir, is_eagle=is_eagle, calib_json=calib_json, profile=profile)
             print(f"[*] Direct Rigid colorization using resolved calibration: {calib}")
+        else:
+            calib = adapt_calibration_to_frames(calib, output_dir)
         if rig_refine != 'none':
             rigid_aux = [camera for camera in third_cfgs
                          if camera in pending_aux_cameras or _aux_camera_calibration_ready(camera)]
@@ -4133,6 +4305,7 @@ def execute_unified_workflow(
             except Exception: pass
 
     if export_colmap:
+        calib = adapt_calibration_to_frames(calib, output_dir)
         export_colmap_3dgs(output_dir, calib, fps=fps, dt_sync=dt_sync,
                            masks_dir=active_masks_dir, third_camera=third_cfgs,
                            seed_percent=seed_percent,
@@ -4154,7 +4327,10 @@ def execute_unified_workflow(
             colmap_dir = Path(colmap_export_dir) if colmap_export_dir else output_dir / 'colmap_3dgs'
             try:
                 run_record['densification'] = densify_openmvs(colmap_dir, get_openmvs_bin(), quality=dense_quality,
-                                                                  mesh=dense_mesh, run_dir=output_dir)
+                                                                  mesh=dense_mesh, run_dir=output_dir,
+                                                                  keep_work=keep_dense_work,
+                                                                  export_sky_masks=True, combine_sky_into_masks=False,
+                                                                  export_depths=False, export_normals=False)
             except Exception as exc:
                 run_record['densification'] = {'status': 'failed', 'reason': str(exc)}
                 print(f"[!] OpenMVS dense photogrammetry failed ({exc}); the other deliverables are unchanged.")
@@ -4163,8 +4339,13 @@ def execute_unified_workflow(
     # One project per dataset, refreshed by every run; the run itself only leaves its deliverables.
     try:
         from raven_app.project import write_project
-        write_project(output_dir, dt_sync=float(dt_sync), scanner='',
-                      rig_profile=str(profile or ''), insv=str(insv_path or ''), run={
+        resolved_scanner = str(scanner or '').strip()
+        if resolved_scanner.lower() in ('', 'auto'):
+            detected_scanner = str(bag_detected.get('scanner_type') or '').strip()
+            resolved_scanner = '' if detected_scanner.lower() in ('', 'generic') else detected_scanner
+        write_project(output_dir, dt_sync=float(dt_sync), scanner=resolved_scanner,
+                      rig_profile=str(profile or ''), insv=str(insv_path or ''),
+                      app_version=__version__, run={
                           'run_id': run_record.get('run_id') or datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S'),
                           'completed_utc': datetime.now(timezone.utc).isoformat(timespec='seconds'),
                           'deliverables': [p.name for p in sorted(deliverables_dir.iterdir()) if p.is_file()]})

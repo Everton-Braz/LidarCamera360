@@ -65,24 +65,32 @@ def _photo_normals(centres, normals, vertices, camera, pose, mask, path):
     image = _read_map(path, width, height)
     if image is None:
         return None
-    size = od.VIS_SIZE
+    mh, mw = mask.shape[:2]
+    is_pinhole = not od.is_fisheye_model(model)
+    if is_pinhole:
+        fx_v, fy_v, cx_v, cy_v = od.pinhole_intrinsics(model, width, height, params, mw, mh)
 
     def see(points):
         near = np.flatnonzero((np.abs(points - C) < MAX_RANGE).all(axis=1))
         d = points[near] - C
         r = np.sqrt((d * d).sum(axis=1))
         X = np.stack([d[:, 0] * R[a, 0] + d[:, 1] * R[a, 1] + d[:, 2] * R[a, 2] for a in range(3)], axis=1)
-        px, theta = od.equidistant_project(X, size)
-        q = np.rint(px).astype(np.int32)
-        ok = (theta < od.MAX_THETA) & (r > 0.2) & (r < MAX_RANGE) & (q >= 0).all(axis=1) & (q < size).all(axis=1)
-        return near[ok], X[ok], r[ok], q[ok, 1] * size + q[ok, 0]
+        if is_pinhole:
+            px, front = od.pinhole_project(X, fx_v, fy_v, cx_v, cy_v)
+            q = np.rint(px).astype(np.int32)
+            ok = front & (r > 0.2) & (r < MAX_RANGE) & (q[:, 0] >= 0) & (q[:, 0] < mw) & (q[:, 1] >= 0) & (q[:, 1] < mh)
+        else:
+            px, theta = od.equidistant_project(X, mw)
+            q = np.rint(px).astype(np.int32)
+            ok = (theta < od.MAX_THETA) & (r > 0.2) & (r < MAX_RANGE) & (q[:, 0] >= 0) & (q[:, 0] < mw) & (q[:, 1] >= 0) & (q[:, 1] < mh)
+        return near[ok], X[ok], r[ok], q[ok, 1] * mw + q[ok, 0]
 
-    z = np.full(size * size, np.inf, np.float32)
+    z = np.full(mh * mw, np.inf, np.float32)
     for points in (vertices, centres):
         _, _, r, pixel = see(points)
         np.minimum.at(z, pixel, r)
-    pad = np.pad(z.reshape(size, size), 1, constant_values=np.inf)      # closes the gaps between points
-    z = np.min([pad[1 + a:size + 1 + a, 1 + b:size + 1 + b] for a in (-1, 0, 1) for b in (-1, 0, 1)], axis=0).ravel()
+    pad = np.pad(z.reshape(mh, mw), 1, constant_values=np.inf)      # closes the gaps between points
+    z = np.min([pad[1 + a:mh + 1 + a, 1 + b:mw + 1 + b] for a in (-1, 0, 1) for b in (-1, 0, 1)], axis=0).ravel()
     index, X, r, pixel = see(centres)
     facing = -(normals[index] * (centres[index] - C)).sum(axis=1) / r
     ok = mask.ravel()[pixel] & (r <= z[pixel] * 1.03 + 0.05) & (facing > MIN_INCIDENCE)

@@ -25,7 +25,7 @@ If this text and those files disagree, the files win and this text is a bug.
 | `frame` | yes | `{name, up}`; `up` is `+Z` or `+Y`. |
 | `crs` | no | `{epsg, transform}`; `transform` is a path inside the package. |
 | `capture` | no | `scanner`, `rig_profile` (a path), `insv`, `start_time`, `duration_s`. |
-| `assets` | yes | Map from a name to a path inside the package. `cloud` is required; `images`, `camera_poses`, `trajectory`, `gaussian_seed` are known; other names are allowed. |
+| `assets` | yes | Map from a name to a path inside the package. `cloud` is required; `dense_cloud`, `dense_photo_cloud`, `mesh`, `textured_mesh`, `images`, `masks`, `sky_masks`, `camera_poses`, `trajectory`, `colmap`, `calibration`, `gaussian_seed` are known; other names are allowed. |
 | `dt_sync_seconds`, `runs`, `quality` | no | `quality` is a path inside the package. |
 
 Unknown keys are ignored at every level. Adding an optional key is a minor change; removing or renaming a key, or
@@ -33,8 +33,9 @@ changing its meaning, is a major change.
 
 ## Pose file (`assets.camera_poses`)
 
-`lens_model` is `THIN_PRISM_FISHEYE`. `intrinsics` maps a camera name to `width`, `height`, `fx`, `fy`, `cx`, `cy`
-and optional distortion terms. `images` lists one entry per photo with `image`, `cam`, `frame`, `t`, `position`,
+`lens_model` is `THIN_PRISM_FISHEYE` for v1 rigs. `intrinsics` maps a camera name to `width`, `height`, `fx`, `fy`, `cx`, `cy`,
+optional `model` (the per-camera COLMAP optical model, e.g. `THIN_PRISM_FISHEYE`, `OPENCV`, `PINHOLE`, `OPENCV_FISHEYE`,
+for mixed multi-camera rigs), and optional distortion terms. `images` lists one entry per photo with `image`, `cam`, `frame`, `t`, `position`,
 `q_world_cam`, `forward`, `yaw_deg`, `pitch_deg`. The schema file is the full definition.
 
 ## Path rule

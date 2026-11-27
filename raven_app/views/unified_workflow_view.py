@@ -1003,9 +1003,13 @@ class UnifiedWorkflowView(QWidget):
             InfoBar.error(title=tr("Chunking Failed"), content=str(e), parent=self, duration=6000)
 
     def _action_export_from_project(self):
-        from PyQt6.QtWidgets import QFileDialog, QDialog, QDialogButtonBox, QVBoxLayout as _V
-        from raven_app.project import EXPORT_FORMATS, EXPORT_LABELS, PROJECT_FILE, export_from_project
-        folder = QFileDialog.getExistingDirectory(self, tr("Project folder (contains project.json)"), "")
+        from PyQt6.QtWidgets import QFileDialog, QDialog, QDialogButtonBox, QScrollArea, QWidget, QVBoxLayout as _V
+        from raven_app.project import (
+            EXPORT_FORMATS, EXPORT_LABELS, PROJECT_FILE, audit_workspace, cleanup_workspace, export_from_project,
+        )
+        default_dir = self.out_input.text().strip()
+        start_dir = default_dir if default_dir and Path(default_dir).is_dir() else ""
+        folder = QFileDialog.getExistingDirectory(self, tr("Project folder (contains project.json)"), start_dir)
         if not folder:
             return
         if not (Path(folder) / PROJECT_FILE).is_file():
@@ -1014,11 +1018,26 @@ class UnifiedWorkflowView(QWidget):
             return
         dialog = QDialog(self)
         dialog.setWindowTitle(tr("Export from project"))
+        dialog.setMinimumWidth(440)
         box = _V(dialog)
+        scroll = QScrollArea(dialog)
+        scroll.setWidgetResizable(True)
+        scroll.setMaximumHeight(380)
+        inner = QWidget(scroll)
+        inner_box = _V(inner)
         checks = {}
         for fmt in EXPORT_FORMATS:
             checks[fmt] = CheckBox(tr(EXPORT_LABELS[fmt]))
-            box.addWidget(checks[fmt])
+            inner_box.addWidget(checks[fmt])
+        inner_box.addStretch(1)
+        scroll.setWidget(inner)
+        box.addWidget(scroll)
+        cache_bytes = audit_workspace(folder)['totals_bytes']['caches']
+        chk_clean = CheckBox(
+            tr("Also prune intermediate caches after export (frees {mb:.1f} MB)").format(mb=cache_bytes / 1e6)
+        )
+        chk_clean.setEnabled(cache_bytes > 0)
+        box.addWidget(chk_clean)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
@@ -1026,19 +1045,46 @@ class UnifiedWorkflowView(QWidget):
         if not dialog.exec():
             return
         chosen = [f for f, c in checks.items() if c.isChecked()]
-        if not chosen:
-            return
-        dest = QFileDialog.getExistingDirectory(self, tr("Destination folder"), str(Path(folder) / 'exports'))
-        if not dest:
+        do_clean = chk_clean.isChecked()
+        if not chosen and not do_clean:
             return
         errors, written = [], 0
-        for fmt in chosen:
+        dest = ""
+        if chosen:
+            dest = QFileDialog.getExistingDirectory(self, tr("Destination folder"), str(Path(folder) / 'exports'))
+            if not dest:
+                return
+            # Batch cloud-conversion groups so large PLY clouds are loaded only once while isolating per-group errors
+            groups: list[list[str]] = []
+            for group_keys in (('pcd', 'laz', 'las'), ('dense_laz', 'dense_las', 'dense_pcd')):
+                batch = [f for f in chosen if f in group_keys]
+                if batch:
+                    groups.append(batch)
+            grouped = {f for g in groups for f in g}
+            for fmt in chosen:
+                if fmt not in grouped:
+                    groups.append([fmt])
+            for batch in groups:
+                try:
+                    written += sum(len(v) for v in export_from_project(folder, batch, dest).values())
+                except Exception as exc:
+                    errors.append(f"{', '.join(batch)}: {exc}")
+        reclaimed_mb = 0.0
+        if do_clean:
             try:
-                written += sum(len(v) for v in export_from_project(folder, [fmt], dest).values())
+                reclaimed_mb = cleanup_workspace(folder)['reclaimed_bytes'] / 1e6
             except Exception as exc:
-                errors.append(f"{fmt}: {exc}")
+                errors.append(f"clean: {exc}")
         if errors:
             InfoBar.warning(title=tr("Some exports failed"), content="\n".join(errors), parent=self, duration=10000)
+        elif chosen and do_clean:
+            InfoBar.success(title=tr("Export finished"),
+                            content=f"{written} " + tr("file(s) in") + f" {dest} · {reclaimed_mb:.1f} MB freed",
+                            parent=self, duration=6000)
+        elif do_clean:
+            InfoBar.success(title=tr("Workspace cleaned"),
+                            content=tr("Freed {mb:.1f} MB of intermediate caches.").format(mb=reclaimed_mb),
+                            parent=self, duration=6000)
         else:
             InfoBar.success(title=tr("Export finished"), content=f"{written} " + tr("file(s) in") + f" {dest}",
                             parent=self, duration=6000)
@@ -1890,6 +1936,13 @@ class UnifiedWorkflowView(QWidget):
         self._stage_history = load_stage_history(self._stage_root)
         self._dataset_ratios = load_stage_ratios(dataset_times_path(self._stage_root))
         self._machine_ratios = load_stage_ratios(machine_rates_path())
+        densify = 'openmvs' if (
+            self.chk_colmap.isChecked() and self.chk_dense.isEnabled() and self.chk_dense.isChecked()
+        ) else 'off'
+        dense_quality = str(self.dense_quality_combo.currentData() or 'balanced')
+        dense_mesh = 'glb' if (
+            densify == 'openmvs' and self.chk_dense_mesh.isChecked() and self.chk_dense_mesh.isEnabled()
+        ) else None
         self._estimate_inputs = ((self._stage_root, bag_path, insv_path), dict(
             use_masks=self.mask_persons_chk.isChecked(),
             mask_backend=self.mask_backend_combo.currentData(),
@@ -1900,6 +1953,9 @@ class UnifiedWorkflowView(QWidget):
             fps=self.fps_spin.value(),
             remove_dynamic=self.remove_dynamic_chk.isChecked(),
             rig_refine=str(self.rig_refine_combo.currentData() or 'none'),
+            densify=densify,
+            dense_quality=dense_quality,
+            dense_mesh=dense_mesh,
         ))
         self._stage_defaults = [0.0] * len(STAGE_NAMES)
         self._reestimate_stages(after_stage=0)
@@ -1958,6 +2014,9 @@ class UnifiedWorkflowView(QWidget):
                 self._log_fraction_start = (time.monotonic(), fraction)
             self._log_fraction = fraction
             self._stage_fraction_from_log = True
+            detail = event.get('detail')
+            if detail:
+                self.status_desc.setText(tr("Current step: {name}").format(name=detail))
         elif event['kind'] == 'masks_ready' and self._current_stage == 5 and not (
                 self._estimate_inputs and self._estimate_inputs[1].get('remove_dynamic')):
             # With moving-object removal on, the long ray-carving pass only starts here.

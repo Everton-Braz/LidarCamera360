@@ -1315,7 +1315,7 @@ def align_third_camera_to_rig(
             report[section] = default.copy()
     configured_offset = float(updated_config.time_offset_s)
     offset_status = report["time_offset"].get("status")
-    if offset_status not in ("calibrated", "verified"):
+    if offset_status not in ("calibrated", "verified", "estimated"):
         offset_status = "configured" if abs(configured_offset) > 1e-9 else "unknown"
     report["time_offset"].update(
         seconds=configured_offset,
@@ -1486,7 +1486,7 @@ def align_third_camera_to_rig(
         time_report = report["time_offset"]
         offset_status = time_report.get("status", "unknown")
         auto_offset_quality = None
-        if abs(configured_offset) <= 1e-9 and offset_status not in ("calibrated", "verified"):
+        if (abs(configured_offset) <= 1e-9 or offset_status == "estimated") and offset_status not in ("calibrated", "verified"):
             estimated_offset, auto_offset_quality = _estimate_auxiliary_time_offset(
                 camera_samples, t_slam, pos_slam, slerp, dt_sync, updated_config.fps
             )

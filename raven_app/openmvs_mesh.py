@@ -54,10 +54,9 @@ def has_programs(binary):
 
 
 def run_step(program, work, args, output, log):
-    from raven_app.subprocess_utils import run_hidden_stream
     cmd = [str(program), '-w', str(work), *map(str, args), '-v', '2']
     log('[*] OpenMVS: ' + ' '.join(cmd))
-    code = run_hidden_stream(cmd)
+    code = od.run_openmvs_monitored(cmd, work, program_name=Path(program).stem, log=log)
     if code != 0 or not output.is_file():
         logs = sorted(Path(work).glob(f'{program.stem}*.log'))
         raise RuntimeError(f'{program.stem} exited with code {code}' + (f'; see {logs[-1]}' if logs else ''))
@@ -178,14 +177,17 @@ def pack_glb(path):
 
 
 def build_mesh(binary, work, out, size, images, xyz, rgb, views, *, fmt='glb', max_faces=MAX_FACES,
-               lidar_xyz=None, smooth=None, log=print):
+               lidar_xyz=None, smooth=None, camera_specs=None, log=print):
     """Mesh points that know their photos; `work` holds images/ and masks/. Returns the report.
 
     `smooth(vertices, faces)` returns the vertices to texture and a report of it; if it fails, the mesh stays as it
     is."""
     reconstruct, texturer = check_programs(binary, fmt)
     work, out, t0 = Path(work), Path(out), time.time()
-    used = od.write_mvs(work / 'mesh_scene.mvs', size, images, xyz, rgb, views)
+    if camera_specs is not None:
+        used = od.write_mvs(work / 'mesh_scene.mvs', size, images, xyz, rgb, views, camera_specs=camera_specs)
+    else:
+        used = od.write_mvs(work / 'mesh_scene.mvs', size, images, xyz, rgb, views)
     log(f'[*] Meshing {used:,} points seen by 2 or more photos')
     surface = work / 'mesh.ply'
     # OpenMVS's own long-triangle filter works on the median edge, a few cm here, and opens the sparser facades

@@ -1,16 +1,22 @@
-"""The LidarCamera360 project: one per dataset, kept in the output folder, updated by every run.
+"""The LidarCamera360 project (`.lc360` v1.1): one per dataset, kept in the output folder, updated by every run.
 
-A run produces *deliverables* (by default only the coloured PLY and the 3DGS/COLMAP dataset). The project is what stays
-behind: `project.json` (schema `lc360-project` 1.x, documented in `spec/SPEC.md` so other readers can open it), the camera poses derived
-from the COLMAP export, and a list of the runs. Every other format (PCD, LAZ/LAS, GeoJSON, GPS tracks, trajectories) is
-exported from the project afterwards with `export_from_project`, so a run never has to guess what the user will want.
+A run produces *deliverables* (by default only the coloured PLY and, when enabled, the 3DGS/COLMAP dataset and
+OpenMVS dense cloud/mesh). The project manifest (`project.json`, schema `lc360-project` 1.x, documented in
+`spec/SPEC.md`) indexes those core assets and camera poses (supporting both fisheye and auxiliary pinhole/OPENCV
+cameras). Every secondary format (PCD, LAZ/LAS, dense LAZ/LAS/PCD, COLMAP/3DGS, RealityScan, Metashape,
+georeferenced clouds, GPS tracks, trajectories, or a clean portable `.lc360` package) can be exported on demand
+afterwards with `export_from_project` / `package_lc360`, and intermediate processing caches can be audited or
+pruned safely with `audit_workspace` / `cleanup_workspace`.
 """
 from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import shutil
+import struct
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,16 +26,41 @@ import numpy as np
 from raven_app.project_validate import validate_project
 
 SCHEMA = 'lc360-project'
-VERSION = '1.0'
+VERSION = '1.1'
 PROJECT_FILE = 'project.json'
-EXPORT_FORMATS = ('pcd', 'laz', 'las', 'georef', 'gps', 'trajectory')
+EXPORT_FORMATS = (
+    'lc360',
+    'pcd', 'laz', 'las',
+    'dense_laz', 'dense_las', 'dense_pcd',
+    'colmap', 'realityscan', 'metashape',
+    'georef', 'gps', 'trajectory',
+)
 EXPORT_LABELS = {
-    'pcd': 'Coloured cloud (.PCD)', 'laz': 'Coloured cloud (.LAZ)', 'las': 'Coloured cloud (.LAS)',
-    'georef': 'Georeferenced cloud (LAZ + GeoJSON, needs INSV GPS)', 'gps': 'GPS track (GeoJSON, GPX, CSV)',
-    'trajectory': 'SLAM trajectory (TUM + CSV)'}
-
+    'lc360': 'Portable project package (.lc360 folder, no caches)',
+    'pcd': 'Coloured cloud (.PCD)',
+    'laz': 'Coloured cloud (.LAZ)',
+    'las': 'Coloured cloud (.LAS)',
+    'dense_laz': 'Dense fused cloud (.LAZ, needs OpenMVS)',
+    'dense_las': 'Dense fused cloud (.LAS, needs OpenMVS)',
+    'dense_pcd': 'Dense fused cloud (.PCD, needs OpenMVS)',
+    'colmap': '3DGS / COLMAP dataset (colmap_3dgs)',
+    'realityscan': 'RealityScan photogrammetry export',
+    'metashape': 'Metashape photogrammetry export',
+    'georef': 'Georeferenced cloud (LAZ + GeoJSON, needs INSV GPS)',
+    'gps': 'GPS track (GeoJSON, GPX, CSV)',
+    'trajectory': 'SLAM trajectory (TUM + CSV)',
+}
 
 _UUID4 = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
+
+# Intermediate cache files/folders that are safe to delete once a run is complete (recomputable on re-run)
+_CACHE_DIR_NAMES = frozenset({
+    '.resume', 'features', 'sparse', 'dynamic_filter', 'photometric', 'photo_alignment', 'calibration',
+})
+_CACHE_FILE_NAMES = frozenset({
+    'matches.bin', 'calibracao_rigida_auto.json', 'colmap_to_lidar_alignment.json',
+    'workflow_config.json', 'mask_settings.json',
+})
 
 
 class ManifestError(ValueError):
@@ -42,6 +73,32 @@ class ManifestError(ValueError):
 
 def _rel(root: Path, path: Path) -> str:
     return path.resolve().relative_to(root.resolve()).as_posix()
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _dir_stats(path: Path) -> tuple[int, int]:
+    if path.is_file():
+        return 1, path.stat().st_size
+    if not path.is_dir():
+        return 0, 0
+    count = total = 0
+    for item in path.rglob('*'):
+        if item.is_file():
+            count += 1
+            try:
+                total += item.stat().st_size
+            except OSError:
+                pass
+    return count, total
 
 
 def active_slam_dir(project_dir: Path) -> Path | None:
@@ -58,8 +115,31 @@ def active_slam_dir(project_dir: Path) -> Path | None:
     return project_dir / 'slam_out' if (project_dir / 'slam_out').is_dir() else None
 
 
+def _manifest_asset(project_dir: Path, key: str) -> Path | None:
+    """Resolve an existing file/dir named in `project.json` assets[key], or None."""
+    from raven_app.project_validate import UnsafePath, safe_path
+    root = Path(project_dir)
+    manifest_path = root / PROJECT_FILE
+    if not manifest_path.is_file():
+        return None
+    try:
+        rel = (json.loads(manifest_path.read_text(encoding='utf-8')).get('assets') or {}).get(key)
+        if not rel:
+            return None
+        target = safe_path(root, rel)
+        return target if target.exists() else None
+    except (OSError, ValueError, UnsafePath):
+        return None
+
+
 def find_trajectory(project_dir: Path) -> Path | None:
-    slam = active_slam_dir(project_dir)
+    root = Path(project_dir)
+    from_manifest = _manifest_asset(root, 'trajectory')
+    if from_manifest is not None and from_manifest.is_file():
+        return from_manifest
+    if (root / 'trajectory' / 'trajectory.txt').is_file():
+        return root / 'trajectory' / 'trajectory.txt'
+    slam = active_slam_dir(root)
     if slam is None:
         return None
     files = sorted((slam / 'result').glob('*.txt')) if (slam / 'result').is_dir() else []
@@ -67,25 +147,292 @@ def find_trajectory(project_dir: Path) -> Path | None:
 
 
 def find_colored_cloud(project_dir: Path) -> Path | None:
-    """Newest coloured PLY among the deliverables (the georeferenced copies are not it)."""
-    plys = [p for p in (Path(project_dir) / 'deliverables').glob('*.ply') if p.is_file()]
-    return max(plys, key=lambda p: p.stat().st_mtime) if plys else None
+    """Newest coloured PLY among the deliverables (or the manifest's cloud asset in a packaged .lc360)."""
+    root = Path(project_dir)
+    for folder in (root / 'deliverables', root / 'cloud'):
+        if folder.is_dir():
+            plys = [p for p in folder.glob('*.ply') if p.is_file() and not p.name.startswith('dense_')]
+            if plys:
+                return max(plys, key=lambda p: p.stat().st_mtime)
+    from_manifest = _manifest_asset(root, 'cloud')
+    return from_manifest if (from_manifest is not None and from_manifest.is_file()) else None
+
+
+def find_dense_cloud(project_dir: Path) -> Path | None:
+    """Fused OpenMVS dense PLY when present (in colmap_3dgs/dense_openmvs or a packaged .lc360 cloud/ folder)."""
+    root = Path(project_dir)
+    from_manifest = _manifest_asset(root, 'dense_cloud')
+    if from_manifest is not None and from_manifest.is_file():
+        return from_manifest
+    for candidate in (
+        root / 'colmap_3dgs' / 'dense_openmvs' / 'dense_fused.ply',
+        root / 'dense_openmvs' / 'dense_fused.ply',
+        root / 'cloud' / 'dense_fused.ply',
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _parse_colmap_camera(model: str, width: int, height: int, params: list[float]) -> dict:
+    """Convert any supported COLMAP camera model line into an lc360 intrinsics dictionary."""
+    model = str(model).upper()
+    if model == 'THIN_PRISM_FISHEYE':
+        keys = ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2', 'k3', 'k4', 'sx1', 'sy1')
+        data = dict(zip(keys, params))
+    elif model == 'OPENCV_FISHEYE':
+        keys = ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'k3', 'k4')
+        data = dict(zip(keys, params))
+    elif model == 'OPENCV':
+        keys = ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2')
+        data = dict(zip(keys, params))
+    elif model == 'FULL_OPENCV':
+        keys = ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2', 'k3', 'k4', 'k5', 'k6')
+        data = dict(zip(keys, params[:12]))
+    elif model == 'PINHOLE':
+        keys = ('fx', 'fy', 'cx', 'cy')
+        data = dict(zip(keys, params))
+    elif model in ('SIMPLE_PINHOLE', 'SIMPLE_RADIAL', 'RADIAL', 'SIMPLE_RADIAL_FISHEYE', 'RADIAL_FISHEYE'):
+        data = {'fx': params[0], 'fy': params[0], 'cx': params[1], 'cy': params[2]}
+        if len(params) >= 4:
+            data['k1'] = params[3]
+        if len(params) >= 5:
+            data['k2'] = params[4]
+    else:
+        raise ValueError(f'camera model {model} is not supported by the project exporter')
+    data.update(model=model, width=int(width), height=int(height))
+    return data
+
+
+_COLMAP_CAMERA_PARAM_KEYS: dict[str, tuple[str, ...]] = {
+    'THIN_PRISM_FISHEYE': ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2', 'k3', 'k4', 'sx1', 'sy1'),
+    'OPENCV_FISHEYE': ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'k3', 'k4'),
+    'OPENCV': ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2'),
+    'FULL_OPENCV': ('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2', 'k3', 'k4', 'k5', 'k6'),
+    'PINHOLE': ('fx', 'fy', 'cx', 'cy'),
+    'SIMPLE_PINHOLE': ('fx', 'cx', 'cy'),
+    'SIMPLE_RADIAL': ('fx', 'cx', 'cy', 'k1'),
+    'SIMPLE_RADIAL_FISHEYE': ('fx', 'cx', 'cy', 'k1'),
+    'RADIAL': ('fx', 'cx', 'cy', 'k1', 'k2'),
+    'RADIAL_FISHEYE': ('fx', 'cx', 'cy', 'k1', 'k2'),
+}
+
+
+def _format_colmap_camera(camera_id: int, spec: dict, default_model: str = 'THIN_PRISM_FISHEYE') -> str:
+    """Serialize an lc360 intrinsics dict back into a COLMAP cameras.txt line."""
+    model = str(spec.get('model') or default_model).upper()
+    keys = _COLMAP_CAMERA_PARAM_KEYS.get(model)
+    if keys is None:
+        raise ValueError(f'camera model {model} is not supported by the COLMAP exporter')
+    width = int(spec['width'])
+    height = int(spec['height'])
+    params = ' '.join(format(float(spec.get(k, 0.0)), '.17g') for k in keys)
+    return f'{camera_id} {model} {width} {height} {params}'
+
+
+def _write_colmap_points3d_bin(bin_path: Path, xyz: np.ndarray, rgb: np.ndarray) -> None:
+    """Write a COLMAP `points3D.bin` file from (N, 3) float xyz and (N, 3) uint8 rgb arrays."""
+    n = len(xyz)
+    if n == 0:
+        bin_path.write_bytes(struct.pack('<Q', 0))
+        return
+    bin_dt = np.dtype([
+        ('id', '<u8'),
+        ('x', '<f8'), ('y', '<f8'), ('z', '<f8'),
+        ('r', 'u1'), ('g', 'u1'), ('b', 'u1'),
+        ('error', '<f8'),
+        ('track_len', '<u8'),
+    ], align=False)
+    bin_arr = np.empty(n, dtype=bin_dt)
+    bin_arr['id'] = np.arange(1, n + 1, dtype=np.uint64)
+    bin_arr['x'] = xyz[:, 0]
+    bin_arr['y'] = xyz[:, 1]
+    bin_arr['z'] = xyz[:, 2]
+    bin_arr['r'] = rgb[:, 0]
+    bin_arr['g'] = rgb[:, 1]
+    bin_arr['b'] = rgb[:, 2]
+    bin_arr['error'] = 0.1
+    bin_arr['track_len'] = 0
+    with bin_path.open('wb') as f:
+        f.write(struct.pack('<Q', n))
+        f.write(bin_arr.tobytes())
+
+
+def colmap_from_poses(project_dir, out_dir, *, poses_path: Path | None = None,
+                      images_dir: Path | None = None, masks_dir: Path | None = None,
+                      write_binary: bool = True, log=print) -> Path:
+    """Reconstruct a complete COLMAP 3DGS dataset directly from a `.lc360` project's poses + assets.
+
+    Writes `sparse/0/cameras.txt`, `sparse/0/images.txt`, `sparse/0/points3D.txt`, `sparse/0/points3D.ply`,
+    `points3D.ply`, `images/`, optional `masks/`, and (when `write_binary=True`) `cameras.bin`, `images.bin`,
+    `points3D.bin`, plus `sparse/` compatibility links using atomic staging so packaged `.lc360` folders
+    (which have no `active_slam.json` or `images/frames.json`) can re-export COLMAP / RealityScan / Metashape
+    completely self-contained without mutating the source package.
+    """
+    from scipy.spatial.transform import Rotation
+    from raven_app.project_validate import UnsafePath, safe_path
+
+    root = Path(project_dir).resolve()
+    target = Path(out_dir).resolve()
+
+    poses_file = Path(poses_path) if poses_path is not None else (
+        _manifest_asset(root, 'camera_poses') or (root / 'cameras' / 'poses.json')
+    )
+    if not poses_file.is_file():
+        raise FileNotFoundError(f'camera poses file not found: {poses_file}')
+    images_src = Path(images_dir) if images_dir is not None else (
+        _manifest_asset(root, 'images') or (root / 'images')
+    )
+    if not images_src.is_dir():
+        raise FileNotFoundError(f'project images folder not found: {images_src}')
+    if masks_dir is not None:
+        masks_src: Path | None = Path(masks_dir) if Path(masks_dir).is_dir() else None
+    else:
+        masks_src = _manifest_asset(root, 'masks')
+        if masks_src is None and (root / 'masks').is_dir():
+            masks_src = root / 'masks'
+    cloud_src = _manifest_asset(root, 'gaussian_seed') or find_colored_cloud(root)
+
+    protected: list[Path] = [root, poses_file.resolve(), images_src.resolve()]
+    if masks_src is not None:
+        protected.append(masks_src.resolve())
+    if cloud_src is not None:
+        protected.append(cloud_src.resolve())
+    manifest_path = root / PROJECT_FILE
+    if manifest_path.is_file():
+        try:
+            for rel in (json.loads(manifest_path.read_text(encoding='utf-8')).get('assets') or {}).values():
+                if isinstance(rel, str) and rel:
+                    asset_path = safe_path(root, rel)
+                    if asset_path.exists():
+                        protected.append(asset_path.resolve())
+        except (OSError, ValueError, UnsafePath):
+            pass
+    for src_path in protected:
+        if src_path == target or src_path.is_relative_to(target):
+            raise ValueError(
+                f'COLMAP export destination ({target}) must not overwrite or contain project asset ({src_path})'
+            )
+
+    poses_doc = json.loads(poses_file.read_text(encoding='utf-8'))
+    intrinsics = poses_doc.get('intrinsics') or {}
+    if not intrinsics:
+        raise ValueError(f'{poses_file} has no camera intrinsics')
+    default_model = str(poses_doc.get('lens_model') or 'THIN_PRISM_FISHEYE')
+
+    cam_ids = {cam_name: idx for idx, cam_name in enumerate(intrinsics.keys(), start=1)}
+    camera_lines = [
+        '# Camera list with one line of data per camera:',
+        '#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]',
+    ]
+    for cam_name, cid in cam_ids.items():
+        camera_lines.append(_format_colmap_camera(cid, intrinsics[cam_name], default_model))
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f'.{target.name}.stage-', dir=str(target.parent)))
+    try:
+        sparse_out = stage / 'sparse' / '0'
+        images_out = stage / 'images'
+        sparse_out.mkdir(parents=True, exist_ok=True)
+        images_out.mkdir(parents=True, exist_ok=True)
+
+        image_lines = [
+            '# Image list with two lines of data per image:',
+            '#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME',
+            '#   POINTS2D[] as (X, Y, POINT3D_ID)',
+        ]
+        image_id = 1
+        for entry in poses_doc.get('images', []):
+            name = str(entry['image'])
+            cam_name = str(entry['cam'])
+            if cam_name not in cam_ids:
+                raise ValueError(f'camera {cam_name!r} for image {name!r} is missing from intrinsics')
+            src_img = safe_path(images_src, name)
+            if not src_img.is_file():
+                continue
+            dst_img = safe_path(images_out, name)
+            _link_or_copy(src_img, dst_img)
+            if masks_src is not None:
+                for cand_rel in (f'{name}.png', Path(name).with_suffix('.png').as_posix()):
+                    src_mask = safe_path(masks_src, cand_rel)
+                    if src_mask.is_file():
+                        dst_mask = safe_path(stage / 'masks', cand_rel)
+                        _link_or_copy(src_mask, dst_mask)
+                        break
+            rot_wc = Rotation.from_quat(np.asarray(entry['q_world_cam'], dtype=float))
+            rot_cw = rot_wc.inv()
+            q_xyzw = rot_cw.as_quat()
+            t_cw = -rot_cw.apply(np.asarray(entry['position'], dtype=float))
+            image_lines.append(
+                f'{image_id} {q_xyzw[3]:.17g} {q_xyzw[0]:.17g} {q_xyzw[1]:.17g} {q_xyzw[2]:.17g} '
+                f'{t_cw[0]:.17g} {t_cw[1]:.17g} {t_cw[2]:.17g} {cam_ids[cam_name]} {name}'
+            )
+            image_lines.append('')
+            image_id += 1
+
+        if image_id == 1:
+            raise ValueError(f'none of the posed images in {poses_file} exist under {images_src}')
+
+        (sparse_out / 'cameras.txt').write_text('\n'.join(camera_lines) + '\n', encoding='utf-8')
+        (sparse_out / 'images.txt').write_text('\n'.join(image_lines) + '\n', encoding='utf-8')
+        (sparse_out / 'points3D.txt').write_text(
+            '# 3D point list with one line of data per point:\n'
+            '#   POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[] as (IMAGE_ID, POINT2D_IDX)\n'
+            '# Number of points: 0, mean track length: 0\n',
+            encoding='utf-8',
+        )
+        if cloud_src is not None and cloud_src.is_file():
+            is_ply = cloud_src.suffix.lower() == '.ply'
+            if is_ply:
+                _link_or_copy(cloud_src, sparse_out / 'points3D.ply')
+                _link_or_copy(cloud_src, stage / 'points3D.ply')
+            if write_binary or not is_ply:
+                from raven_app.cloud_io import load_cloud
+                cloud_data = load_cloud(cloud_src)
+                rgb_u8 = np.rint(np.clip(cloud_data.colors, 0.0, 1.0) * 255.0).astype(np.uint8)
+                if not is_ply:
+                    from raven_app.dense_fusion import write_ply
+                    write_ply(sparse_out / 'points3D.ply', cloud_data.points, rgb_u8)
+                    _link_or_copy(sparse_out / 'points3D.ply', stage / 'points3D.ply')
+                if write_binary:
+                    _write_colmap_points3d_bin(sparse_out / 'points3D.bin', cloud_data.points, rgb_u8)
+        elif write_binary:
+            _write_colmap_points3d_bin(
+                sparse_out / 'points3D.bin', np.empty((0, 3), np.float64), np.empty((0, 3), np.uint8)
+            )
+
+        if write_binary:
+            from raven_app.workflow import _sync_colmap_text_binary, setup_sparse_compatibility
+            _sync_colmap_text_binary(sparse_out)
+            setup_sparse_compatibility(stage)
+
+        if target.exists():
+            shutil.rmtree(target)
+        os.replace(stage, target)
+    except Exception:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+    log(f'[+] Reconstructed COLMAP dataset ({image_id - 1} images, {len(cam_ids)} camera(s)) in {target}')
+    return target
 
 
 def poses_from_colmap(colmap_dir: Path, frames_json: Path | None = None, dt_sync: float = 0.0,
                       trajectory: Path | None = None) -> dict:
-    """The `camera_poses` document from a COLMAP text model (cameras.txt + images.txt)."""
+    """The `camera_poses` document from a COLMAP text model (cameras.txt + images.txt).
+
+    Supports mixed multi-camera rigs (e.g. THIN_PRISM_FISHEYE primary lenses + OPENCV/PINHOLE auxiliary cameras):
+    each camera entry in `intrinsics` carries its own `model` alongside its focal length, principal point and
+    distortion parameters.
+    """
     from scipy.spatial.transform import Rotation
     colmap_dir = Path(colmap_dir)
     cameras = {}
     for line in (colmap_dir / 'cameras.txt').read_text(encoding='utf-8').splitlines():
         w = line.split()
         if w and not line.startswith('#'):
-            if w[1] != 'THIN_PRISM_FISHEYE':
-                raise ValueError(f'camera model {w[1]} is not supported by the project exporter')
             p = [float(v) for v in w[4:]]
-            cameras[int(w[0])] = dict(zip(('fx', 'fy', 'cx', 'cy', 'k1', 'k2', 'p1', 'p2', 'k3', 'k4', 'sx1', 'sy1'), p),
-                                      width=int(w[2]), height=int(w[3]))
+            cameras[int(w[0])] = _parse_colmap_camera(w[1], int(w[2]), int(w[3]), p)
     times = {}
     if frames_json is not None and Path(frames_json).is_file():
         times = json.loads(Path(frames_json).read_text(encoding='utf-8')).get('timestamps', {})
@@ -95,16 +442,18 @@ def poses_from_colmap(colmap_dir: Path, frames_json: Path | None = None, dt_sync
             first = next((l for l in f if l.strip() and not l.startswith('#')), None)
         epoch0 = float(first.split()[0]) if first else None
     lens_of, images = {}, []
+    # COLMAP images.txt has two lines per image; the second line (2D points) is often empty, so keep blank lines.
     rows = [l for l in (colmap_dir / 'images.txt').read_text(encoding='utf-8').splitlines()
-            if l.strip() and not l.startswith('#')]
+            if not l.startswith('#')]
     for line in rows[::2]:
-        w = line.split()
+        w = line.split(maxsplit=9)
         if len(w) < 10:
             continue
         q = np.array(w[1:5], float)
         t = np.array(w[5:8], float)
-        name = w[9]
-        cam, base = name.split('/')[0], Path(name).stem
+        name = w[9].strip()
+        cam = name.split('/')[0] if '/' in name else f'cam{int(w[8])}'
+        base = Path(name).stem
         lens_of[cam] = cameras[int(w[8])]
         rot_cw = Rotation.from_quat([q[1], q[2], q[3], q[0]])
         rot_wc = rot_cw.inv()
@@ -151,6 +500,26 @@ def _package_rig_profile(root: Path, rig_profile) -> str:
     return _rel(root, dest)
 
 
+def _trajectory_duration(trajectory: Path | None) -> float | None:
+    if trajectory is None or not Path(trajectory).is_file():
+        return None
+    try:
+        first = last = None
+        with open(trajectory, encoding='utf-8') as f:
+            for line in f:
+                s = line.strip()
+                if s and not s.startswith('#'):
+                    val = float(s.split()[0])
+                    if first is None:
+                        first = val
+                    last = val
+        if first is not None and last is not None and last >= first:
+            return round(float(last - first), 3)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def write_project(project_dir, *, dt_sync: float = 0.0, scanner: str = '', rig_profile: str = '', insv: str = '',
                   run: dict | None = None, app_version: str = '') -> dict:
     """Create or refresh `project.json` in the output folder; returns the manifest."""
@@ -161,7 +530,8 @@ def write_project(project_dir, *, dt_sync: float = 0.0, scanner: str = '', rig_p
     except (OSError, ValueError):
         old = {}
     cloud = find_colored_cloud(root)
-    assets = dict(old.get('assets', {}))
+    assets = {k: v for k, v in (old.get('assets') or {}).items()
+              if isinstance(v, str) and v and (root / v).exists()}
     if cloud is not None:
         assets['cloud'] = _rel(root, cloud)
     elif 'cloud' not in assets:
@@ -174,25 +544,60 @@ def write_project(project_dir, *, dt_sync: float = 0.0, scanner: str = '', rig_p
         assets['colmap'] = _rel(root, colmap / 'sparse' / '0')
         if (colmap / 'images').is_dir():
             assets['images'] = _rel(root, colmap / 'images')
+        if (colmap / 'masks').is_dir():
+            assets['masks'] = _rel(root, colmap / 'masks')
+        poses_doc = poses_from_colmap(
+            colmap / 'sparse' / '0', root / 'images' / 'frames.json', dt_sync, trajectory
+        )
         poses = root / 'cameras' / 'poses.json'
         poses.parent.mkdir(exist_ok=True)
-        poses.write_text(json.dumps(poses_from_colmap(
-            colmap / 'sparse' / '0', root / 'images' / 'frames.json', dt_sync, trajectory)), encoding='utf-8')
+        poses.write_text(json.dumps(poses_doc), encoding='utf-8')
         assets['camera_poses'] = _rel(root, poses)
+    else:
+        if (root / 'images').is_dir() and 'images' not in assets:
+            assets['images'] = _rel(root, root / 'images')
+        if (root / 'masks').is_dir() and 'masks' not in assets:
+            assets['masks'] = _rel(root, root / 'masks')
     if (colmap / 'points3D.ply').is_file():
         assets['gaussian_seed'] = _rel(root, colmap / 'points3D.ply')
+    dense_dir = colmap / 'dense_openmvs'
+    if (dense_dir / 'dense_fused.ply').is_file():
+        assets['dense_cloud'] = _rel(root, dense_dir / 'dense_fused.ply')
+    if (dense_dir / 'dense_photo.ply').is_file():
+        assets['dense_photo_cloud'] = _rel(root, dense_dir / 'dense_photo.ply')
+    if (dense_dir / 'mesh.ply').is_file():
+        assets['mesh'] = _rel(root, dense_dir / 'mesh.ply')
+    for ext in ('glb', 'obj'):
+        if (dense_dir / f'mesh_textured.{ext}').is_file():
+            assets['textured_mesh'] = _rel(root, dense_dir / f'mesh_textured.{ext}')
+            break
+    if (dense_dir / 'sky_masks').is_dir() and any((dense_dir / 'sky_masks').rglob('*.png')):
+        assets['sky_masks'] = _rel(root, dense_dir / 'sky_masks')
+    if (root / 'rig_calibration.json').is_file():
+        assets['calibration'] = _rel(root, root / 'rig_calibration.json')
+    elif (root / 'rig_profile_adapted.json').is_file():
+        assets['calibration'] = _rel(root, root / 'rig_profile_adapted.json')
+
     rig_profile = _package_rig_profile(root, rig_profile) or (old.get('capture') or {}).get('rig_profile', '')
+    duration_s = _trajectory_duration(trajectory)
     runs = list(old.get('runs', []))
     if run:
         runs = [r for r in runs if r.get('run_id') != run.get('run_id')] + [run]
     old_id = old.get('id')
+    capture = {
+        k: v for k, v in {
+            'scanner': scanner or (old.get('capture') or {}).get('scanner', ''),
+            'rig_profile': rig_profile,
+            'insv': str(insv) if insv else (old.get('capture') or {}).get('insv', ''),
+            'duration_s': duration_s if duration_s is not None else (old.get('capture') or {}).get('duration_s'),
+        }.items() if v not in ('', None)
+    }
     manifest = {
         'schema': SCHEMA, 'version': VERSION,
         'id': old_id if isinstance(old_id, str) and _UUID4.match(old_id) else str(uuid.uuid4()),
         'created_by': {'app': 'LidarCamera360', 'version': app_version or 'dev'},
         'units': 'm', 'frame': old.get('frame') or {'name': 'lidar_slam_world', 'up': '+Z'},
-        'capture': {k: v for k, v in {'scanner': scanner, 'rig_profile': rig_profile, 'insv': str(insv) if insv else
-                                                    (old.get('capture') or {}).get('insv', '')}.items() if v},
+        'capture': capture,
         'assets': assets, 'dt_sync_seconds': float(dt_sync),
         'updated_utc': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'runs': runs,
     }
@@ -204,6 +609,197 @@ def write_project(project_dir, *, dt_sync: float = 0.0, scanner: str = '', rig_p
         raise ManifestError(errors)
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
     return manifest
+
+
+def package_lc360(project_dir, dest=None, *, include_images=True, include_masks=True,
+                  include_dense=True, include_mesh=True, log=print) -> Path:
+    """Create a clean, portable `.lc360` package folder containing only validated project assets (no caches).
+
+    Uses NTFS/POSIX hardlinks on the same volume with transparent copy fallback so packaging is nearly instant
+    and uses minimal extra disk space on the same drive, while staying 100% self-contained when copied elsewhere.
+    """
+    root = Path(project_dir).resolve()
+    manifest_path = root / PROJECT_FILE
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f'{PROJECT_FILE} not found in {root}')
+    src_manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    src_assets = src_manifest.get('assets', {})
+
+    pkg_name = root.name if root.suffix.lower() == '.lc360' else f'{root.name}.lc360'
+    if dest is None:
+        pkg = root / 'exports' / pkg_name
+    else:
+        pkg = Path(dest)
+        if pkg.suffix.lower() != '.lc360':
+            pkg = pkg / pkg_name
+    pkg = pkg.resolve()
+    if root == pkg or root.is_relative_to(pkg):
+        raise ValueError('destination .lc360 package must not overwrite or contain the source workspace directory')
+    if pkg.exists():
+        shutil.rmtree(pkg)
+    pkg.mkdir(parents=True)
+
+    new_assets: dict[str, str] = {}
+
+    def copy_file_asset(key: str, target_rel: str) -> None:
+        rel = src_assets.get(key)
+        if not rel:
+            return
+        src = root / rel
+        if src.is_file():
+            dst = pkg / target_rel
+            _link_or_copy(src, dst)
+            new_assets[key] = target_rel
+
+    def copy_tree_asset(key: str, target_rel: str) -> None:
+        rel = src_assets.get(key)
+        if not rel:
+            return
+        src = root / rel
+        if src.is_dir():
+            for item in sorted(src.rglob('*')):
+                if item.is_file():
+                    _link_or_copy(item, pkg / target_rel / item.relative_to(src))
+            new_assets[key] = target_rel
+
+    cloud_rel = src_assets.get('cloud')
+    if not cloud_rel or not (root / cloud_rel).is_file():
+        raise ValueError('the project has no coloured cloud asset to package')
+    cloud_src = root / cloud_rel
+    copy_file_asset('cloud', f'cloud/{cloud_src.name}')
+    copy_file_asset('trajectory', 'trajectory/trajectory.txt')
+    copy_file_asset('camera_poses', 'cameras/poses.json')
+    copy_file_asset('calibration', 'cameras/rig_calibration.json')
+    if include_dense:
+        copy_file_asset('dense_cloud', 'cloud/dense_fused.ply')
+        copy_file_asset('dense_photo_cloud', 'cloud/dense_photo.ply')
+    if include_mesh:
+        copy_file_asset('mesh', 'mesh/mesh.ply')
+        if src_assets.get('textured_mesh'):
+            tm = root / src_assets['textured_mesh']
+            if tm.is_file():
+                copy_file_asset('textured_mesh', f'mesh/{tm.name}')
+                if tm.suffix.lower() == '.obj':
+                    for companion in sorted(tm.parent.iterdir()):
+                        if (companion.is_file() and companion != tm
+                                and companion.stem.startswith(tm.stem)
+                                and companion.suffix.lower() in {'.mtl', '.png', '.jpg', '.jpeg'}):
+                            _link_or_copy(companion, pkg / 'mesh' / companion.name)
+    if include_images:
+        copy_tree_asset('images', 'images')
+    if include_masks:
+        copy_tree_asset('masks', 'masks')
+        copy_tree_asset('sky_masks', 'sky_masks')
+
+    new_capture = dict(src_manifest.get('capture') or {})
+    rig_rel = new_capture.get('rig_profile')
+    if rig_rel and (root / rig_rel).is_file():
+        rig_src = root / rig_rel
+        _link_or_copy(rig_src, pkg / 'rig_profile' / rig_src.name)
+        new_capture['rig_profile'] = f'rig_profile/{rig_src.name}'
+    else:
+        new_capture.pop('rig_profile', None)
+
+    new_manifest = {
+        'schema': SCHEMA,
+        'version': VERSION,
+        'id': src_manifest.get('id') if isinstance(src_manifest.get('id'), str) and _UUID4.match(src_manifest['id'])
+              else str(uuid.uuid4()),
+        'created_by': src_manifest.get('created_by') or {'app': 'LidarCamera360', 'version': 'dev'},
+        'units': src_manifest.get('units', 'm'),
+        'frame': src_manifest.get('frame') or {'name': 'lidar_slam_world', 'up': '+Z'},
+        'capture': new_capture,
+        'assets': new_assets,
+        'dt_sync_seconds': float(src_manifest.get('dt_sync_seconds', 0.0)),
+        'updated_utc': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+        'runs': list(src_manifest.get('runs', [])),
+    }
+    if 'crs' in src_manifest:
+        crs = dict(src_manifest['crs'])
+        tf_rel = crs.get('transform')
+        if tf_rel and (root / tf_rel).is_file():
+            tf_src = root / tf_rel
+            _link_or_copy(tf_src, pkg / 'crs' / tf_src.name)
+            crs['transform'] = f'crs/{tf_src.name}'
+        new_manifest['crs'] = crs
+
+    report = validate_project(pkg, new_manifest)
+    if report.errors:
+        shutil.rmtree(pkg, ignore_errors=True)
+        raise ManifestError(report.errors)
+    (pkg / PROJECT_FILE).write_text(json.dumps(new_manifest, indent=2), encoding='utf-8')
+    log(f'[+] Portable .lc360 package ready: {pkg}')
+    return pkg
+
+
+def audit_workspace(project_dir) -> dict:
+    """Classify every top-level file and folder in a run directory into core, reexportable, and cache tiers."""
+    root = Path(project_dir).resolve()
+    active_slam = active_slam_dir(root)
+    active_slam_name = active_slam.name if active_slam is not None else None
+    core, reexportable, caches = [], [], []
+    for item in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+        files, size = _dir_stats(item)
+        entry = {'name': item.name, 'is_dir': item.is_dir(), 'files': files, 'bytes': size}
+        name = item.name
+        if item.is_dir() and name.startswith(('slam_raw_', 'slam_refined_')):
+            if name == active_slam_name:
+                core.append({**entry, 'role': 'active_slam'})
+            else:
+                caches.append({**entry, 'role': 'superseded_slam'})
+        elif item.is_dir() and name == 'calibration' and (item / 'auxiliary_pose_support.json').is_file():
+            core.append({**entry, 'role': 'calibration_support'})
+        elif item.is_dir() and name in _CACHE_DIR_NAMES:
+            caches.append({**entry, 'role': 'cache'})
+        elif item.is_file() and name in _CACHE_FILE_NAMES:
+            caches.append({**entry, 'role': 'cache'})
+        elif item.is_dir() and name == 'cameras' and files == 0:
+            caches.append({**entry, 'role': 'empty_dir'})
+        elif item.is_dir() and name in ('colmap_3dgs', 'exports'):
+            reexportable.append({**entry, 'role': 'export'})
+        else:
+            core.append({**entry, 'role': 'core'})
+    return {
+        'root': str(root),
+        'core': core,
+        'reexportable': reexportable,
+        'caches': caches,
+        'totals_bytes': {
+            'core': sum(e['bytes'] for e in core),
+            'reexportable': sum(e['bytes'] for e in reexportable),
+            'caches': sum(e['bytes'] for e in caches),
+        },
+    }
+
+
+def cleanup_workspace(project_dir, *, remove_caches=True, remove_superseded_slam=True,
+                      dry_run=False, log=print) -> dict:
+    """Remove intermediate processing caches from a run folder while keeping all core project assets intact."""
+    root = Path(project_dir).resolve()
+    audit = audit_workspace(root)
+    removed, reclaimed = [], 0
+    for entry in audit['caches']:
+        role = entry['role']
+        if role == 'superseded_slam' and not remove_superseded_slam:
+            continue
+        if role in ('cache', 'empty_dir') and not remove_caches:
+            continue
+        target = root / entry['name']
+        if not dry_run:
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif target.is_file():
+                target.unlink()
+        removed.append(entry['name'])
+        reclaimed += entry['bytes']
+    action = 'Would remove' if dry_run else 'Removed'
+    log(f'[*] {action} {len(removed)} cache item(s), freeing {reclaimed / 1e6:.1f} MB')
+    return {
+        'dry_run': bool(dry_run),
+        'removed': removed,
+        'reclaimed_bytes': int(reclaimed),
+        'kept_core': [e['name'] for e in audit['core']],
+    }
 
 
 def export_from_project(project_dir, formats, dest=None, log=print) -> dict:
@@ -232,6 +828,90 @@ def export_from_project(project_dir, formats, dest=None, log=print) -> dict:
         save_cloud(cloud_data, out, formats=fmt, overwrite=True)
         made[fmt] = [str(out)]
         log(f'[+] {out}')
+    dense_fmts = [f for f in formats if f in ('dense_laz', 'dense_las', 'dense_pcd')]
+    if dense_fmts:
+        dense_cloud = find_dense_cloud(root)
+        if dense_cloud is None:
+            raise ValueError('the project has no OpenMVS dense fused cloud to convert')
+        from raven_app.cloud_export import save_cloud
+        from raven_app.cloud_io import load_cloud
+        dense_data = load_cloud(dense_cloud)
+        for fmt in dense_fmts:
+            ext = fmt.split('_', 1)[1]
+            out = dest / f'{dense_cloud.stem}.{ext}'
+            save_cloud(dense_data, out, formats=ext, overwrite=True)
+            made[fmt] = [str(out)]
+            log(f'[+] {out}')
+    if 'lc360' in formats:
+        pkg_name = root.name if root.suffix.lower() == '.lc360' else f'{root.name}.lc360'
+        pkg = package_lc360(root, dest / pkg_name, log=log)
+        made['lc360'] = [str(pkg)]
+    if 'colmap' in formats:
+        out_colmap = dest / 'colmap_3dgs'
+        poses_path = _manifest_asset(root, 'camera_poses')
+        if poses_path is None and (root / 'cameras' / 'poses.json').is_file():
+            poses_path = root / 'cameras' / 'poses.json'
+        images_src = _manifest_asset(root, 'images')
+        if images_src is None and (root / 'images').is_dir():
+            images_src = root / 'images'
+        if poses_path is not None and poses_path.is_file() and images_src is not None and images_src.is_dir():
+            colmap_from_poses(root, out_colmap, poses_path=poses_path, images_dir=images_src, log=log)
+        else:
+            calib = _manifest_asset(root, 'calibration')
+            if calib is None or not calib.is_file():
+                for cand_name in ('rig_calibration.json', 'rig_profile_adapted.json'):
+                    if (root / cand_name).is_file():
+                        calib = root / cand_name
+                        break
+            if calib is None or not calib.is_file():
+                raise ValueError(
+                    'COLMAP export requires cameras/poses.json (with images/) or rig_calibration.json in the project folder'
+                )
+            from raven_app.workflow import export_colmap_3dgs
+            dt_sync = float(manifest.get('dt_sync_seconds', 0.0))
+            masks_dir = _manifest_asset(root, 'masks')
+            if masks_dir is None or not masks_dir.is_dir():
+                masks_dir = root / 'masks' if (root / 'masks').is_dir() else None
+            third_cfgs = None
+            for aux_name in ('third_camera_calibrated.json', 'third_camera.json'):
+                if (root / aux_name).is_file():
+                    from raven_app.third_camera import load_third_camera_configs
+                    third_cfgs = load_third_camera_configs(root / aux_name)
+                    break
+            export_colmap_3dgs(root, calib, dt_sync=dt_sync, masks_dir=masks_dir,
+                               third_camera=third_cfgs, export_path=out_colmap)
+        made['colmap'] = [str(out_colmap)]
+        log(f'[+] COLMAP 3DGS dataset exported to {out_colmap}')
+    for prog in ('realityscan', 'metashape'):
+        if prog in formats:
+            colmap_candidates = [root / 'colmap_3dgs', dest / 'colmap_3dgs']
+            manifest_colmap = _manifest_asset(root, 'colmap')
+            if manifest_colmap is not None and manifest_colmap.is_dir():
+                colmap_candidates.insert(0, manifest_colmap.parent.parent)
+            colmap_dir = next(
+                (c for c in colmap_candidates if (c / 'sparse' / '0' / 'images.txt').is_file()),
+                None,
+            )
+            from raven_app.photogrammetry_export import export_for
+            if colmap_dir is not None:
+                out_dir = export_for(prog, colmap_dir, out_dir=dest / prog, log=log)
+            else:
+                poses_path = _manifest_asset(root, 'camera_poses')
+                if poses_path is None and (root / 'cameras' / 'poses.json').is_file():
+                    poses_path = root / 'cameras' / 'poses.json'
+                images_src = _manifest_asset(root, 'images')
+                if images_src is None and (root / 'images').is_dir():
+                    images_src = root / 'images'
+                if poses_path is None or not poses_path.is_file() or images_src is None or not images_src.is_dir():
+                    raise ValueError(f'{prog} export requires a COLMAP dataset (export colmap first)')
+                with tempfile.TemporaryDirectory(prefix=f'.{prog}_colmap_', dir=str(dest)) as tmp_stage:
+                    staged_colmap = colmap_from_poses(
+                        root, Path(tmp_stage) / 'colmap_3dgs',
+                        poses_path=poses_path, images_dir=images_src,
+                        write_binary=False, log=lambda *_: None,
+                    )
+                    out_dir = export_for(prog, staged_colmap, out_dir=dest / prog, log=log)
+            made[prog] = [str(out_dir)]
     if 'trajectory' in formats:
         traj = find_trajectory(root)
         if traj is None:

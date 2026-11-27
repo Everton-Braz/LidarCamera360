@@ -515,7 +515,17 @@ def direct_poses(dataset_dir, alignment, names, calibration=None):
     from scripts import pipeline_auto_calibrator_and_colorizer as pipeline
     root = Path(dataset_dir)
     if calibration is None:
-        cfg = pipeline.recalibrate_from_sfm(root)
+        cfg = None
+        for cand_name in ('rig_calibration.json', 'rig_profile_adapted.json'):
+            cand = root / cand_name
+            if cand.is_file():
+                cfg = json.loads(cand.read_text(encoding='utf-8'))
+                break
+        if cfg is None and not (root / 'rig_calibration.rejected.json').is_file():
+            cfg = pipeline.recalibrate_from_sfm(root, write_outputs=False)
+        if cfg is None:
+            from raven_app.workflow import resolve_calibration_file
+            cfg = json.loads(resolve_calibration_file(root).read_text(encoding='utf-8'))
     elif isinstance(calibration, (str, Path)):
         cfg = json.loads(Path(calibration).read_text(encoding='utf-8'))
     else:

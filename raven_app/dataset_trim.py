@@ -16,8 +16,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -123,9 +125,48 @@ def _partner_video(video_path: Path, secondary_video_path) -> Path | None:
     return Path(cam1) if cam0 and cam1 and Path(cam0) == Path(video_path) else None
 
 
-AUX_PAD_KNOWN_SEC = 10.0    # margin around an auxiliary cut when its clock offset was calibrated
-AUX_PAD_UNKNOWN_SEC = 60.0  # wider margin when the offset is only the configured guess
+AUX_PAD_KNOWN_SEC = 10.0       # margin around an auxiliary cut when its clock offset was calibrated
+AUX_PAD_WALLCLOCK_SEC = 30.0   # margin when start offset was estimated from recording filename timestamps (covers typical camera clock skew)
+AUX_PAD_UNKNOWN_SEC = 20.0     # margin when the offset is only an uncalibrated guess
 AUX_CONFIG_NAME = "third_camera.json"
+
+_FILENAME_TS_PATTERNS = (
+    re.compile(r'(?<!\d)(20\d{2})[-_]?(\d{2})[-_]?(\d{2})[_T-](\d{2})[-_]?(\d{2})[-_]?(\d{2})(?!\d)'),
+    re.compile(r'(?<!\d)(20\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?!\d)'),
+)
+
+
+def _filename_start_epoch(path: Path | str | None) -> float | None:
+    """Parse recording start timestamp (YYYYMMDD_HHMMSS or similar) from a camera video filename."""
+    if not path:
+        return None
+    name = Path(path).stem
+    for pattern in _FILENAME_TS_PATTERNS:
+        m = pattern.search(name)
+        if m:
+            try:
+                y, mo, d, hh, mm, ss = (int(g) for g in m.groups())
+                return datetime(y, mo, d, hh, mm, ss, tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+def estimate_aux_wallclock_offset(primary_video: Path | str | None, aux_video: Path | str) -> float | None:
+    """Estimate `time_offset_s` (t_aux = t_primary + time_offset_s) from recording start timestamps in filenames.
+
+    When primary started at 10:02:33 and aux started at 10:03:20 (+47 s later), returns -47.0 so that at
+    t_primary = 50 s we read aux at t_aux = 3 s. Returns None when either filename has no timestamp or the
+    clocks differ by more than 6 hours.
+    """
+    t_pri = _filename_start_epoch(primary_video)
+    t_aux = _filename_start_epoch(aux_video)
+    if t_pri is None or t_aux is None:
+        return None
+    delta = t_pri - t_aux
+    if abs(delta) > 6 * 3600:
+        return None
+    return float(delta)
 
 
 def _auxiliary_configs(auxiliary_cameras) -> list:
@@ -139,12 +180,15 @@ def _auxiliary_configs(auxiliary_cameras) -> list:
 
 
 def cut_auxiliary_cameras(cameras, out_dir, tag, bag_start, bag_dur, dt_sync, video_start,
-                          ffmpeg_bin="ffmpeg") -> list:
+                          ffmpeg_bin="ffmpeg", *, primary_video=None) -> list:
     """Cut each auxiliary video to the kept interval and re-express its clock offset.
 
     The pipeline reads an auxiliary frame at video time ``t_lidar + dt_sync + time_offset_s``. After
     the bag is cut at ``bag_start`` and the main video at ``video_start``, a source cut at ``a`` keeps
     that mapping with ``time_offset_s' = time_offset_s + video_start - a`` (``a = 0`` when uncut).
+    When an auxiliary camera's clock offset is still unknown (0 s), recording start timestamps in the
+    primary and auxiliary filenames (e.g. ``VID_YYYYMMDD_HHMMSS``) are used to align the cut tightly
+    instead of keeping minutes of extra footage past the end of the main clip.
     Video files are cut; INSV (the trailer would be lost), image folders and bag topics stay whole and
     only get the new offset; bag topics follow the bag clock and are left as they are.
     """
@@ -161,7 +205,24 @@ def cut_auxiliary_cameras(cameras, out_dir, tag, bag_start, bag_dur, dt_sync, vi
         cut_at = 0.0
         if src.is_file() and src.suffix.lower() != ".insv":
             status = str(((cfg.calibration_report or {}).get("time_offset") or {}).get("status", "unknown"))
-            pad = AUX_PAD_UNKNOWN_SEC if status == "unknown" else AUX_PAD_KNOWN_SEC
+            wallclock_used = False
+            if status == "unknown" and abs(offset) < 1e-6 and primary_video is not None:
+                est = estimate_aux_wallclock_offset(primary_video, src)
+                if est is not None:
+                    offset = est
+                    wallclock_used = True
+                    pad = AUX_PAD_WALLCLOCK_SEC
+                    report = copy.deepcopy(new.calibration_report or {})
+                    report["time_offset"] = {
+                        "status": "estimated",
+                        "source": "filename_wallclock",
+                        "camera_name": cfg.camera_name,
+                    }
+                    new.calibration_report = report
+                else:
+                    pad = AUX_PAD_UNKNOWN_SEC
+            else:
+                pad = AUX_PAD_UNKNOWN_SEC if status == "unknown" else AUX_PAD_KNOWN_SEC
             aux_dur = get_video_duration(src)
             start = bag_start + dt_sync + offset
             a, b = max(0.0, start - pad), min(aux_dur, start + bag_dur + pad)
@@ -173,7 +234,10 @@ def cut_auxiliary_cameras(cameras, out_dir, tag, bag_start, bag_dur, dt_sync, vi
                 slice_video(src, dst, start_sec=a, duration_sec=b - a, ffmpeg_bin=ffmpeg_bin)
                 new.source_path = str(dst)
                 cut_at = a
-                if status == "unknown":
+                if wallclock_used:
+                    print(f"[aux] {cfg.camera_name}: aligned cut [{a:.1f}s..{b:.1f}s] using filename clock "
+                          f"offset {offset:+.1f}s (±{pad:.0f}s margin).")
+                elif status == "unknown":
                     print(f"[aux] {cfg.camera_name}: clock offset not calibrated; cut around the configured "
                           f"{offset:+.2f}s with a {pad:.0f}s margin.")
         new.time_offset_s = offset + video_start - cut_at
@@ -497,7 +561,7 @@ def trim_dataset_synchronized(
         if progress_callback:
             progress_callback("Trimming auxiliary cameras...", 0.85)
         aux_out = cut_auxiliary_cameras(aux_cameras, output_dir, "trimmed", bag_slice_start, mission_dur,
-                                        dt_sync, video_slice_start, ffmpeg_bin)
+                                        dt_sync, video_slice_start, ffmpeg_bin, primary_video=video_path)
 
     if progress_callback:
         progress_callback("Trim complete", 1.0)
@@ -676,7 +740,7 @@ def split_dataset_into_chunks(
             chunk_partner = chunk_dir / f"{partner.stem}_{cname}{partner.suffix}"
             _slice_lens(partner, chunk_partner, partner_times, requested_start, c_video_dur, ffmpeg_bin)
         aux_out = (cut_auxiliary_cameras(aux_cameras, chunk_dir, cname, c_start_bag, c_dur, dt_sync,
-                                         c_start_video, ffmpeg_bin) if aux_cameras else [])
+                                         c_start_video, ffmpeg_bin, primary_video=video_path) if aux_cameras else [])
 
         item = {
             "name": cname,

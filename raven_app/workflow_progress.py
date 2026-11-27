@@ -23,6 +23,17 @@ _MASKS_READY = re.compile(
     r'(?:\[\+\]\s+\d+ combined foreground masks ready|'
     r'\[\*\]\s+Reusing \d+ combined foreground masks)', re.IGNORECASE
 )
+_OPENMVS_DMAP_LINE = re.compile(
+    r'\[OpenMVS\]\s+Densify depth maps\s*\(pass\s+(\d+)/(\d+)\):\s*(\d+)/(\d+)', re.IGNORECASE
+)
+_OPENMVS_FUSE_LINE = re.compile(r'\[OpenMVS\]\s+Densify:\s*fusing depth maps', re.IGNORECASE)
+_OPENMVS_MESH_LINE = re.compile(
+    r'\[OpenMVS\]\s+(ReconstructMesh|TextureMesh):\s*(.+?)\s*\((\d+)/(\d+)\)', re.IGNORECASE
+)
+_OPENMVS_PREP_LINE = re.compile(r'\[\+\]\s+\d+\s+(?:fisheye|pinhole)\b.*photos prepared', re.IGNORECASE)
+_OPENMVS_GUIDANCE_LINE = re.compile(r'\[\+\]\s+LiDAR guidance:', re.IGNORECASE)
+_COLMAP_DONE_LINE = re.compile(r'\[\+\]\s+COLMAP 3DGS dataset generation complete:', re.IGNORECASE)
+_OPENMVS_QUALITY_WIDTH = {'draft': 1024, 'balanced': 1664, 'high': 2496, 'full': 3328}
 
 
 def parse_progress_line(line):
@@ -38,6 +49,36 @@ def parse_progress_line(line):
         done, total = int(match.group(1)), int(match.group(2))
         if total > 0:
             return {'kind': 'stage_fraction', 'fraction': max(0., min(1., done / total))}
+    match = _OPENMVS_DMAP_LINE.search(text)
+    if match:
+        p_idx, p_tot, done, total = (int(match.group(k)) for k in range(1, 5))
+        if p_tot > 0 and total > 0:
+            sub = ((p_idx - 1) + min(done, total) / total) / p_tot
+            return {
+                'kind': 'stage_fraction',
+                'fraction': round(0.20 + 0.50 * max(0., min(1., sub)), 4),
+                'detail': f'OpenMVS densification (pass {p_idx}/{p_tot}: {done}/{total} depth maps)',
+            }
+    if _OPENMVS_FUSE_LINE.search(text):
+        return {'kind': 'stage_fraction', 'fraction': 0.72, 'detail': 'OpenMVS: fusing dense point cloud'}
+    match = _OPENMVS_MESH_LINE.search(text)
+    if match:
+        prog, step_desc, done, total = match.group(1), match.group(2).strip(), int(match.group(3)), int(match.group(4))
+        if total > 0:
+            sub = max(0., min(1., done / total))
+            if prog.lower() == 'reconstructmesh':
+                frac = 0.76 + 0.12 * sub
+                label = f'OpenMVS mesh reconstruction: {step_desc} ({done}/{total})'
+            else:
+                frac = 0.88 + 0.10 * sub
+                label = f'OpenMVS mesh texturing: {step_desc} ({done}/{total})'
+            return {'kind': 'stage_fraction', 'fraction': round(frac, 4), 'detail': label}
+    if _OPENMVS_GUIDANCE_LINE.search(text):
+        return {'kind': 'stage_fraction', 'fraction': 0.20, 'detail': 'OpenMVS: estimating dense depth maps'}
+    if _OPENMVS_PREP_LINE.search(text):
+        return {'kind': 'stage_fraction', 'fraction': 0.14, 'detail': 'OpenMVS: computing LiDAR visibility'}
+    if _COLMAP_DONE_LINE.search(text):
+        return {'kind': 'stage_fraction', 'fraction': 0.08, 'detail': 'COLMAP 3DGS dataset ready'}
     if _MASKS_READY.search(text):
         return {'kind': 'masks_ready'}
     if '[SUCCESS] Unified Workflow Complete' in text:
@@ -87,7 +128,9 @@ def _active_slam_dir(root):
 def estimate_stage_seconds(output_dir, bag_path, insv_path, *,
                             use_masks=True, use_vulkan=True, export_colmap=True,
                             method='sfm', recalibrate=True, fps=None, lenses=2,
-                            remove_dynamic=False, rig_refine='none', mask_backend='vulkan'):
+                            remove_dynamic=False, rig_refine='none', mask_backend='vulkan',
+                            densify='off', dense_quality='balanced', dense_mesh=None,
+                            aux_images=0):
     """Estimate stage durations from cached artifacts, input sizes, and workload.
 
     Rates come from local runs (CUDA decode, Vulkan, TensorRT masks); the UI scales them by what
@@ -161,6 +204,32 @@ def estimate_stage_seconds(output_dir, bag_path, insv_path, *,
                 # standing-person vote: ~0.3 s per view of a 5.5 M point cloud on 6 threads
                 + (image_count * points / 18.5e6 if remove_dynamic and use_masks else 0.0))
 
+    # Count any auxiliary camera frames on disk too, since OpenMVS densifies all cameras
+    extra_images = int(aux_images or 0)
+    if images_dir.is_dir():
+        try:
+            for sub in images_dir.iterdir():
+                if sub.is_dir() and sub.name not in ('cam0', 'cam1'):
+                    extra_images += sum(
+                        1 for p in sub.iterdir()
+                        if p.is_file() and p.suffix.lower() in {'.jpg', '.jpeg', '.png'}
+                    )
+        except OSError:
+            pass
+    dense_image_count = image_count + extra_images
+
+    stage7 = (20.0 + points / 200_000. + 0.05 * image_count) if export_colmap else 20.0
+    if export_colmap and densify == 'openmvs':
+        width = _OPENMVS_QUALITY_WIDTH.get(str(dense_quality or 'balanced').lower(), 1664)
+        q_scale = (width / 1664.0) ** 2
+        # Calibrated from RTX GPU runs: ~0.22 s/img prep+guidance + ~1.10 s/img PatchMatch+fusion @ 1664 px
+        stage7 += dense_image_count * (0.22 + 1.10 * q_scale)
+        if dense_mesh:
+            mesh_rate = 0.20 if str(dense_mesh).lower() == 'ply' else 0.55
+            stage7 += dense_image_count * mesh_rate * max(0.5, q_scale ** 0.5)
+    elif export_colmap and densify == 'roma':
+        stage7 += 60.0 + 0.4 * dense_image_count
+
     return [
         1.0 if frames_ready else (max(20., video_bytes / 22e6) if video_bytes else 0.1 * image_count),
         5.0,
@@ -168,7 +237,7 @@ def estimate_stage_seconds(output_dir, bag_path, insv_path, *,
         alignment_seconds,
         mask_stage,
         colorize,
-        (20.0 + points / 200_000. + 0.05 * image_count) if export_colmap else 20.0,
+        stage7,
     ]
 
 

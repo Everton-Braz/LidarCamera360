@@ -40,6 +40,7 @@ LIDAR_SIGMA, LIDAR_RADIUS, LIDAR_FLAT, LIDAR_OFF = 0.015, 0.25, 0.012, 0.12
 HOLDOUT = 10                                       # one track in 10 only judges the result
 MIN_RANGE, MAX_RANGE = 0.3, 60.0
 MAX_READOUT_S, MAX_LEVER_M, MAX_SHIFT_M = 0.12, 0.10, 0.15      # beyond these the adjustment is not believed
+MAX_MEDIAN_SHIFT_M, MAX_OUTLIER_FRAME_SHARE, MAX_FRAME_TURN_DEG = 0.06, 0.10, 5.0
 SPEED_STEP_S = 0.06
 LENS_SIZE = 20                                     # parameters of a lens: turn 3, lever 3, intrinsics 12, readout 2
 K_SCALE = np.array([1.0] * 4 + [1e-3] * 8)         # pixels, then distortion in thousandths
@@ -298,7 +299,7 @@ class _Adjustment:
         return X + dp
 
 
-def _lidar_planes(tree, lidar, X):
+def _lidar_planes(tree, lidar, X, *, off_limit=LIDAR_OFF):
     """Local LiDAR plane (normal, point, usable) of each track point."""
     finite = np.isfinite(X).all(1)
     far, index = np.full(len(X), np.inf), np.zeros((len(X), 12), int)
@@ -311,7 +312,7 @@ def _lidar_planes(tree, lidar, X):
     spread, axes = np.linalg.eigh(np.einsum('nki,nkj->nij', u, u) / 12)
     spread, normal = np.sqrt(np.maximum(spread, 0)), axes[:, :, 0]
     off = np.einsum('ni,ni->n', np.where(finite[:, None], X, 0) - centre, normal)
-    ok = finite & (far < LIDAR_RADIUS) & (spread[:, 0] < LIDAR_FLAT) & (spread[:, 1] > 0.02) & (np.abs(off) < LIDAR_OFF)
+    ok = finite & (far < LIDAR_RADIUS) & (spread[:, 0] < LIDAR_FLAT) & (spread[:, 1] > 0.02) & (np.abs(off) < off_limit)
     return normal, centre, ok
 
 
@@ -403,15 +404,32 @@ def _refine(colmap_dir, cameras, images, run_dir, lidar_xyz, when, log):
             planes = _lidar_planes(tree, lidar, X)
         X = ba.step(X, a, planes)
         a = ba.prune(X, a, limit)
+    raw_shift = np.linalg.norm(ba.df[:, 3:], axis=1)
+    raw_turn_deg = np.degrees(np.linalg.norm(ba.df[:, :3], axis=1))
+    outlier = (raw_shift > MAX_SHIFT_M) | (raw_turn_deg > MAX_FRAME_TURN_DEG)
+    frames_ok = (not outlier.any()) if len(raw_shift) < 10 else (
+        float(np.median(raw_shift)) < MAX_MEDIAN_SHIFT_M and float(outlier.mean()) <= MAX_OUTLIER_FRAME_SHARE
+    )
+    reverted = 0
+    if frames_ok and outlier.any():
+        # Weakly constrained frames keep their LiDAR pose rather than rejecting the whole rig & rolling shutter
+        ba.df[outlier] = 0.0
+        reverted = int(outlier.sum())
     after = fit(test)[1]
     both = np.isfinite(before) & np.isfinite(after)
-    old, new = float(np.median(before[both])), float(np.median(after[both]))
+    old = float(np.median(before[both])) if both.any() else float('nan')
+    new = float(np.median(after[both])) if both.any() else float('nan')
+    final_train_err = fit(a)[1] if reverted else ba.errors(X, a)
+    final_median_px = float(np.nanmedian(final_train_err)) if np.isfinite(final_train_err).any() else float('nan')
     M, centre, _ = ba.poses()
     shift = np.linalg.norm(ba.df[:, 3:], axis=1)
     report = {'observations': int(len(a)), 'held_out_px_before': round(old, 3), 'held_out_px': round(new, 3),
-              'median_px_before': round(start, 3), 'median_px': round(float(np.median(ba.errors(X, a))), 3),
+              'median_px_before': round(start, 3), 'median_px': round(final_median_px, 3),
               'rolling_shutter': motion is not None,
-              'frame_shift_cm': {'median': round(float(np.median(shift)) * 100, 2), 'max': round(float(shift.max()) * 100, 2)},
+              'frame_shift_cm': {'median': round(float(np.median(shift)) * 100, 2),
+                                 'max': round(float(shift.max()) * 100, 2),
+                                 'max_raw': round(float(raw_shift.max()) * 100, 2),
+                                 'reverted_frames': reverted},
               'lenses': [{'camera_id': int(c), 'readout_ms': round(float(ba.dl[k, 19]) * 1000, 2),
                           'readout_across_ms': round(float(ba.dl[k, 18]) * 1000, 2),
                           'lever_cm': [round(float(x) * 100, 2) for x in ba.dl[k, 3:6]],
@@ -419,7 +437,8 @@ def _refine(colmap_dir, cameras, images, run_dir, lidar_xyz, when, log):
                           'focal_px': [round(float(x), 2) for x in ba.intrinsics()[k, :2]]}
                          for k, c in enumerate(lens_ids)]}
     sane = (np.isfinite(new) and np.abs(ba.dl[:, 18:]).max() < MAX_READOUT_S
-            and np.linalg.norm(ba.dl[:, 3:6], axis=1).max() < MAX_LEVER_M and shift.max() < MAX_SHIFT_M)
+            and np.linalg.norm(ba.dl[:, 3:6], axis=1).max() < MAX_LEVER_M
+            and frames_ok and shift.max() <= MAX_SHIFT_M)
     if not sane or new > 0.97 * old:
         report.update(status='rejected', reason=f'held-out tracks: {old:.2f} px before, {new:.2f} px after'
                       if sane else 'the adjustment moved farther than a rig can')
@@ -434,7 +453,8 @@ def _refine(colmap_dir, cameras, images, run_dir, lidar_xyz, when, log):
         if motion is not None and motion[2][j]:
             shutter[k] = (ba.dl[lens[j], 18:].copy(), _apply(M[j:j + 1], w[j:j + 1])[0], _apply(M[j:j + 1], v[j:j + 1])[0])
     log(f'[+] Photo alignment: tracks kept out of it fit to {new:.2f} px (were {old:.2f})'
-        + (', rolling shutter ' + ' / '.join(f"{abs(x['readout_ms']):.1f}" for x in report['lenses']) + ' ms' if motion else ''))
+        + (', rolling shutter ' + ' / '.join(f"{abs(x['readout_ms']):.1f}" for x in report['lenses']) + ' ms' if motion else '')
+        + (f' ({reverted} outlier frame(s) kept at LiDAR pose)' if reverted else ''))
     return new_cameras, new_images, shutter if motion is not None else None, report
 
 
@@ -483,3 +503,566 @@ def shutter_maps(camera, size, rays_of, base, motion, inverse):
     move = cv2.resize((px - first).astype(np.float32).reshape(low, low, 2), (size, size), interpolation=cv2.INTER_LINEAR)
     mx, my, inside = base[0] + move[..., 0], base[1] + move[..., 1], base[2]
     return mx, my, inside & (mx >= 0) & (my >= 0) & (mx <= w - 1) & (my <= h - 1)
+
+
+# --- auxiliary pinhole/rectilinear bundle adjustment against aligned rig + LiDAR ---------------
+AUX_MODELS = frozenset({'PINHOLE', 'SIMPLE_PINHOLE', 'SIMPLE_RADIAL', 'RADIAL', 'OPENCV', 'FULL_OPENCV'})
+AUX_ROUNDS = [25.0, 20.0, 15.0, 12.0, 8.0, 6.0, 5.0, 4.0, 4.0, 4.0]
+AUX_LIDAR_OFF_EARLY = 0.25
+AUX_LIDAR_OFF_LATE = 0.15
+AUX_PRIOR_TURN_RAD = np.radians(4.0)
+AUX_PRIOR_SHIFT_XY_M = 0.06
+AUX_PRIOR_SHIFT_Z_M = 0.25
+AUX_SEQ_TURN_RAD = np.radians(0.6)
+AUX_SEQ_SHIFT_M = 0.05
+AUX_SEQ_MAX_STEP_M = 2.5
+AUX_MAX_SHIFT_M = 0.50
+AUX_MAX_TURN_DEG = 10.0
+
+
+def _aux_unpack_params(model: str, params):
+    """Return (fx, fy, cx, cy, radial_num, radial_den, p1, p2, r2_limit) for supported rectilinear models."""
+    from raven_app.openmvs_dense import _PINHOLE_MAX_R2, _pinhole_monotone_r2_limit
+
+    m = str(model).upper()
+    p = [float(v) for v in params]
+    if m == 'SIMPLE_PINHOLE':
+        fx = fy = p[0]
+        cx, cy = p[1], p[2]
+        return fx, fy, cx, cy, (), (), 0.0, 0.0, _PINHOLE_MAX_R2
+    if m == 'PINHOLE':
+        return p[0], p[1], p[2], p[3], (), (), 0.0, 0.0, _PINHOLE_MAX_R2
+    if m in ('SIMPLE_RADIAL', 'RADIAL'):
+        fx = fy = p[0]
+        cx, cy = p[1], p[2]
+        rad = tuple(p[3:5])
+        return fx, fy, cx, cy, rad, (), 0.0, 0.0, _pinhole_monotone_r2_limit(rad)
+    if m == 'OPENCV':
+        fx, fy, cx, cy = p[:4]
+        vals = (p[4:] + [0.0] * 4)[:4]
+        rad = (vals[0], vals[1])
+        return fx, fy, cx, cy, rad, (), vals[2], vals[3], _pinhole_monotone_r2_limit(rad)
+    if m == 'FULL_OPENCV':
+        fx, fy, cx, cy = p[:4]
+        vals = (p[4:] + [0.0] * 8)[:8]
+        return fx, fy, cx, cy, (vals[0], vals[1], vals[4]), (vals[5], vals[6], vals[7]), vals[2], vals[3], _PINHOLE_MAX_R2
+    raise ValueError(f'Unsupported auxiliary camera model: {model}')
+
+
+def _project_aux(Xc, model: str, params, jacobian=False):
+    """Project 3D camera-frame points (N,3) under a rectilinear COLMAP camera model."""
+    fx, fy, cx, cy, r_num, r_den, p1, p2, r2_limit = _aux_unpack_params(model, params)
+    x, y, z = Xc[:, 0], Xc[:, 1], Xc[:, 2]
+    valid = np.isfinite(Xc).all(axis=1) & (z > 1e-4)
+    inv_z = np.where(valid, 1.0 / np.maximum(z, 1e-4), 0.0)
+    u = np.where(valid, x * inv_z, 0.0)
+    v = np.where(valid, y * inv_z, 0.0)
+    r2 = u * u + v * v
+
+    num = np.ones_like(r2)
+    dnum = np.zeros_like(r2)
+    p_pow = r2
+    p_prev = np.ones_like(r2)
+    for idx, k in enumerate(r_num, 1):
+        num = num + k * p_pow
+        dnum = dnum + idx * k * p_prev
+        p_prev = p_pow
+        p_pow = p_pow * r2
+
+    if r_den:
+        den = np.ones_like(r2)
+        dden = np.zeros_like(r2)
+        p_pow = r2
+        p_prev = np.ones_like(r2)
+        for idx, k in enumerate(r_den, 1):
+            den = den + k * p_pow
+            dden = dden + idx * k * p_prev
+            p_prev = p_pow
+            p_pow = p_pow * r2
+        safe_den = np.where(np.abs(den) > 0.1, den, 1.0)
+        rad = num / safe_den
+        valid = valid & (r2 <= r2_limit) & (den > 0.1) & (rad > 0.1)
+        drad = (dnum * safe_den - num * dden) / (safe_den * safe_den)
+    else:
+        rad = num
+        drad = dnum
+        valid = valid & (r2 <= r2_limit) & (rad > 0.1)
+
+    ud = u * rad + 2.0 * p1 * u * v + p2 * (r2 + 2.0 * u * u)
+    vd = v * rad + 2.0 * p2 * u * v + p1 * (r2 + 2.0 * v * v)
+    px = np.column_stack([fx * ud + cx, fy * vd + cy])
+    if not jacobian:
+        return px, valid
+
+    du_u = rad + 2.0 * u * u * drad + 2.0 * p1 * v + 6.0 * p2 * u
+    du_v = 2.0 * u * v * drad + 2.0 * p1 * u + 2.0 * p2 * v
+    dv_u = 2.0 * u * v * drad + 2.0 * p2 * v + 2.0 * p1 * u
+    dv_v = rad + 2.0 * v * v * drad + 2.0 * p2 * u + 6.0 * p1 * v
+    zeros = np.zeros_like(u)
+    ones = np.ones_like(u)
+    du_dXc = inv_z[:, None] * np.column_stack([ones, zeros, -u])
+    dv_dXc = inv_z[:, None] * np.column_stack([zeros, ones, -v])
+    Jx = np.stack([
+        fx * (du_u[:, None] * du_dXc + du_v[:, None] * dv_dXc),
+        fy * (dv_u[:, None] * du_dXc + dv_v[:, None] * dv_dXc),
+    ], axis=1)
+    return px, Jx, valid
+
+
+def _unproject_aux(xy, model: str, params):
+    """Unit camera-frame bearing vectors (N,3) of pixels under a rectilinear COLMAP camera model."""
+    fx, fy, cx, cy, r_num, r_den, p1, p2, r2_limit = _aux_unpack_params(model, params)
+    ud = (xy[:, 0] - cx) / fx
+    vd = (xy[:, 1] - cy) / fy
+    u, v = ud.copy(), vd.copy()
+    if r_num or r_den or p1 != 0.0 or p2 != 0.0:
+        for _ in range(8):
+            r2 = np.minimum(u * u + v * v, r2_limit)
+            num = np.ones_like(r2)
+            p_pow = r2
+            for k in r_num:
+                num = num + k * p_pow
+                p_pow = p_pow * r2
+            den = np.ones_like(r2)
+            p_pow = r2
+            for k in r_den:
+                den = den + k * p_pow
+                p_pow = p_pow * r2
+            scale = np.maximum(np.where(np.abs(den) > 0.1, num / np.where(np.abs(den) > 0.1, den, 1.0), 1.0), 0.1)
+            tx = 2.0 * p1 * u * v + p2 * (r2 + 2.0 * u * u)
+            ty = 2.0 * p2 * u * v + p1 * (r2 + 2.0 * v * v)
+            u = (ud - tx) / scale
+            v = (vd - ty) / scale
+    rays = np.column_stack([u, v, np.ones_like(u)])
+    norms = np.linalg.norm(rays, axis=1, keepdims=True)
+    return rays / np.maximum(norms, 1e-12)
+
+
+def _triangulate_rays(op, obs_dirs, obs_centres, n_points):
+    """Linear ray-intersection triangulation returning (n_points, 3) world coordinates (NaN where ill-conditioned)."""
+    good = np.isfinite(obs_dirs).all(axis=1)
+    P = np.eye(3)[None, :, :] - obs_dirs[good][:, :, None] * obs_dirs[good][:, None, :]
+    A = pose_ba._scatter(op[good], P, n_points)
+    g = pose_ba._scatter(op[good], _apply(P, obs_centres[good]), n_points)
+    ok = np.linalg.det(A) > 1e-6
+    X = np.full((n_points, 3), np.nan)
+    if ok.any():
+        X[ok] = np.linalg.solve(A[ok], g[ok][:, :, None])[:, :, 0]
+    return X
+
+
+def refine_auxiliary_cameras(cameras, images, *, run_dir, lidar_xyz, log=print):
+    """Bundle-adjust auxiliary rectilinear camera poses against the LiDAR surface and aligned primary rig tracks.
+
+    Auxiliary cameras (`cam2`, etc.) initially inherit global Sim(3) SfM poses that can bow several centimetres off
+    the true metric LiDAR surface or diverge from the locally aligned fisheye rig (`cam0`/`cam1`). This solver keeps
+    all primary fisheye poses fixed, triangulates shared and internal SfM tracks from the auxiliary photos, gates any
+    cross-camera primary observations by reprojection consistency (dropping mis-registered SfM frames), and jointly
+    optimizes the auxiliary poses and 3D points with LiDAR surface-plane constraints and smooth trajectory priors.
+
+    Returns ``(new_images, report)``. If rejected or skipped, ``new_images`` equals ``images``.
+    """
+    from scipy import sparse as sp
+    from scipy.sparse.linalg import spsolve
+
+    def skip(reason):
+        log(f'[*] Auxiliary alignment skipped: {reason}')
+        return list(images), {'status': 'skipped', 'reason': reason}
+
+    run_dir = Path(run_dir)
+    tracks = _tracks(run_dir)
+    if not tracks:
+        return skip('the run has no SfM feature tracks')
+
+    aux_indices = [
+        k for k, (name, cid, _, _) in enumerate(images)
+        if not name.replace('\\', '/').startswith(('cam0/', 'cam1/'))
+        and str(cameras[cid][0]).upper() in AUX_MODELS
+    ]
+    if len(aux_indices) < 3:
+        return skip('fewer than 3 rectilinear auxiliary photos in the export')
+
+    fix_indices = [
+        k for k, (name, cid, _, _) in enumerate(images)
+        if name.replace('\\', '/').startswith(('cam0/', 'cam1/'))
+        and thin_prism_params(cameras[cid][0], cameras[cid][3]) is not None
+    ]
+
+    # Gather auxiliary observations (raw point3D ids)
+    aux_oi, aux_pid, aux_xy = [], [], []
+    aux_names = []
+    for j, img_idx in enumerate(aux_indices):
+        name = images[img_idx][0].replace('\\', '/')
+        aux_names.append(name)
+        obs = tracks.get(name)
+        if obs is not None and len(obs[1]) > 0:
+            xy_i, pid_i = obs
+            aux_oi.append(np.full(len(pid_i), j, dtype=np.int64))
+            aux_pid.append(pid_i.astype(np.int64))
+            aux_xy.append(xy_i.astype(np.float64))
+    if not aux_oi:
+        return skip('no SfM tracks match the auxiliary photos')
+
+    raw_oi = np.concatenate(aux_oi)
+    raw_pid = np.concatenate(aux_pid)
+    raw_xy = np.concatenate(aux_xy)
+    uniq_pid, inv_pid, counts = np.unique(raw_pid, return_inverse=True, return_counts=True)
+    # Keep points observed by at least 2 auxiliary photos so initial triangulation does not depend on unverified SfM rig poses
+    multi = counts[inv_pid] >= 2
+    if multi.sum() < 100:
+        return skip(f'only {int(multi.sum())} multi-view auxiliary track observations')
+    raw_oi, raw_pid, raw_xy = raw_oi[multi], raw_pid[multi], raw_xy[multi]
+    kept_pids, op_aux = np.unique(raw_pid, return_inverse=True)
+    n_aux = len(aux_indices)
+    n_points = len(kept_pids)
+    pid_to_compact = {int(pid): idx for idx, pid in enumerate(kept_pids)}
+
+    # Gather fixed primary camera observations referencing those same 3D points
+    fix_oi, fix_op, fix_xy = [], [], []
+    for j, img_idx in enumerate(fix_indices):
+        name = images[img_idx][0].replace('\\', '/')
+        obs = tracks.get(name)
+        if obs is None or len(obs[1]) == 0:
+            continue
+        xy_i, pid_i = obs
+        mapped = np.array([pid_to_compact.get(int(p), -1) for p in pid_i], dtype=np.int64)
+        hit = mapped >= 0
+        if hit.any():
+            fix_oi.append(np.full(int(hit.sum()), j, dtype=np.int64))
+            fix_op.append(mapped[hit])
+            fix_xy.append(xy_i[hit].astype(np.float64))
+    has_fix = bool(fix_oi)
+    if has_fix:
+        oi_fix_all = np.concatenate(fix_oi)
+        op_fix_all = np.concatenate(fix_op)
+        xy_fix_all = np.concatenate(fix_xy)
+    else:
+        oi_fix_all = np.zeros(0, np.int64)
+        op_fix_all = np.zeros(0, np.int64)
+        xy_fix_all = np.zeros((0, 2), np.float64)
+
+    R0_aux = np.array([images[k][2] for k in aux_indices], dtype=np.float64)
+    C0_aux = np.array([images[k][3] for k in aux_indices], dtype=np.float64)
+    aux_cids = [images[k][1] for k in aux_indices]
+    aux_cams = {cid: cameras[cid] for cid in set(aux_cids)}
+    aux_cam_by_img = np.array(aux_cids, dtype=np.int64)
+    unit_aux = float(np.median([_aux_unpack_params(c[0], c[3])[0] for c in aux_cams.values()])) / REFERENCE_FOCAL
+    aux_px_scale = max(1.0, 0.5 * unit_aux)
+
+    if fix_indices:
+        R_fix = np.array([images[k][2] for k in fix_indices], dtype=np.float64)
+        C_fix = np.array([images[k][3] for k in fix_indices], dtype=np.float64)
+        K_fix = np.array([thin_prism_params(cameras[images[k][1]][0], cameras[images[k][1]][3])
+                          for k in fix_indices], dtype=np.float64)
+        unit_fix = float(np.median(K_fix[:, 0])) / REFERENCE_FOCAL
+    else:
+        R_fix = np.zeros((0, 3, 3), dtype=np.float64)
+        C_fix = np.zeros((0, 3), dtype=np.float64)
+        K_fix = np.zeros((0, 12), dtype=np.float64)
+        unit_fix = 1.0
+
+    # Precompute camera-frame bearings for triangulation (fixed across pose updates)
+    b_aux = np.full((len(raw_oi), 3), np.nan, dtype=np.float64)
+    for cid, (model, _, _, params) in aux_cams.items():
+        mask = aux_cam_by_img[raw_oi] == cid
+        if mask.any():
+            b_aux[mask] = _unproject_aux(raw_xy[mask], model, params)
+
+    judge = (kept_pids[op_aux] % HOLDOUT) == 0
+    if int((~judge).sum()) < 50 or int(judge.sum()) < 10:
+        return skip(f'insufficient held-out/train auxiliary observations ({int(judge.sum())}/{int((~judge).sum())})')
+
+    R_cur = R0_aux.copy()
+    C_cur = C0_aux.copy()
+
+    def eval_aux(sel, R_m, C_m, X_pts):
+        Xc = np.einsum('nij,nj->ni', R_m[raw_oi[sel]], X_pts[op_aux[sel]] - C_m[raw_oi[sel]])
+        err = np.full(len(sel), np.nan, dtype=np.float64)
+        for cid, (model, _, _, params) in aux_cams.items():
+            m = aux_cam_by_img[raw_oi[sel]] == cid
+            if not m.any():
+                continue
+            px, ok = _project_aux(Xc[m], model, params, jacobian=False)
+            d = np.linalg.norm(px - raw_xy[sel[m]], axis=1)
+            rng = np.linalg.norm(Xc[m], axis=1)
+            ok = ok & (rng > MIN_RANGE) & (rng < MAX_RANGE)
+            err[m] = np.where(ok, d, np.nan)
+        return err
+
+    def triangulate_subset(sel, R_m, C_m):
+        dirs = np.einsum('nji,nj->ni', R_m[raw_oi[sel]], b_aux[sel])
+        return _triangulate_rays(op_aux[sel], dirs, C_m[raw_oi[sel]], n_points)
+
+    tree = lidar = None
+    if lidar_xyz is not None and len(lidar_xyz) > 1000:
+        lidar = np.asarray(lidar_xyz, dtype=np.float64)
+        lidar = lidar[_voxel_thin(lidar, 0.02)]
+        tree = cKDTree(lidar)
+
+    test_sel = np.flatnonzero(judge)
+    X_test_before = triangulate_subset(test_sel, R_cur, C_cur)
+    e_test_before = eval_aux(test_sel, R_cur, C_cur, X_test_before)
+    before_px = float(np.nanmedian(e_test_before)) if np.isfinite(e_test_before).any() else float('nan')
+
+    def measure_lidar_gap(X_pts, sel_mask):
+        if tree is None:
+            return None, None
+        pts_used = np.unique(op_aux[sel_mask])
+        pts_sub = X_pts[pts_used]
+        n_pts, c_pts, ok_pts = _lidar_planes(tree, lidar, pts_sub, off_limit=AUX_LIDAR_OFF_EARLY)
+        if not ok_pts.any():
+            return None, None
+        gaps = np.abs(np.einsum('ni,ni->n', pts_sub[ok_pts] - c_pts[ok_pts], n_pts[ok_pts])) * 100.0
+        return round(float(np.median(gaps)), 2), round(float(np.percentile(gaps, 90)), 2)
+
+    lidar_med_before, lidar_p90_before = measure_lidar_gap(X_test_before, test_sel)
+
+    # Prune training aux observations initially
+    a = np.flatnonzero(~judge)
+    X = triangulate_subset(a, R_cur, C_cur)
+    e_init = eval_aux(a, R_cur, C_cur, X)
+    a = a[np.isfinite(e_init) & (e_init < 40.0 * aux_px_scale)]
+    a = a[np.bincount(op_aux[a], minlength=n_points)[op_aux[a]] >= 2]
+    if len(a) < 50:
+        return skip('too few auxiliary feature tracks agree with initial poses')
+
+    # Gate fixed cam0/cam1 observations against aux-triangulated X (drops mis-registered SfM frames)
+    a_fix = np.zeros(0, dtype=np.int64)
+    if has_fix and len(oi_fix_all):
+        Xc_f = np.einsum('nij,nj->ni', R_fix[oi_fix_all], X[op_fix_all] - C_fix[oi_fix_all])
+        with np.errstate(invalid='ignore'):
+            px_f = project_thin_prism(Xc_f, K_fix[oi_fix_all])
+        ef = np.linalg.norm(px_f - xy_fix_all, axis=1)
+        rng_f = np.linalg.norm(Xc_f, axis=1)
+        a_fix = np.flatnonzero(
+            np.isfinite(ef) & np.isfinite(X[op_fix_all]).all(axis=1)
+            & (ef < 25.0 * unit_fix) & (rng_f > MIN_RANGE) & (rng_f < MAX_RANGE)
+        )
+
+    # Sequential smoothness edges connecting adjacent frames of the same auxiliary camera
+    seq_edges = []
+    cam_groups = {}
+    for j, name in enumerate(aux_names):
+        cam_key = name.split('/', 1)[0]
+        cam_groups.setdefault(cam_key, []).append((name, j))
+    for cam_key, items in cam_groups.items():
+        items.sort(key=lambda item: item[0])
+        for (_, j0), (_, j1) in zip(items[:-1], items[1:]):
+            if np.linalg.norm(C0_aux[j1] - C0_aux[j0]) <= AUX_SEQ_MAX_STEP_M:
+                seq_edges.append((j0, j1))
+    if seq_edges:
+        seq_edges_arr = np.asarray(seq_edges, dtype=np.int64)
+        w_seq = np.r_[[AUX_SEQ_TURN_RAD ** -2] * 3, [AUX_SEQ_SHIFT_M ** -2] * 3]
+        rows_seq, cols_seq, vals_seq = [], [], []
+        for idx_k in range(6):
+            j0 = 6 * seq_edges_arr[:, 0] + idx_k
+            j1 = 6 * seq_edges_arr[:, 1] + idx_k
+            wk = np.full(len(seq_edges_arr), w_seq[idx_k], dtype=np.float64)
+            rows_seq.extend([j0, j1, j0, j1])
+            cols_seq.extend([j0, j1, j1, j0])
+            vals_seq.extend([wk, wk, -wk, -wk])
+        H_seq = sp.coo_matrix(
+            (np.concatenate(vals_seq), (np.concatenate(rows_seq), np.concatenate(cols_seq))),
+            shape=(6 * n_aux, 6 * n_aux),
+        ).tocsc()
+    else:
+        seq_edges_arr = np.zeros((0, 2), dtype=np.int64)
+        H_seq = sp.csc_matrix((6 * n_aux, 6 * n_aux), dtype=np.float64)
+
+    prior_diag = np.r_[
+        [AUX_PRIOR_TURN_RAD ** -2] * 3,
+        [AUX_PRIOR_SHIFT_XY_M ** -2] * 2,
+        [AUX_PRIOR_SHIFT_Z_M ** -2],
+    ]
+    huber_aux = HUBER_PX * aux_px_scale
+    huber_fix = HUBER_PX * unit_fix
+    planes = None
+
+    log(f'[*] Auxiliary camera alignment: {len(a):,} obs across {n_aux} photos, '
+        f'{len(a_fix):,} rig anchor obs, before={before_px:.2f} px'
+        + (f', LiDAR med={lidar_med_before:.2f} cm (p90={lidar_p90_before:.2f} cm)'
+           if lidar_med_before is not None else ''))
+
+    for it, limit in enumerate(AUX_ROUNDS):
+        if tree is not None and it % 2 == 0:
+            off_lim = AUX_LIDAR_OFF_EARLY if it < 4 else AUX_LIDAR_OFF_LATE
+            planes = _lidar_planes(tree, lidar, X, off_limit=off_lim)
+
+        Hff = np.zeros((n_aux, 6, 6), dtype=np.float64)
+        gf = np.zeros((n_aux, 6), dtype=np.float64)
+        Hpp = np.zeros((n_points, 3, 3), dtype=np.float64)
+        gp = np.zeros((n_points, 3), dtype=np.float64)
+        blocks, rows_ef, cols_ef = [], [], []
+
+        for chunk in np.array_split(a, max(1, len(a) // 60_000)):
+            f = raw_oi[chunk]
+            p = op_aux[chunk]
+            Xc = np.einsum('nij,nj->ni', R_cur[f], X[p] - C_cur[f])
+            cids_c = aux_cam_by_img[f]
+            px = np.zeros((len(chunk), 2), dtype=np.float64)
+            Jx = np.zeros((len(chunk), 2, 3), dtype=np.float64)
+            ok = np.zeros(len(chunk), dtype=bool)
+            for cid, (model, _, _, params) in aux_cams.items():
+                m = cids_c == cid
+                if m.any():
+                    px[m], Jx[m], ok[m] = _project_aux(Xc[m], model, params, jacobian=True)
+            ok = ok & np.isfinite(X[p]).all(axis=1)
+            if not ok.any():
+                continue
+            f, p, Xc, px, Jx, r_obs = f[ok], p[ok], Xc[ok], px[ok], Jx[ok], raw_xy[chunk[ok]]
+            r = px - r_obs
+            e = np.linalg.norm(r, axis=1)
+            w = np.where(e < huber_aux, 1.0, huber_aux / np.maximum(e, 1e-12))
+            Jp = np.einsum('nij,njk->nik', Jx, R_cur[f])
+            Jf = np.concatenate([-np.einsum('nij,njk->nik', Jx, _skew(Xc)), -Jp], axis=2)
+            wJf = Jf * w[:, None, None]
+            wJp = Jp * w[:, None, None]
+            Hff += pose_ba._scatter(f, np.einsum('nki,nkj->nij', wJf, Jf), n_aux)
+            gf += pose_ba._scatter(f, np.einsum('nki,nk->ni', wJf, r), n_aux)
+            Hpp += pose_ba._scatter(p, np.einsum('nki,nkj->nij', wJp, Jp), n_points)
+            gp += pose_ba._scatter(p, np.einsum('nki,nk->ni', wJp, r), n_points)
+            blocks.append(np.einsum('nki,nkj->nij', wJf, Jp))
+            rows_ef.append(f)
+            cols_ef.append(p)
+
+        if not blocks:
+            break
+
+        if len(a_fix) > 0:
+            i_f = oi_fix_all[a_fix]
+            p_f = op_fix_all[a_fix]
+            Xc_f = np.einsum('nij,nj->ni', R_fix[i_f], X[p_f] - C_fix[i_f])
+            with np.errstate(invalid='ignore'):
+                px_f, Jx_f, _ = project_thin_prism(Xc_f, K_fix[i_f], jacobian=True)
+            r_f = px_f - xy_fix_all[a_fix]
+            e_f = np.linalg.norm(r_f, axis=1)
+            ok_f = np.isfinite(e_f) & np.isfinite(Jx_f).all(axis=(1, 2))
+            if ok_f.any():
+                i_f, p_f, Jx_f, r_f, e_f = i_f[ok_f], p_f[ok_f], Jx_f[ok_f], r_f[ok_f], e_f[ok_f]
+                w_f = np.where(e_f < huber_fix, 1.0, huber_fix / np.maximum(e_f, 1e-12))
+                Jp_f = np.einsum('nij,njk->nik', Jx_f, R_fix[i_f])
+                wJp_f = Jp_f * w_f[:, None, None]
+                Hpp += pose_ba._scatter(p_f, np.einsum('nki,nkj->nij', wJp_f, Jp_f), n_points)
+                gp += pose_ba._scatter(p_f, np.einsum('nki,nk->ni', wJp_f, r_f), n_points)
+
+        if planes is not None:
+            normal, point, ok_pl = planes
+            ok_pl = ok_pl & np.isfinite(X).all(axis=1)
+            off = np.where(ok_pl, np.einsum('ni,ni->n', np.where(ok_pl[:, None], X - point, 0.0), normal), 0.0)
+            w_pl = ok_pl * np.minimum(1.0, 2.0 * LIDAR_SIGMA / np.maximum(np.abs(off), 1e-9)) / (LIDAR_SIGMA ** 2)
+            Hpp += w_pl[:, None, None] * normal[:, :, None] * normal[:, None, :]
+            gp += (w_pl * off)[:, None] * normal
+
+        df_rot = Rot.from_matrix(np.einsum('nij,nkj->nik', R_cur, R0_aux)).as_rotvec()
+        df_pos = C_cur - C0_aux
+        df_state = np.hstack([df_rot, df_pos])
+        Hff += np.diag(prior_diag)
+        gf += prior_diag * df_state
+
+        g_total = gf.ravel() + (H_seq @ df_state.ravel())
+        Hi = np.linalg.inv(Hpp + 1e-3 * np.eye(3))
+        b_arr = np.concatenate(blocks)
+        r_arr = np.concatenate(rows_ef)
+        c_arr = np.concatenate(cols_ef)
+        order = np.argsort(r_arr, kind='stable')
+        start = np.r_[0, np.cumsum(np.bincount(r_arr, minlength=n_aux))]
+        Ef = sp.bsr_matrix((b_arr[order], c_arr[order], start), shape=(6 * n_aux, 3 * n_points)).tocsc()
+        inv_sp = sp.bsr_matrix((Hi, np.arange(n_points), np.arange(n_points + 1)),
+                               shape=(3 * n_points, 3 * n_points)).tocsc()
+        Hff_sp = sp.bsr_matrix((Hff, np.arange(n_aux), np.arange(n_aux + 1)),
+                               shape=(6 * n_aux, 6 * n_aux)).tocsc()
+        EfC = Ef @ inv_sp
+        S_mat = (Hff_sp + H_seq - (EfC @ Ef.T)).tocsc()
+        diag_s = np.maximum(np.abs(S_mat.diagonal()), 1e-3)
+        S_reg = S_mat + sp.diags(1e-4 * diag_s, format='csc')
+        rhs = g_total - (EfC @ gp.ravel())
+        step_x = -spsolve(S_reg, rhs)
+        if not np.all(np.isfinite(step_x)):
+            break
+
+        step_f = step_x.reshape(n_aux, 6)
+        max_pos_step = float(np.linalg.norm(step_f[:, 3:], axis=1).max())
+        max_rot_step = float(np.linalg.norm(step_f[:, :3], axis=1).max())
+        damp_scale = min(1.0, 0.25 / max(max_pos_step, 1e-9), 0.15 / max(max_rot_step, 1e-9))
+        step_f = step_f * damp_scale
+        step_x = step_f.ravel()
+
+        R_cur = np.einsum('nij,njk->nik', _exp(step_f[:, :3]), R_cur)
+        C_cur = C_cur + step_f[:, 3:]
+        dp = -_apply(Hi, gp + (Ef.T @ step_x).reshape(n_points, 3))
+        dp[np.linalg.norm(dp, axis=1) > 1.0] = np.nan
+        X = X + dp
+
+        e_cur = eval_aux(a, R_cur, C_cur, X)
+        a = a[np.isfinite(e_cur) & (e_cur < limit * aux_px_scale)]
+        a = a[np.bincount(op_aux[a], minlength=n_points)[op_aux[a]] >= 2]
+        if len(a) < 50:
+            break
+        if has_fix and len(a_fix) > 0 and it >= 1:
+            Xc_f = np.einsum('nij,nj->ni', R_fix[oi_fix_all[a_fix]], X[op_fix_all[a_fix]] - C_fix[oi_fix_all[a_fix]])
+            with np.errstate(invalid='ignore'):
+                px_f = project_thin_prism(Xc_f, K_fix[oi_fix_all[a_fix]])
+            ef = np.linalg.norm(px_f - xy_fix_all[a_fix], axis=1)
+            fix_gate = max(6.0, limit) * unit_fix
+            a_fix = a_fix[np.isfinite(ef) & (ef < fix_gate)]
+
+    shift = np.linalg.norm(C_cur - C0_aux, axis=1)
+    turn_deg = np.degrees(np.linalg.norm(Rot.from_matrix(np.einsum('nij,nkj->nik', R_cur, R0_aux)).as_rotvec(), axis=1))
+    outlier = (shift > AUX_MAX_SHIFT_M) | (turn_deg > AUX_MAX_TURN_DEG)
+    reverted = 0
+    if outlier.any() and float(outlier.mean()) <= 0.15:
+        R_cur[outlier] = R0_aux[outlier]
+        C_cur[outlier] = C0_aux[outlier]
+        reverted = int(outlier.sum())
+    shift = np.linalg.norm(C_cur - C0_aux, axis=1)
+
+    X_test_after = triangulate_subset(test_sel, R_cur, C_cur)
+    e_test_after = eval_aux(test_sel, R_cur, C_cur, X_test_after)
+    both = np.isfinite(e_test_before) & np.isfinite(e_test_after)
+    old_px = float(np.median(e_test_before[both])) if both.any() else float(before_px)
+    new_px = float(np.median(e_test_after[both])) if both.any() else float('nan')
+    lidar_med_after, lidar_p90_after = measure_lidar_gap(X_test_after, test_sel)
+
+    improved_lidar = (
+        lidar_med_before is not None and lidar_med_after is not None
+        and (lidar_med_after < lidar_med_before * 0.95 or (lidar_med_after <= 1.5 and new_px <= old_px))
+    )
+    improved_px = np.isfinite(new_px) and (new_px <= max(3.0, 1.8 * old_px))
+    sane = np.isfinite(new_px) and (float(np.median(shift)) <= 0.25) and (reverted > 0 or not outlier.any())
+    accepted = bool(sane and improved_px and (improved_lidar or (lidar_med_before is None and new_px < 0.97 * old_px)))
+
+    report = {
+        'status': 'accepted' if accepted else 'rejected',
+        'photos': n_aux,
+        'observations': int(len(a)),
+        'fixed_anchor_obs': int(len(a_fix)),
+        'held_out_px_before': round(old_px, 3) if np.isfinite(old_px) else None,
+        'held_out_px': round(new_px, 3) if np.isfinite(new_px) else None,
+        'lidar_cm_before': lidar_med_before,
+        'lidar_cm_after': lidar_med_after,
+        'lidar_p90_cm_before': lidar_p90_before,
+        'lidar_p90_cm_after': lidar_p90_after,
+        'frame_shift_cm': {
+            'median': round(float(np.median(shift)) * 100.0, 2),
+            'max': round(float(shift.max()) * 100.0, 2),
+            'reverted_frames': reverted,
+        },
+    }
+    if not accepted:
+        report['reason'] = (
+            f'held-out {old_px:.2f} -> {new_px:.2f} px; '
+            f'LiDAR {lidar_med_before} -> {lidar_med_after} cm'
+        )
+        log(f"[*] Auxiliary alignment rejected ({report['reason']})")
+        return list(images), report
+
+    new_images = list(images)
+    for j, img_idx in enumerate(aux_indices):
+        name, cid, _, _ = images[img_idx]
+        new_images[img_idx] = (name, cid, R_cur[j], C_cur[j])
+    log(f"[+] Auxiliary alignment accepted: {n_aux} photos adjusted "
+        f"(median shift {report['frame_shift_cm']['median']:.2f} cm, max {report['frame_shift_cm']['max']:.2f} cm, "
+        f"LiDAR median {lidar_med_before} -> {lidar_med_after} cm, p90 {lidar_p90_before} -> {lidar_p90_after} cm, "
+        f"held-out {old_px:.2f} -> {new_px:.2f} px)"
+        + (f' [{reverted} frame(s) reverted]' if reverted else ''))
+    return new_images, report
