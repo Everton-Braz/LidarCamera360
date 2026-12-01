@@ -1,0 +1,1052 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Covent Garden 3D Comparison — Point Cloud vs 3DGS vs Textured Mesh | LidarCamera360</title>
+<meta name="description" content="Interactive side-by-side 3D comparison of Covent Garden (London): LiDAR-guided Dense Point Cloud, 3D Gaussian Splatting, and 8K Textured Mesh in the same camera with WASD walkthrough.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Covent Garden 3D: Point Cloud vs 3DGS vs Textured Mesh">
+<meta property="og:description" content="Drag the split-screen slider or walk around Covent Garden in 3D comparing Dense Point Cloud, 3DGS, and 8K Textured Mesh.">
+<meta property="og:url" content="https://everton-braz.github.io/LidarCamera360/covent-garden/">
+<meta property="og:image" content="https://everton-braz.github.io/LidarCamera360/assets/social.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../assets/icon.png">
+<style>
+  :root {
+    --bg: #0b1016;
+    --panel: rgba(15, 22, 31, 0.84);
+    --panel-border: rgba(255, 255, 255, 0.14);
+    --ink: #f4f7fa;
+    --muted: #9eb0c0;
+    --accent: #f6c62d;
+    --accent-ink: #11161c;
+    --display: Bahnschrift, "DIN Alternate", "Barlow", "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--ink);
+    font: 14px/1.4 "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+    background: var(--bg);
+  }
+  #stage canvas {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+
+  /* Split divider */
+  #divider {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 3px;
+    margin-left: -1.5px;
+    background: var(--accent);
+    box-shadow: 0 0 12px rgba(0, 0, 0, 0.8);
+    z-index: 20;
+    cursor: ew-resize;
+    touch-action: none;
+  }
+  #divider-handle {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 44px;
+    height: 44px;
+    margin: -22px 0 0 -22px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--accent-ink);
+    border: 2px solid #000;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 800;
+    font-size: 15px;
+    letter-spacing: -1px;
+  }
+  #divider.hidden { display: none; }
+
+  .hud {
+    position: fixed;
+    z-index: 30;
+    background: var(--panel);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid var(--panel-border);
+    border-radius: 10px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  }
+
+  #topbar {
+    top: 14px;
+    left: 14px;
+    right: 14px;
+    padding: 10px 14px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 16px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-right: auto;
+  }
+  .brand img { width: 26px; height: 26px; border-radius: 5px; }
+  .brand-title {
+    font: 700 15px/1.1 var(--display);
+    letter-spacing: 0.01em;
+  }
+  .brand-sub {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .brand-sub a { color: var(--accent); text-decoration: none; }
+  .brand-sub a:hover { text-decoration: underline; }
+
+  .seg {
+    display: inline-flex;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid var(--panel-border);
+    border-radius: 7px;
+    padding: 3px;
+    gap: 3px;
+  }
+  .seg button, .btn-sm {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    padding: 6px 11px;
+    border-radius: 5px;
+    font: 600 12.5px/1.2 var(--display);
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .seg button.active {
+    background: var(--accent);
+    color: var(--accent-ink);
+  }
+  .btn-sm {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--ink);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    text-decoration: none;
+  }
+  .btn-sm:hover { background: rgba(255, 255, 255, 0.16); }
+  .btn-sm.active {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-color: var(--accent);
+  }
+
+  .side-pill {
+    position: fixed;
+    top: 76px;
+    z-index: 25;
+    padding: 7px 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+  }
+  #pill-left { left: 14px; }
+  #pill-right { right: 14px; }
+  .side-pill label {
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  select {
+    background: rgba(10, 14, 20, 0.9);
+    color: var(--ink);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font: 600 12.5px/1.2 inherit;
+    cursor: pointer;
+  }
+
+  #panel-controls {
+    top: 76px;
+    left: 14px;
+    padding: 12px 14px;
+    width: 262px;
+    display: none;
+    flex-direction: column;
+    gap: 10px;
+  }
+  #panel-controls.visible { display: flex; }
+  .chk-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .chk-row input[type="checkbox"] {
+    accent-color: var(--accent);
+    width: 16px;
+    height: 16px;
+    cursor: pointer;
+  }
+  .chk-meta { font-size: 11px; color: var(--muted); }
+
+  #bottom-bar {
+    bottom: 14px;
+    right: 14px;
+    padding: 9px 12px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    max-width: calc(100vw - 28px);
+  }
+  .divider-v {
+    width: 1px;
+    height: 20px;
+    background: rgba(255, 255, 255, 0.14);
+  }
+  .range-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .range-wrap input[type="range"] {
+    width: 78px;
+    accent-color: var(--accent);
+  }
+
+  #walk-hint {
+    bottom: 14px;
+    left: 14px;
+    padding: 12px 14px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  #walk-hint.hidden { display: none; }
+  .wasd {
+    display: grid;
+    grid-template-columns: repeat(3, 28px);
+    gap: 4px;
+    text-align: center;
+    font: 700 12px/26px var(--display);
+  }
+  .keycap {
+    background: rgba(255, 255, 255, 0.1);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 5px;
+    height: 28px;
+    color: var(--ink);
+  }
+  .keycap.empty { background: transparent; border-color: transparent; }
+  .hint-text { font-size: 12px; color: var(--muted); line-height: 1.45; }
+  .hint-text strong { color: var(--ink); }
+  #hint-close {
+    align-self: flex-start;
+    background: none;
+    border: 0;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 16px;
+    line-height: 1;
+    padding: 0 2px;
+  }
+
+  #loader {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    background: rgba(9, 13, 18, 0.86);
+    backdrop-filter: blur(8px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    transition: opacity 0.35s ease;
+  }
+  #loader.done {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .loader-card {
+    width: min(460px, 100%);
+    background: #121a24;
+    border: 1px solid var(--panel-border);
+    border-radius: 12px;
+    padding: 22px 24px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
+  }
+  .loader-card h2 {
+    margin: 0 0 6px;
+    font: 700 20px/1.2 var(--display);
+  }
+  .loader-card p {
+    margin: 0 0 16px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .prog-item { margin-bottom: 12px; }
+  .prog-head {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12.5px;
+    margin-bottom: 5px;
+  }
+  .prog-track {
+    height: 7px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.1);
+    overflow: hidden;
+  }
+  .prog-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--accent);
+    transition: width 0.15s linear;
+  }
+  #bg-status {
+    position: fixed;
+    top: 124px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 26;
+    padding: 6px 12px;
+    font-size: 12px;
+    color: var(--ink);
+    display: none;
+  }
+  #bg-status.visible { display: block; }
+  #bg-status.error { border-color: #ff6b6b; color: #ffd4d4; }
+
+  @media (max-width: 780px) {
+    .side-pill { top: auto; bottom: 68px; padding: 5px 8px; }
+    #pill-left { left: 8px; }
+    #pill-right { right: 8px; }
+    .side-pill label { display: none; }
+    #walk-hint { display: none !important; }
+    #bottom-bar { left: 8px; right: 8px; bottom: 8px; justify-content: center; }
+    .brand-sub { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <canvas id="canvas-scene"></canvas>
+  <canvas id="canvas-splat"></canvas>
+</div>
+<div id="divider"><div id="divider-handle" title="Drag to compare">⇄</div></div>
+
+<header class="hud" id="topbar">
+  <div class="brand">
+    <img src="../assets/icon.png" alt="LidarCamera360">
+    <div>
+      <div class="brand-title">Covent Garden, London — 3D Comparison</div>
+      <div class="brand-sub">
+        42.2M Dense Cloud (2.1 mm) · 6.48M Tri 8K Mesh · 7.88M 3DGS ·
+        <a href="../" target="_blank" rel="noopener">LidarCamera360</a> ·
+        <a href="https://explore.arrival.space/space/58434958" target="_blank" rel="noopener">Arrival.Space</a> ·
+        Capture: Adrian Tsang
+      </div>
+    </div>
+  </div>
+
+  <div class="seg" role="group" aria-label="Comparison mode">
+    <button id="mode-compare" class="active" type="button">Split Slider</button>
+    <button id="mode-layers" type="button">Toggle Layers</button>
+  </div>
+
+  <div class="seg" role="group" aria-label="Navigation mode">
+    <button id="nav-walk" class="active" type="button">Walk (WASD)</button>
+    <button id="nav-orbit" type="button">Orbit</button>
+  </div>
+
+  <button id="btn-fps" class="btn-sm" type="button" title="Lock mouse pointer for FPS look (Esc to exit)">FPS Look</button>
+</header>
+
+<div class="hud side-pill" id="pill-left">
+  <label for="sel-left">Left</label>
+  <select id="sel-left">
+    <option value="splat" selected>3D Gaussian Splat (3DGS)</option>
+    <option value="mesh">Textured Mesh (8K GLB)</option>
+    <option value="cloud">Dense Point Cloud (4.96M)</option>
+  </select>
+</div>
+
+<div class="hud side-pill" id="pill-right">
+  <label for="sel-right">Right</label>
+  <select id="sel-right">
+    <option value="splat">3D Gaussian Splat (3DGS)</option>
+    <option value="mesh" selected>Textured Mesh (8K GLB)</option>
+    <option value="cloud">Dense Point Cloud (4.96M)</option>
+  </select>
+</div>
+
+<aside class="hud" id="panel-controls">
+  <div style="font:700 13px/1.2 var(--display);color:var(--accent)">Visible Layers</div>
+  <label class="chk-row">
+    <span><input type="checkbox" id="chk-splat" checked> 3D Gaussian Splat</span>
+    <span class="chk-meta" id="meta-splat">Loading…</span>
+  </label>
+  <label class="chk-row">
+    <span><input type="checkbox" id="chk-mesh" checked> Textured Mesh (8K)</span>
+    <span class="chk-meta" id="meta-mesh">Loading…</span>
+  </label>
+  <label class="chk-row">
+    <span><input type="checkbox" id="chk-cloud"> Dense Point Cloud</span>
+    <span class="chk-meta" id="meta-cloud">Loading…</span>
+  </label>
+</aside>
+
+<div class="hud" id="bg-status"></div>
+
+<div class="hud" id="walk-hint">
+  <div class="wasd" aria-hidden="true">
+    <div class="keycap empty"></div><div class="keycap">W</div><div class="keycap empty"></div>
+    <div class="keycap">A</div><div class="keycap">S</div><div class="keycap">D</div>
+  </div>
+  <div class="hint-text">
+    <strong>Walk:</strong> WASD / Arrows · <strong>Sprint:</strong> Shift<br>
+    <strong>Up/Down:</strong> E / Q · <strong>Look:</strong> Drag or FPS Look
+  </div>
+  <button id="hint-close" type="button" title="Hide controls hint">&times;</button>
+</div>
+
+<footer class="hud" id="bottom-bar">
+  <button class="btn-sm preset-btn" data-preset="stanfords" type="button">Stanfords &amp; Guinness</button>
+  <button class="btn-sm preset-btn" data-preset="guinness" type="button">The Conduit &amp; Pineapple</button>
+  <button class="btn-sm preset-btn" data-preset="yards" type="button">Mercer Walk</button>
+  <button class="btn-sm preset-btn" data-preset="overview" type="button">Overview</button>
+  <div class="divider-v"></div>
+  <label class="range-wrap" title="Dense point cloud splat size">
+    Pts <input type="range" id="pt-size" min="0.012" max="0.065" step="0.002" value="0.024">
+  </label>
+  <button id="btn-ground" class="btn-sm active" type="button" title="Keep eye height ~1.65 m above ground mesh while walking">Ground Snap</button>
+</footer>
+
+<div id="loader">
+  <div class="loader-card">
+    <h2>Loading Covent Garden 3D</h2>
+    <p>Streaming metric-aligned 3D assets from Hugging Face. The scene opens as soon as the first two layers are ready.</p>
+    <div class="prog-item">
+      <div class="prog-head"><span>Textured Mesh (8K GLB · 27.6 MB)</span><span id="pct-mesh">0%</span></div>
+      <div class="prog-track"><div class="prog-fill" id="bar-mesh"></div></div>
+    </div>
+    <div class="prog-item">
+      <div class="prog-head"><span>3D Gaussian Splatting (SOG v2 · 111.4 MB)</span><span id="pct-splat">0%</span></div>
+      <div class="prog-track"><div class="prog-fill" id="bar-splat"></div></div>
+    </div>
+    <div class="prog-item">
+      <div class="prog-head"><span>Dense Point Cloud (4.96M pts · 42.5 MB)</span><span id="pct-cloud">0%</span></div>
+      <div class="prog-track"><div class="prog-fill" id="bar-cloud"></div></div>
+    </div>
+  </div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/",
+    "@sparkjsdev/spark": "https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@2.4.0/dist/spark.module.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { DRACOLoader } from "three/addons/loaders/DRACOLoader.js";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { SparkRenderer, SplatMesh, SplatFileType } from "@sparkjsdev/spark";
+
+const HF_BASE = "https://huggingface.co/datasets/EvertonBraz/covent-garden-3d/resolve/main";
+const URLS = {
+  mesh: `${HF_BASE}/mesh_textured_opt.glb?v=2`,
+  splat: `${HF_BASE}/covent_garden.sog?v=2`,
+  cloud: `${HF_BASE}/dense_cloud.bin?v=2`,
+};
+
+const stage = document.getElementById("stage");
+const sceneCanvas = document.getElementById("canvas-scene");
+const splatCanvas = document.getElementById("canvas-splat");
+
+const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+// Renderer 1: Textured Mesh + Dense Point Cloud (clean WebGL2, zero SparkJS interference)
+const sceneRenderer = new THREE.WebGLRenderer({
+  canvas: sceneCanvas,
+  antialias: true,
+  alpha: true,
+  powerPreference: "high-performance",
+});
+sceneRenderer.setPixelRatio(dpr);
+sceneRenderer.setSize(window.innerWidth, window.innerHeight, false);
+sceneRenderer.outputColorSpace = THREE.SRGBColorSpace;
+sceneRenderer.toneMapping = THREE.NoToneMapping;
+
+// Renderer 2: Dedicated 3DGS SparkRenderer (never toggled/scissored per frame -> zero flicker)
+const splatRenderer = new THREE.WebGLRenderer({
+  canvas: splatCanvas,
+  antialias: false,
+  alpha: false,
+  powerPreference: "high-performance",
+});
+splatRenderer.setPixelRatio(dpr);
+splatRenderer.setSize(window.innerWidth, window.innerHeight, false);
+splatRenderer.outputColorSpace = THREE.SRGBColorSpace;
+splatRenderer.toneMapping = THREE.NoToneMapping;
+splatRenderer.setClearColor(0x0b1016, 1);
+
+const camera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.08, 300);
+camera.rotation.order = "YXZ";
+
+const sceneWorld = new THREE.Scene();
+const splatWorld = new THREE.Scene();
+splatWorld.background = new THREE.Color(0x0b1016);
+
+const spark = new SparkRenderer({
+  renderer: splatRenderer,
+  blurAmount: 0.1,
+  maxStdDev: Math.sqrt(8),
+  minAlpha: 0.5 / 255,
+});
+splatWorld.add(spark);
+
+// Shared metric Y-up coordinate frame (GLB already has built-in -90 deg X rotation)
+const meshGroup = new THREE.Group();
+const cloudGroup = new THREE.Group();
+const splatGroup = new THREE.Group();
+cloudGroup.rotation.x = -Math.PI / 2;
+splatGroup.rotation.x = -Math.PI / 2;
+sceneWorld.add(meshGroup, cloudGroup);
+splatWorld.add(splatGroup);
+
+// Curated camera presets [pos, lookAt] along Mercer Walk -> The Yards
+const PRESETS = {
+  stanfords: { pos: [-1.2, 0.55, 12.5], target: [7.5, 1.2, 18.0] },
+  guinness:  { pos: [-0.6, 0.55, 1.8], target: [2.2, 1.0, 12.0] },
+  yards:     { pos: [0.3, 0.65, 22.0], target: [1.0, 1.0, 36.0] },
+  overview:  { pos: [-18.0, 22.0, -14.0], target: [0.5, 0.5, 18.0] },
+};
+
+let navMode = "walk";
+let groundSnap = true;
+const orbit = new OrbitControls(camera, stage);
+orbit.enableDamping = true;
+orbit.dampingFactor = 0.08;
+orbit.enabled = false;
+
+let yaw = 0;
+let pitch = 0;
+function syncEulerFromCamera() {
+  const e = new THREE.Euler().setFromQuaternion(camera.quaternion, "YXZ");
+  yaw = e.y;
+  pitch = e.x;
+}
+function lookAtImmediate(pos, target) {
+  camera.position.set(pos[0], pos[1], pos[2]);
+  camera.lookAt(target[0], target[1], target[2]);
+  orbit.target.set(target[0], target[1], target[2]);
+  syncEulerFromCamera();
+}
+lookAtImmediate(PRESETS.stanfords.pos, PRESETS.stanfords.target);
+
+let anim = null;
+function goToPreset(name) {
+  const p = PRESETS[name];
+  if (!p) return;
+  const startPos = camera.position.clone();
+  const endPos = new THREE.Vector3(...p.pos);
+  const startQuat = camera.quaternion.clone();
+  const tmpCam = camera.clone();
+  tmpCam.position.copy(endPos);
+  tmpCam.lookAt(...p.target);
+  const endQuat = tmpCam.quaternion.clone();
+  const startTarget = orbit.target.clone();
+  const endTarget = new THREE.Vector3(...p.target);
+  anim = { t0: performance.now(), dur: 850, startPos, endPos, startQuat, endQuat, startTarget, endTarget };
+}
+
+const keys = new Set();
+window.addEventListener("keydown", (e) => {
+  keys.add(e.code);
+  if (e.code === "ArrowLeft" && e.altKey) setSplit(splitRatio - 0.05);
+  if (e.code === "ArrowRight" && e.altKey) setSplit(splitRatio + 0.05);
+});
+window.addEventListener("keyup", (e) => keys.delete(e.code));
+
+let draggingLook = false;
+let lastMouseX = 0;
+let lastMouseY = 0;
+stage.addEventListener("pointerdown", (e) => {
+  if (navMode !== "walk" || document.pointerLockElement === stage) return;
+  draggingLook = true;
+  lastMouseX = e.clientX;
+  lastMouseY = e.clientY;
+});
+window.addEventListener("pointermove", (e) => {
+  if (navMode !== "walk") return;
+  if (document.pointerLockElement === stage) {
+    yaw -= e.movementX * 0.0022;
+    pitch = Math.max(-1.45, Math.min(1.45, pitch - e.movementY * 0.0022));
+    camera.rotation.set(pitch, yaw, 0, "YXZ");
+  } else if (draggingLook) {
+    const dx = e.clientX - lastMouseX;
+    const dy = e.clientY - lastMouseY;
+    lastMouseX = e.clientX;
+    lastMouseY = e.clientY;
+    yaw -= dx * 0.0032;
+    pitch = Math.max(-1.45, Math.min(1.45, pitch - dy * 0.0032));
+    camera.rotation.set(pitch, yaw, 0, "YXZ");
+  }
+});
+window.addEventListener("pointerup", () => { draggingLook = false; });
+
+stage.addEventListener("wheel", (e) => {
+  if (navMode !== "walk") return;
+  const fwd = new THREE.Vector3(0, 0, -1).applyEuler(camera.rotation);
+  camera.position.addScaledVector(fwd, -e.deltaY * 0.004);
+}, { passive: true });
+
+// Split & Mode UI
+let viewMode = "compare";
+let splitRatio = 0.5;
+let leftLayer = "splat";
+let rightLayer = "mesh";
+const divider = document.getElementById("divider");
+
+function setSplit(r) {
+  splitRatio = Math.max(0.03, Math.min(0.97, r));
+  divider.style.left = `${(splitRatio * 100).toFixed(2)}%`;
+}
+
+let draggingSplit = false;
+divider.addEventListener("pointerdown", (e) => {
+  e.stopPropagation();
+  draggingSplit = true;
+  divider.setPointerCapture(e.pointerId);
+});
+window.addEventListener("pointermove", (e) => {
+  if (!draggingSplit) return;
+  setSplit(e.clientX / window.innerWidth);
+});
+window.addEventListener("pointerup", () => { draggingSplit = false; });
+
+const selLeft = document.getElementById("sel-left");
+const selRight = document.getElementById("sel-right");
+selLeft.addEventListener("change", () => { leftLayer = selLeft.value; });
+selRight.addEventListener("change", () => { rightLayer = selRight.value; });
+
+const chkSplat = document.getElementById("chk-splat");
+const chkMesh = document.getElementById("chk-mesh");
+const chkCloud = document.getElementById("chk-cloud");
+
+const modeCompareBtn = document.getElementById("mode-compare");
+const modeLayersBtn = document.getElementById("mode-layers");
+const pillLeft = document.getElementById("pill-left");
+const pillRight = document.getElementById("pill-right");
+const panelControls = document.getElementById("panel-controls");
+
+function setViewMode(m) {
+  viewMode = m;
+  const isCmp = m === "compare";
+  modeCompareBtn.classList.toggle("active", isCmp);
+  modeLayersBtn.classList.toggle("active", !isCmp);
+  divider.classList.toggle("hidden", !isCmp);
+  pillLeft.style.display = isCmp ? "flex" : "none";
+  pillRight.style.display = isCmp ? "flex" : "none";
+  panelControls.classList.toggle("visible", !isCmp);
+}
+modeCompareBtn.addEventListener("click", () => setViewMode("compare"));
+modeLayersBtn.addEventListener("click", () => setViewMode("layers"));
+
+const navWalkBtn = document.getElementById("nav-walk");
+const navOrbitBtn = document.getElementById("nav-orbit");
+function setNavMode(m) {
+  navMode = m;
+  const isWalk = m === "walk";
+  navWalkBtn.classList.toggle("active", isWalk);
+  navOrbitBtn.classList.toggle("active", !isWalk);
+  orbit.enabled = !isWalk;
+  if (isWalk) {
+    if (document.pointerLockElement === stage) document.exitPointerLock();
+    syncEulerFromCamera();
+  } else {
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+    orbit.target.copy(camera.position).addScaledVector(fwd, 8.0);
+  }
+}
+navWalkBtn.addEventListener("click", () => setNavMode("walk"));
+navOrbitBtn.addEventListener("click", () => setNavMode("orbit"));
+
+document.getElementById("btn-fps").addEventListener("click", () => {
+  setNavMode("walk");
+  stage.requestPointerLock?.();
+});
+
+const btnGround = document.getElementById("btn-ground");
+btnGround.addEventListener("click", () => {
+  groundSnap = !groundSnap;
+  btnGround.classList.toggle("active", groundSnap);
+});
+
+document.getElementById("hint-close").addEventListener("click", () => {
+  document.getElementById("walk-hint").classList.add("hidden");
+});
+
+document.querySelectorAll(".preset-btn").forEach((btn) => {
+  btn.addEventListener("click", () => goToPreset(btn.dataset.preset));
+});
+
+let cloudMaterial = null;
+document.getElementById("pt-size").addEventListener("input", (e) => {
+  if (cloudMaterial) cloudMaterial.size = parseFloat(e.target.value);
+});
+
+async function fetchWithProgress(url, onProgress) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const total = Number(resp.headers.get("Content-Length") || 0);
+  if (!resp.body) {
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    onProgress(buf.byteLength, buf.byteLength || 1);
+    return buf;
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.byteLength;
+    onProgress(loaded, total);
+  }
+  const out = new Uint8Array(loaded);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+const ready = { mesh: false, splat: false, cloud: false };
+const errors = [];
+const bgStatus = document.getElementById("bg-status");
+const loaderEl = document.getElementById("loader");
+
+function updateProgressUI(key, loaded, total) {
+  const mb = (loaded / 1048576).toFixed(1);
+  const pct = total ? Math.min(100, Math.round((loaded / total) * 100)) : 50;
+  document.getElementById(`bar-${key}`).style.width = `${pct}%`;
+  document.getElementById(`pct-${key}`).textContent = total ? `${pct}% (${mb} MB)` : `${mb} MB`;
+  document.getElementById(`meta-${key}`).textContent = `${pct}%`;
+}
+
+function updateBanner() {
+  if (errors.length) {
+    bgStatus.textContent = errors.join(" · ");
+    bgStatus.className = "hud visible error";
+    return;
+  }
+  const pending = [];
+  if (!ready.mesh) pending.push("Textured Mesh");
+  if (!ready.splat) pending.push("3DGS");
+  if (!ready.cloud) pending.push("Dense Point Cloud");
+  if (pending.length && loaderEl.classList.contains("done")) {
+    bgStatus.textContent = `Streaming in background: ${pending.join(", ")}…`;
+    bgStatus.className = "hud visible";
+  } else {
+    bgStatus.className = "hud";
+  }
+}
+
+function dismissLoaderIfReady() {
+  if (ready.mesh && ready.splat && !loaderEl.classList.contains("done")) {
+    loaderEl.classList.add("done");
+    setTimeout(() => { loaderEl.style.display = "none"; }, 400);
+  }
+  updateBanner();
+}
+
+let meshRayTargets = [];
+async function loadMesh() {
+  const dracoLoader = new DRACOLoader();
+  dracoLoader.setDecoderPath("https://www.gstatic.com/draco/versioned/decoders/1.5.7/");
+  const gltfLoader = new GLTFLoader();
+  gltfLoader.setDRACOLoader(dracoLoader);
+
+  const bytes = await fetchWithProgress(URLS.mesh, (l, t) => updateProgressUI("mesh", l, t));
+  document.getElementById("pct-mesh").textContent = "Decoding Draco + 8K WebP…";
+  const gltf = await gltfLoader.parseAsync(bytes.buffer, "");
+  gltf.scene.traverse((obj) => {
+    if (obj.isMesh) {
+      obj.frustumCulled = false;
+      if (obj.material) obj.material.side = THREE.DoubleSide;
+      meshRayTargets.push(obj);
+    }
+  });
+  meshGroup.add(gltf.scene);
+  ready.mesh = true;
+  document.getElementById("meta-mesh").textContent = "6.48M tris";
+  dismissLoaderIfReady();
+}
+
+async function loadSplat() {
+  const bytes = await fetchWithProgress(URLS.splat, (l, t) => updateProgressUI("splat", l, t));
+  document.getElementById("pct-splat").textContent = "Decoding SOG v2 splats…";
+  const splatMesh = new SplatMesh({
+    fileBytes: bytes,
+    fileType: SplatFileType.PCSOGSZIP,
+  });
+  splatMesh.maxSh = 3;
+  await splatMesh.initialized;
+  splatGroup.add(splatMesh);
+  ready.splat = true;
+  document.getElementById("meta-splat").textContent = `${(splatMesh.numSplats / 1e6).toFixed(2)}M splats`;
+  dismissLoaderIfReady();
+}
+
+async function loadCloud() {
+  const bytes = await fetchWithProgress(URLS.cloud, (l, t) => updateProgressUI("cloud", l, t));
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = String.fromCharCode(...bytes.slice(0, 8));
+  if (magic !== "LC360PC1") throw new Error("Unexpected point cloud header: " + magic);
+  const count = dv.getUint32(8, true);
+  const minX = dv.getFloat32(12, true), minY = dv.getFloat32(16, true), minZ = dv.getFloat32(20, true);
+  const maxX = dv.getFloat32(24, true), maxY = dv.getFloat32(28, true), maxZ = dv.getFloat32(32, true);
+  const sx = (maxX - minX) / 65535, sy = (maxY - minY) / 65535, sz = (maxZ - minZ) / 65535;
+
+  const qxyz = new Uint16Array(bytes.buffer, bytes.byteOffset + 40, count * 3);
+  const rgb = new Uint8Array(bytes.buffer, bytes.byteOffset + 40 + count * 6, count * 3);
+  const pos = new Float32Array(count * 3);
+  const col = new Float32Array(count * 3);
+  for (let i = 0; i < count * 3; i += 3) {
+    pos[i]     = minX + qxyz[i] * sx;
+    pos[i + 1] = minY + qxyz[i + 1] * sy;
+    pos[i + 2] = minZ + qxyz[i + 2] * sz;
+    col[i]     = rgb[i] / 255;
+    col[i + 1] = rgb[i + 1] / 255;
+    col[i + 2] = rgb[i + 2] / 255;
+  }
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  geom.setAttribute("color", new THREE.BufferAttribute(col, 3));
+  cloudMaterial = new THREE.PointsMaterial({
+    size: parseFloat(document.getElementById("pt-size").value),
+    sizeAttenuation: true,
+    vertexColors: true,
+  });
+  const pts = new THREE.Points(geom, cloudMaterial);
+  pts.frustumCulled = false;
+  cloudGroup.add(pts);
+  ready.cloud = true;
+  document.getElementById("meta-cloud").textContent = `${(count / 1e6).toFixed(2)}M pts`;
+  dismissLoaderIfReady();
+}
+
+loadMesh().catch((e) => {
+  console.error("Mesh load error:", e);
+  document.getElementById("pct-mesh").textContent = "Error";
+  errors.push(`Mesh error: ${e.message}`);
+  updateBanner();
+});
+loadSplat().catch((e) => {
+  console.error("Splat load error:", e);
+  document.getElementById("pct-splat").textContent = "Error";
+  errors.push(`3DGS error: ${e.message}`);
+  // Still unblock the viewer if Mesh is ready so the user is not stuck on the splash screen
+  ready.splat = true;
+  dismissLoaderIfReady();
+});
+loadCloud().catch((e) => {
+  console.error("Cloud load error:", e);
+  document.getElementById("pct-cloud").textContent = "Error";
+  errors.push(`Point cloud error: ${e.message}`);
+  updateBanner();
+});
+
+const raycaster = new THREE.Raycaster();
+const downVec = new THREE.Vector3(0, -1, 0);
+
+window.addEventListener("resize", () => {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  sceneRenderer.setSize(w, h, false);
+  splatRenderer.setSize(w, h, false);
+});
+
+let lastT = performance.now();
+const moveVec = new THREE.Vector3();
+const tmpRight = new THREE.Vector3();
+const tmpFwd = new THREE.Vector3();
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+
+  if (anim) {
+    const u = Math.min(1, (now - anim.t0) / anim.dur);
+    const k = u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
+    camera.position.lerpVectors(anim.startPos, anim.endPos, k);
+    camera.quaternion.slerpQuaternions(anim.startQuat, anim.endQuat, k);
+    orbit.target.lerpVectors(anim.startTarget, anim.endTarget, k);
+    if (u >= 1) {
+      syncEulerFromCamera();
+      anim = null;
+    }
+  } else if (navMode === "walk") {
+    const speed = (keys.has("ShiftLeft") || keys.has("ShiftRight") ? 9.5 : 3.8) * dt;
+    tmpFwd.set(0, 0, -1).applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+    tmpRight.set(1, 0, 0).applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+    moveVec.set(0, 0, 0);
+    if (keys.has("KeyW") || keys.has("ArrowUp")) moveVec.add(tmpFwd);
+    if (keys.has("KeyS") || keys.has("ArrowDown")) moveVec.sub(tmpFwd);
+    if (keys.has("KeyD") || keys.has("ArrowRight")) moveVec.add(tmpRight);
+    if (keys.has("KeyA") || keys.has("ArrowLeft")) moveVec.sub(tmpRight);
+    let verticalMoved = false;
+    if (keys.has("KeyE") || keys.has("Space")) { camera.position.y += speed * 0.7; verticalMoved = true; }
+    if (keys.has("KeyQ") || keys.has("KeyC")) { camera.position.y -= speed * 0.7; verticalMoved = true; }
+    if (moveVec.lengthSq() > 0) {
+      moveVec.normalize().multiplyScalar(speed);
+      camera.position.add(moveVec);
+      if (groundSnap && !verticalMoved && meshRayTargets.length) {
+        const origin = new THREE.Vector3(camera.position.x, camera.position.y + 1.5, camera.position.z);
+        raycaster.set(origin, downVec);
+        const hits = raycaster.intersectObjects(meshRayTargets, false);
+        if (hits.length) {
+          const targetY = hits[0].point.y + 1.65;
+          camera.position.y += (targetY - camera.position.y) * Math.min(1, dt * 8);
+        }
+      }
+    }
+  } else {
+    orbit.update();
+  }
+
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+
+  if (viewMode === "compare") {
+    const leftSplat = leftLayer === "splat";
+    const rightSplat = rightLayer === "splat";
+    const pct = (splitRatio * 100).toFixed(3);
+
+    if (leftSplat || rightSplat) {
+      splatCanvas.style.display = "block";
+      splatCanvas.style.zIndex = "2";
+      if (leftSplat && rightSplat) {
+        splatCanvas.style.clipPath = "none";
+      } else if (leftSplat) {
+        splatCanvas.style.clipPath = `inset(0 calc(100% - ${pct}%) 0 0)`;
+      } else {
+        splatCanvas.style.clipPath = `inset(0 0 0 ${pct}%)`;
+      }
+      splatRenderer.render(splatWorld, camera);
+
+      const nonSplat = leftSplat ? rightLayer : leftLayer;
+      if (nonSplat !== "splat") {
+        sceneCanvas.style.display = "block";
+        sceneCanvas.style.zIndex = "1";
+        meshGroup.visible = nonSplat === "mesh";
+        cloudGroup.visible = nonSplat === "cloud";
+        sceneRenderer.setScissorTest(false);
+        sceneRenderer.setClearColor(0x0b1016, 1);
+        sceneRenderer.setViewport(0, 0, w, h);
+        sceneRenderer.render(sceneWorld, camera);
+      } else {
+        sceneCanvas.style.display = "none";
+      }
+    } else {
+      // Neither side is 3DGS (e.g. Dense Point Cloud vs Textured Mesh): pure Three.js scissor, zero flicker
+      splatCanvas.style.display = "none";
+      sceneCanvas.style.display = "block";
+      sceneCanvas.style.zIndex = "1";
+      const sx = Math.round(w * splitRatio);
+      sceneRenderer.setClearColor(0x0b1016, 1);
+      sceneRenderer.setScissorTest(true);
+      sceneRenderer.autoClear = false;
+      sceneRenderer.setViewport(0, 0, w, h);
+
+      meshGroup.visible = leftLayer === "mesh";
+      cloudGroup.visible = leftLayer === "cloud";
+      sceneRenderer.setScissor(0, 0, sx, h);
+      sceneRenderer.clear();
+      sceneRenderer.render(sceneWorld, camera);
+
+      meshGroup.visible = rightLayer === "mesh";
+      cloudGroup.visible = rightLayer === "cloud";
+      sceneRenderer.setScissor(sx, 0, w - sx, h);
+      sceneRenderer.clear();
+      sceneRenderer.render(sceneWorld, camera);
+
+      sceneRenderer.setScissorTest(false);
+      sceneRenderer.autoClear = true;
+    }
+  } else {
+    const showSplat = chkSplat.checked;
+    const showScene = chkMesh.checked || chkCloud.checked;
+    splatCanvas.style.clipPath = "none";
+
+    if (showSplat) {
+      splatCanvas.style.display = "block";
+      splatCanvas.style.zIndex = "1";
+      splatRenderer.render(splatWorld, camera);
+    } else {
+      splatCanvas.style.display = "none";
+    }
+
+    if (showScene) {
+      sceneCanvas.style.display = "block";
+      sceneCanvas.style.zIndex = "2";
+      meshGroup.visible = chkMesh.checked;
+      cloudGroup.visible = chkCloud.checked;
+      sceneRenderer.setScissorTest(false);
+      sceneRenderer.autoClear = true;
+      sceneRenderer.setClearColor(0x0b1016, showSplat ? 0 : 1);
+      sceneRenderer.setViewport(0, 0, w, h);
+      sceneRenderer.render(sceneWorld, camera);
+    } else {
+      sceneCanvas.style.display = "none";
+    }
+  }
+}
+
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>

@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LidarCamera360: color LiDAR scans with 360 video</title>
+<meta name="description" content="Free Windows app that turns a handheld LiDAR scan and a 360 video into a colored point cloud and a dataset for 3D Gaussian splatting.">
+<link rel="canonical" href="https://everton-braz.github.io/LidarCamera360/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="LidarCamera360">
+<meta property="og:description" content="Free Windows app: handheld LiDAR and 360 video in, colored point cloud and 3DGS dataset out.">
+<meta property="og:url" content="https://everton-braz.github.io/LidarCamera360/">
+<meta property="og:image" content="https://everton-braz.github.io/LidarCamera360/assets/social.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="assets/icon.png">
+<style>
+:root{--ink:#141c26;--soft:#48545f;--paving:#e6eaed;--kerb:#cbd2d8;--white:#f8fafb;--blue:#0759c7;--mural:#f6c62d;
+  --display:Bahnschrift,"DIN Alternate","Barlow","Roboto Condensed","Segoe UI",sans-serif;
+  --gutter:clamp(20px,5vw,80px)}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--paving);color:var(--ink);font:1.0625rem/1.6 "Segoe UI",system-ui,-apple-system,Roboto,sans-serif}
+img,video{max-width:100%;display:block}
+h1,h2,h3{font-family:var(--display);font-weight:600;line-height:1.08;margin:0;text-wrap:balance}
+h2{font-size:clamp(2rem,4.2vw,3.25rem);letter-spacing:-.01em}
+h3{font-size:1.35rem;line-height:1.25}
+p{margin:0;max-width:62ch}
+a{color:var(--blue)}
+:focus-visible{outline:3px solid var(--mural);outline-offset:3px;box-shadow:0 0 0 3px #000}
+.wrap{max-width:1360px;margin-inline:auto;padding-inline:var(--gutter)}
+.band{padding-block:clamp(72px,9vw,136px)}
+.lede{margin-top:20px;color:var(--soft);font-size:1.15rem}
+.btn{display:inline-block;padding:15px 26px;background:var(--mural);color:#000;font:600 1.1rem/1.2 var(--display);text-decoration:none;border-radius:4px}
+.btn:hover{background:#ffdb63}
+
+/* Hero: the scan itself, walking from points to splats */
+.hero{position:relative;background:#000;color:#fff;min-height:min(100svh,960px);display:flex;flex-direction:column;overflow:hidden}
+.hero>video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.hero::after{content:"";position:absolute;inset:0;background:linear-gradient(0deg,rgba(0,0,0,.9) 0,rgba(0,0,0,.62) 40%,rgba(0,0,0,0) 72%),linear-gradient(180deg,rgba(0,0,0,.7) 0,rgba(0,0,0,0) 20%)}
+.hero>.wrap{position:relative;z-index:1;width:100%}
+.top{display:flex;align-items:center;gap:28px;padding-block:22px}
+.top strong{font:600 1.25rem/1 var(--display);margin-right:auto}
+.top a{color:#fff;text-underline-offset:5px}
+.pitch{margin-top:auto;padding-block:120px clamp(32px,5vw,64px)}
+.pitch h1{font-size:clamp(2.6rem,7vw,6rem);letter-spacing:-.02em;line-height:.98;max-width:15ch}
+.pitch p{margin-top:22px;font-size:1.2rem;max-width:54ch}
+.act{display:flex;flex-wrap:wrap;align-items:center;gap:16px 26px;margin-top:30px}
+.act a:not(.btn){color:#fff;text-underline-offset:5px}
+.pause{margin-left:auto;background:rgba(0,0,0,.6);color:#fff;border:1px solid #8c969e;border-radius:4px;padding:10px 16px;font:inherit;font-size:.95rem;cursor:pointer}
+
+/* Film */
+.film{margin-top:44px;position:relative;aspect-ratio:16/9;background:#000}
+.film>*{width:100%;height:100%;border:0;display:block}
+.film button{padding:0;background:none;cursor:pointer;position:relative}
+.film button img{width:100%;height:100%;object-fit:cover}
+.film button span{position:absolute;left:24px;bottom:24px;background:var(--mural);color:#000;font:600 1.1rem/1.2 var(--display);padding:15px 26px;border-radius:4px}
+.film button:hover span{background:#ffdb63}
+
+/* Steps */
+.steps{list-style:none;margin:52px 0 0;padding:0;display:grid;grid-template-columns:repeat(3,1fr);counter-reset:s}
+.steps li{counter-increment:s;padding:0 clamp(16px,2.5vw,40px);border-left:2px solid var(--kerb)}
+.steps li:first-child{padding-left:0;border:0}
+.steps h3::before{content:counter(s) ". "}
+.steps p{margin-top:10px;color:var(--soft)}
+.shot{margin-top:60px;border-radius:6px;width:100%;height:auto}
+
+/* People slider */
+.wipe{position:relative;margin-top:44px;aspect-ratio:16/9;overflow:hidden;--x:50%;background:#000}
+.wipe img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.wipe .off{clip-path:inset(0 calc(100% - var(--x)) 0 0)}
+.wipe i{position:absolute;top:0;bottom:0;left:var(--x);width:4px;margin-left:-2px;background:var(--mural)}
+.wipe i::after{content:"";position:absolute;top:50%;left:50%;width:48px;height:48px;margin:-24px;border-radius:50%;background:var(--mural);box-shadow:0 0 0 3px #000}
+.wipe input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:ew-resize;touch-action:pan-y}
+.wipe:focus-within{outline:3px solid var(--blue);outline-offset:4px}
+.ends{display:flex;justify-content:space-between;gap:20px;margin-top:12px;font-weight:600}
+
+/* Details */
+.night{background:var(--ink);color:var(--white)}
+.night .lede,.night .soft{color:#b9c4cd}
+.night a{color:#7fc1ff}
+.rigs{display:grid;grid-template-columns:5fr 7fr;gap:clamp(32px,5vw,80px);align-items:center}
+.rigs>*{min-width:0}
+.rigs ul{list-style:none;margin:32px 0;padding:0;font:600 1.35rem/1.3 var(--display)}
+.rigs li{padding:14px 0;border-bottom:1px solid #3a4754}
+.facts{display:grid;grid-template-columns:repeat(2,1fr);gap:40px clamp(32px,6vw,100px);margin:52px 0 0}
+.facts dt{font:600 1.35rem/1.25 var(--display)}
+.facts dd{margin:8px 0 0;color:var(--soft);max-width:56ch}
+.get{background:var(--mural);color:#000}
+.get .wrap{display:grid;grid-template-columns:1fr auto;gap:40px;align-items:center}
+.get .lede{color:#2b2300}
+.get a:not(.btn){color:#000}
+.get .btn{background:#000;color:#fff}
+.get .btn:hover{background:#26313c}
+.links{display:grid;gap:18px;justify-items:start}
+footer{padding-block:48px;font-size:.95rem;color:var(--soft)}
+footer p+p{margin-top:8px}
+
+@media(max-width:800px){
+  .steps,.rigs,.facts,.get .wrap{grid-template-columns:1fr}
+  .steps{gap:30px}.steps li{padding:0;border:0}
+  .top{gap:18px}.pause{margin-left:0}
+  .wipe{aspect-ratio:4/3}
+  .film button span{left:12px;bottom:12px;padding:10px 16px;font-size:1rem}
+}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <video id="walk" src="assets/hero.mp4" poster="assets/hero.jpg" muted loop playsinline preload="metadata" aria-label="Walking through a colored point cloud that turns into 3D Gaussian splats"></video>
+  <nav class="wrap top" aria-label="Main">
+    <strong>LidarCamera360</strong>
+    <a href="covent-garden/">3D Comparison</a>
+    <a href="#rigs">Rigs</a>
+    <a href="https://github.com/Everton-Braz/LidarCamera360">GitHub</a>
+  </nav>
+  <div class="wrap pitch">
+    <h1>Walk once. Keep the place in color.</h1>
+    <p>LidarCamera360 combines a handheld LiDAR scan with 360 video. You get a colored point cloud and a dataset ready for 3D Gaussian splatting.</p>
+    <div class="act">
+      <a class="btn" href="https://github.com/Everton-Braz/LidarCamera360/releases/download/v0.4.0/LidarCamera360_portable.exe">Download for Windows</a>
+      <a href="covent-garden/">Explore 3D comparison</a>
+      <a href="#film">Watch the film</a>
+      <button class="pause" id="pause" type="button">Pause background</button>
+    </div>
+  </div>
+</header>
+
+<main>
+<section class="band wrap" id="film">
+  <h2>See version 0.4.0 at work</h2>
+  <div class="film" id="player">
+    <button type="button" aria-label="Play the film, one minute and 36 seconds">
+      <img src="assets/film.jpg" alt="" loading="lazy"><span>Play film (1:36)</span>
+    </button>
+  </div>
+</section>
+
+<section class="band wrap" style="padding-top:0">
+  <h2>From recording to dataset in one run</h2>
+  <ol class="steps">
+    <li><h3>Choose your files</h3><p>Add the scanner's ROS bag and the INSV video from the camera. ROS itself is not needed.</p></li>
+    <li><h3>Start the workflow</h3><p>The app tracks the scanner, synchronizes the clocks, aligns the camera, masks people and colors the points.</p></li>
+    <li><h3>Use the result</h3><p>Open the colored cloud, train splats from the COLMAP dataset, or export PCD, LAZ, LAS, GeoJSON and trajectories.</p></li>
+  </ol>
+  <img class="shot" src="assets/unified_studio.webp" width="1600" height="800" loading="lazy" alt="The LidarCamera360 studio, with capture files and workflow options on one page">
+</section>
+
+<section class="band wrap" style="padding-top:0">
+  <h2>Take the people out of the cloud</h2>
+  <p class="lede">Person masks find the operator and passers-by. Optional removal then cleans moving and standing people from the exported cloud. Drag to compare the same scan.</p>
+  <div class="wipe" id="wipe">
+    <img src="assets/people_with.jpg" alt="Courtyard point cloud with people removed" loading="lazy">
+    <img class="off" src="assets/people_without.jpg" alt="The same point cloud with white trails left by people" loading="lazy">
+    <i></i>
+    <input type="range" min="0" max="100" value="50" aria-label="Compare the cloud with and without people removal">
+  </div>
+  <div class="ends" aria-hidden="true"><span>Original scan</span><span>People removed</span></div>
+</section>
+
+<section class="band night" id="rigs">
+  <div class="wrap rigs">
+    <div>
+      <h2>Start with a profile, or describe your own rig</h2>
+      <ul>
+        <li>3DMakerPro Raven + Insta360 X4</li>
+        <li>3DMakerPro Raven + Insta360 ONE RS</li>
+        <li>3DMakerPro Eagle + Insta360 X6</li>
+      </ul>
+      <p class="soft">For another camera or mount, measure its position with a ruler and enter it in the New rig wizard. The app refines the mount and clock on your capture. Other LiDARs also need a <a href="https://github.com/Everton-Braz/LidarCamera360/tree/main/FAST-LIVO2/config">sensor configuration</a>.</p>
+    </div>
+    <img src="assets/new_rig.webp" width="1600" height="1011" style="height:auto;border-radius:6px" loading="lazy" alt="New rig wizard asking for the scanner, camera and measured camera position">
+  </div>
+</section>
+
+<section class="band wrap">
+  <h2>Built for real captures</h2>
+  <dl class="facts">
+    <div><dt>Color from the right moment</dt><dd>Each view colors only points scanned close to its capture time. Motion-blurred frames are left out.</dd></div>
+    <div><dt>Calibration with a check</dt><dd>A refined mount or clock is used only when it improves frames that were held out of the fit.</dd></div>
+    <div><dt>Fisheye, pinhole and panorama</dt><dd>Use 360 cameras, phones and extra cameras, each with its own model, mount and clock.</dd></div>
+    <div><dt>Timelapse video</dt><dd>Timelapse captures are synchronized with the scan and follow the same workflow.</dd></div>
+    <div><dt>Window, command line or AI agent</dt><dd>Run the same workflow from the app, from scripts, or through the MCP server.</dd></div>
+    <div><dt>Seven languages</dt><dd>English, Português, Español, Français, Deutsch, 简体中文 and 日本語.</dd></div>
+  </dl>
+</section>
+
+<section class="band get">
+  <div class="wrap">
+    <div><h2>Free for Windows</h2><p class="lede">One portable file, with the processing engines included.</p></div>
+    <div class="links">
+      <a class="btn" href="https://github.com/Everton-Braz/LidarCamera360/releases/download/v0.4.0/LidarCamera360_portable.exe">Download for Windows</a>
+      <a href="https://github.com/Everton-Braz/LidarCamera360/releases/download/v0.4.0/LidarCamera360-v0.4.0-windows-x64.zip">Download the zip folder instead</a>
+      <a href="https://github.com/Everton-Braz/LidarCamera360/releases/tag/v0.4.0">Release notes and checksums</a>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer class="wrap">
+  <p><a href="https://github.com/Everton-Braz/LidarCamera360">Source code</a>, <a href="https://github.com/Everton-Braz/LidarCamera360/issues">report a problem</a>, <a href="https://github.com/Everton-Braz/LidarCamera360/blob/main/THIRD_PARTY_NOTICES.md">third-party notices</a></p>
+  <p>Original source under MIT. The desktop app is GPL-3.0. Structure from motion and the splats shown here use <a href="https://github.com/harry7557558/spirula-studio">Spirula Studio</a>. Sample capture by Adrian Tsang.</p>
+  <p>Product names belong to their owners. LidarCamera360 is not affiliated with 3DMakerPro or Insta360.</p>
+</footer>
+
+<script>
+// YouTube: paste the video id between the quotes (the part after "v="). Empty plays assets/film.mp4.
+const YOUTUBE_ID = "";
+
+const walk = document.getElementById("walk"), pause = document.getElementById("pause");
+const label = () => pause.textContent = walk.paused ? "Play background" : "Pause background";
+walk.onplay = walk.onpause = label;
+pause.onclick = () => walk.paused ? walk.play() : walk.pause();
+if (!matchMedia("(prefers-reduced-motion: reduce)").matches) walk.play().catch(label);
+label();
+
+document.querySelector("#player button").onclick = e => {
+  const el = document.createElement(YOUTUBE_ID ? "iframe" : "video");
+  if (YOUTUBE_ID) {
+    el.src = `https://www.youtube-nocookie.com/embed/${YOUTUBE_ID}?autoplay=1`;
+    el.allow = "autoplay; fullscreen; encrypted-media";
+    el.allowFullscreen = true;
+    el.referrerPolicy = "strict-origin-when-cross-origin";
+    el.title = "LidarCamera360 film";
+  } else {
+    el.src = "assets/film.mp4"; el.controls = true; el.autoplay = true; el.playsInline = true;
+  }
+  e.currentTarget.replaceWith(el);
+  el.focus();
+  walk.pause();
+};
+
+const wipe = document.getElementById("wipe");
+wipe.querySelector("input").oninput = e => wipe.style.setProperty("--x", e.target.value + "%");
+</script>
+</body>
+</html>
