@@ -395,8 +395,8 @@
 
   <div class="seg" role="group" aria-label="Streaming quality">
     <button id="qual-fast" type="button" title="Lightweight LOD0 (fast 60 FPS on any device)">Fast LOD0</button>
-    <button id="qual-hd" class="active" type="button" title="8K Tiled Mesh + 16 Cloud Tiles + 1.5M SH3 3DGS (recommended)">HD Tiled</button>
-    <button id="qual-ultra" type="button" title="Full 7.88M SH3 3DGS (high VRAM desktop GPUs)">Ultra 7.88M</button>
+    <button id="qual-hd" class="active" type="button" title="8K Tiled Mesh + 16 Cloud Tiles + 2.0M 3DGS (recommended)">HD Tiled</button>
+    <button id="qual-ultra" type="button" title="Full 9.99M SH3 3DGS (high VRAM desktop GPUs)">Ultra 9.99M</button>
   </div>
 
   <button id="btn-fps" class="btn-sm" type="button" title="Lock mouse pointer for FPS look (Esc to exit)">FPS Look</button>
@@ -444,7 +444,7 @@
     <div class="keycap">A</div><div class="keycap">S</div><div class="keycap">D</div>
   </div>
   <div class="hint-text">
-    <strong>Move:</strong> WASD / Arrows · <strong>Run:</strong> Shift<br>
+    <strong>Move:</strong> WASD / Arrows · <strong>Run:</strong> Shift · <strong>Jump:</strong> Space<br>
     <strong>Look:</strong> Drag · <strong>Zoom:</strong> Scroll · <strong>FPS:</strong> FPS Look
   </div>
   <button id="hint-close" type="button" title="Hide controls hint">&times;</button>
@@ -470,7 +470,7 @@
       <div class="prog-track"><div class="prog-fill" id="bar-mesh"></div></div>
     </div>
     <div class="prog-item">
-      <div class="prog-head"><span>3D Gaussian Splatting (1.5M SH3 · 21.2 MB)</span><span id="pct-splat">0%</span></div>
+      <div class="prog-head"><span>3D Gaussian Splatting (2.0M · 27.4 MB)</span><span id="pct-splat">0%</span></div>
       <div class="prog-track"><div class="prog-fill" id="bar-splat"></div></div>
     </div>
     <div class="prog-item">
@@ -495,6 +495,7 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { DRACOLoader } from "three/addons/loaders/DRACOLoader.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { SparkRenderer, SplatMesh, SplatFileType } from "@sparkjsdev/spark";
 
 const HF_BASE = "https://huggingface.co/datasets/EvertonBraz/covent-garden-3d/resolve/main";
@@ -502,10 +503,15 @@ const URLS = {
   heightmap: `${HF_BASE}/ground_height.json?v=3`,
   meshLod0: `${HF_BASE}/mesh_lod0.glb?v=3`,
   meshHd: `${HF_BASE}/mesh_tiled_opt.glb?v=3`,
-  splatLod0: `${HF_BASE}/covent_garden_lod0.sog?v=3`,
-  splatHd: `${HF_BASE}/covent_garden.sog?v=3`,
+  splatLod0: `${HF_BASE}/covent_garden_lod0.sog?v=4`,
+  splatHd: `${HF_BASE}/covent_garden.sog?v=4`,
   cloudManifest: `${HF_BASE}/cloud_tiles/manifest.json?v=3`,
   cloudBase: `${HF_BASE}/cloud_tiles`,
+  avatar: `${HF_BASE}/avatar/avatar.glb?v=4`,
+  animIdle: `${HF_BASE}/avatar/idle.glb?v=4`,
+  animWalk: `${HF_BASE}/avatar/walk.glb?v=4`,
+  animRun: `${HF_BASE}/avatar/run.glb?v=4`,
+  animJump: `${HF_BASE}/avatar/jump.glb?v=4`,
 };
 
 const stage = document.getElementById("stage");
@@ -548,6 +554,8 @@ const avatarRenderer = new THREE.WebGLRenderer({
 avatarRenderer.setPixelRatio(dpr);
 avatarRenderer.setSize(window.innerWidth, window.innerHeight, false);
 avatarRenderer.outputColorSpace = THREE.SRGBColorSpace;
+avatarRenderer.toneMapping = THREE.ACESFilmicToneMapping;
+avatarRenderer.toneMappingExposure = 1.05;
 avatarRenderer.setClearColor(0x000000, 0);
 
 const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.08, 280);
@@ -595,104 +603,105 @@ function sampleGroundY(x, z) {
   return (h00 * (1 - tx) + h10 * tx) * (1 - tz) + (h01 * (1 - tx) + h11 * tx) * tz;
 }
 
-// 3rd-Person Playable Explorer Avatar (procedural articulated mesh + shadow)
-function buildAvatar() {
-  const root = new THREE.Group();
-
-  // Soft radial contact shadow
-  const shCanvas = document.createElement("canvas");
-  shCanvas.width = 64; shCanvas.height = 64;
-  const ctx = shCanvas.getContext("2d");
-  const grad = ctx.createRadialGradient(32, 32, 4, 32, 32, 30);
-  grad.addColorStop(0, "rgba(0,0,0,0.6)");
-  grad.addColorStop(1, "rgba(0,0,0,0)");
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 64, 64);
-  const shadow = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.9, 0.9),
-    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(shCanvas), transparent: true, depthWrite: false })
-  );
-  shadow.rotation.x = -Math.PI / 2;
-  shadow.position.y = 0.02;
-  root.add(shadow);
-
-  const skinMat = new THREE.MeshStandardMaterial({ color: 0xdfb190, roughness: 0.65 });
-  const hairMat = new THREE.MeshStandardMaterial({ color: 0x2a2320, roughness: 0.85 });
-  const shirtMat = new THREE.MeshStandardMaterial({ color: 0xd9e1ea, roughness: 0.72 });
-  const pantsMat = new THREE.MeshStandardMaterial({ color: 0x30363e, roughness: 0.8 });
-  const shoeMat = new THREE.MeshStandardMaterial({ color: 0xf4f6f8, roughness: 0.6 });
-
-  const body = new THREE.Group();
-  root.add(body);
-
-  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.155, 0.24, 6, 14), shirtMat);
-  torso.scale.set(1.12, 1.0, 0.68);
-  torso.position.y = 1.13;
-  body.add(torso);
-
-  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.055, 0.1, 10), skinMat);
-  neck.position.y = 1.40;
-  body.add(neck);
-
-  const pelvis = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.145, 0.16, 12), pantsMat);
-  pelvis.scale.set(1.05, 1.0, 0.68);
-  pelvis.position.y = 0.85;
-  body.add(pelvis);
-
-  // Head + Hair
-  const head = new THREE.Group();
-  head.position.y = 1.51;
-  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.115, 16, 14), skinMat);
-  const hair = new THREE.Mesh(new THREE.SphereGeometry(0.121, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.58), hairMat);
-  hair.rotation.x = -0.15;
-  head.add(skull, hair);
-  body.add(head);
-
-  // Arms
-  function makeArm(side) {
-    const pivot = new THREE.Group();
-    pivot.position.set(side * 0.24, 1.35, 0);
-    const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.05, 0.2, 10), shirtMat);
-    sleeve.position.y = -0.1;
-    const forearm = new THREE.Mesh(new THREE.CylinderGeometry(0.044, 0.036, 0.34, 10), skinMat);
-    forearm.position.y = -0.35;
-    pivot.add(sleeve, forearm);
-    body.add(pivot);
-    return pivot;
-  }
-  const leftArm = makeArm(-1);
-  const rightArm = makeArm(1);
-
-  // Legs
-  function makeLeg(side) {
-    const hipPivot = new THREE.Group();
-    hipPivot.position.set(side * 0.1, 0.82, 0);
-    const thigh = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.058, 0.42, 10), pantsMat);
-    thigh.position.y = -0.21;
-    const kneePivot = new THREE.Group();
-    kneePivot.position.y = -0.42;
-    const shin = new THREE.Mesh(new THREE.CylinderGeometry(0.056, 0.045, 0.36, 10), pantsMat);
-    shin.position.y = -0.18;
-    const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.075, 0.2), shoeMat);
-    shoe.position.set(0, -0.37, 0.04);
-    kneePivot.add(shin, shoe);
-    hipPivot.add(thigh, kneePivot);
-    body.add(hipPivot);
-    return { hipPivot, kneePivot };
-  }
-  const leftLeg = makeLeg(-1);
-  const rightLeg = makeLeg(1);
-
-  return { root, body, head, leftArm, rightArm, leftLeg, rightLeg };
-}
-
-avatarWorld.add(new THREE.HemisphereLight(0xf6f8fc, 0x3b424d, 1.4));
-const sunLight = new THREE.DirectionalLight(0xfff5e0, 1.15);
+// 3rd-Person Playable Realistic Human Avatar (Ready Player Me GLB + Mocap Idle/Walk/Run/Jump)
+const avatarPmrem = new THREE.PMREMGenerator(avatarRenderer);
+avatarWorld.environment = avatarPmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+avatarWorld.add(new THREE.HemisphereLight(0xf6f8fc, 0x3b424d, 0.9));
+const sunLight = new THREE.DirectionalLight(0xfff5e0, 1.35);
 sunLight.position.set(12, 22, 10);
 avatarWorld.add(sunLight);
+const rimLight = new THREE.DirectionalLight(0xbfd8ff, 0.45);
+rimLight.position.set(-10, 12, -12);
+avatarWorld.add(rimLight);
 
-const avatar = buildAvatar();
-avatarWorld.add(avatar.root);
+const avatarRoot = new THREE.Group();
+avatarWorld.add(avatarRoot);
+
+// Grounded contact shadow (stays on street floor when jumping)
+const shCanvas = document.createElement("canvas");
+shCanvas.width = 64; shCanvas.height = 64;
+const shCtx = shCanvas.getContext("2d");
+const shGrad = shCtx.createRadialGradient(32, 32, 4, 32, 32, 30);
+shGrad.addColorStop(0, "rgba(0,0,0,0.62)");
+shGrad.addColorStop(1, "rgba(0,0,0,0)");
+shCtx.fillStyle = shGrad;
+shCtx.fillRect(0, 0, 64, 64);
+const shadowMesh = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.95, 0.95),
+  new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(shCanvas), transparent: true, opacity: 0.85, depthWrite: false })
+);
+shadowMesh.rotation.x = -Math.PI / 2;
+avatarWorld.add(shadowMesh);
+
+let avatarMixer = null;
+const avatarActions = {};
+let activeAvatarAction = null;
+let activeAnimName = "";
+
+function sanitizeClip(clip, mode) {
+  const out = clip.clone();
+  for (const track of out.tracks) {
+    if (track.name.endsWith("Hips.position")) {
+      const vals = track.values;
+      for (let i = 0; i < vals.length; i += 3) {
+        vals[i] = 0;
+        vals[i + 2] = 0;
+        if (mode === "jump") {
+          vals[i + 1] = 0.98 + (vals[i + 1] - 0.98) * 0.25;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function fadeToAction(name, dur = 0.18) {
+  const next = avatarActions[name];
+  if (!next || activeAnimName === name) return;
+  const prev = activeAvatarAction;
+  activeAvatarAction = next;
+  activeAnimName = name;
+  if (prev && prev !== next) prev.fadeOut(dur);
+  next.reset().setEffectiveTimeScale(name === "jump" ? 1.45 : 1).setEffectiveWeight(1).fadeIn(dur).play();
+}
+
+function loadRealisticAvatar(loader) {
+  loader.loadAsync(URLS.avatar)
+    .then(async (gltf) => {
+      const model = gltf.scene;
+      model.scale.setScalar(0.94);
+      model.traverse((obj) => {
+        if (obj.isMesh || obj.isSkinnedMesh) obj.frustumCulled = false;
+      });
+      avatarRoot.add(model);
+      avatarMixer = new THREE.AnimationMixer(model);
+
+      const animDefs = [
+        ["idle", URLS.animIdle],
+        ["walk", URLS.animWalk],
+        ["run",  URLS.animRun],
+        ["jump", URLS.animJump],
+      ];
+      await Promise.all(animDefs.map(async ([name, url]) => {
+        try {
+          const ag = await loader.loadAsync(url);
+          if (!ag.animations?.length) return;
+          const clip = sanitizeClip(ag.animations[0], name);
+          const action = avatarMixer.clipAction(clip);
+          if (name === "jump") {
+            action.setLoop(THREE.LoopOnce, 1);
+            action.clampWhenFinished = true;
+            action.timeScale = 1.45;
+          }
+          avatarActions[name] = action;
+        } catch (err) {
+          console.warn(`Avatar anim ${name} load error:`, err);
+        }
+      }));
+      fadeToAction("idle", 0.01);
+    })
+    .catch((err) => console.warn("Avatar GLB load error:", err));
+}
 
 // Curated camera & character presets
 // Note: camera path runs from (-0.3, -0.4) -> (-0.6, 9.8) -> (5.05, 16.9) -> (5.03, 21.0) -> (3.36, 24.6) -> (2.4, 36.5)
@@ -737,7 +746,8 @@ const PRESETS = {
 let navMode = "third"; // "third" | "first" | "orbit"
 const charPos = new THREE.Vector3(...PRESETS.stanfords.charPos);
 let charYaw = PRESETS.stanfords.charYaw;
-let walkPhase = 0;
+let charVelY = 0;
+let isGrounded = true;
 
 let camYaw = PRESETS.stanfords.camYaw;
 let camPitch = PRESETS.stanfords.camPitch;
@@ -749,7 +759,9 @@ orbit.dampingFactor = 0.08;
 orbit.enabled = false;
 
 function updateThirdPersonCamera(immediate = false) {
-  const lookTarget = new THREE.Vector3(charPos.x, charPos.y + 1.48, charPos.z);
+  const groundY = sampleGroundY(charPos.x, charPos.z);
+  const airH = Math.max(0, charPos.y - groundY);
+  const lookTarget = new THREE.Vector3(charPos.x, groundY + 1.48 + airH * 0.45, charPos.z);
   const fwd = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(camPitch, camYaw, 0, "YXZ"));
   const desiredPos = lookTarget.clone().addScaledVector(fwd, -camDist);
   const groundAtCam = sampleGroundY(desiredPos.x, desiredPos.z) + 0.35;
@@ -764,8 +776,13 @@ function updateThirdPersonCamera(immediate = false) {
 }
 
 function syncAvatarMesh() {
-  avatar.root.position.copy(charPos);
-  avatar.root.rotation.y = charYaw;
+  const groundY = sampleGroundY(charPos.x, charPos.z);
+  avatarRoot.position.copy(charPos);
+  avatarRoot.rotation.y = charYaw;
+  const airH = Math.max(0, charPos.y - groundY);
+  shadowMesh.position.set(charPos.x, groundY + 0.02, charPos.z);
+  shadowMesh.scale.setScalar(Math.max(0.45, 1 - airH * 0.35));
+  shadowMesh.material.opacity = Math.max(0.25, 0.85 - airH * 0.4);
 }
 
 const navThirdBtn = document.getElementById("nav-third");
@@ -787,6 +804,8 @@ function setNavMode(m) {
     camPitch = e.x;
     camera.position.set(charPos.x, charPos.y + 1.65, charPos.z);
   } else if (m === "third") {
+    charVelY = 0;
+    isGrounded = true;
     charPos.y = sampleGroundY(charPos.x, charPos.z);
     syncAvatarMesh();
     updateThirdPersonCamera(true);
@@ -800,6 +819,8 @@ let anim = null;
 function applyPreset(name) {
   const p = PRESETS[name];
   if (!p) return;
+  charVelY = 0;
+  isGrounded = true;
   if (p.mode === "orbit") {
     setNavMode("orbit");
     const startPos = camera.position.clone();
@@ -844,6 +865,14 @@ updateThirdPersonCamera(true);
 
 const keys = new Set();
 window.addEventListener("keydown", (e) => {
+  if (e.code === "Space" && navMode === "third") {
+    e.preventDefault();
+    if (isGrounded) {
+      charVelY = 6.0;
+      isGrounded = false;
+      fadeToAction("jump", 0.07);
+    }
+  }
   keys.add(e.code);
   if (e.code === "ArrowLeft" && e.altKey) setSplit(splitRatio - 0.05);
   if (e.code === "ArrowRight" && e.altKey) setSplit(splitRatio + 0.05);
@@ -1122,7 +1151,7 @@ function updateBanner() {
   const tasks = [];
   if (qualityMode !== "fast") {
     if (!meshHdObj) tasks.push("8K Tiled Mesh");
-    if (qualityMode === "ultra" && !splatHdObj) tasks.push("Ultra 7.88M 3DGS");
+    if (qualityMode === "ultra" && !splatHdObj) tasks.push("Ultra 9.99M 3DGS");
     if (cloudTilesTotal && cloudTilesLoaded < cloudTilesTotal) {
       tasks.push(`Cloud Tiles (${cloudTilesLoaded}/${cloudTilesTotal})`);
     }
@@ -1147,6 +1176,7 @@ const dracoLoader = new DRACOLoader();
 dracoLoader.setDecoderPath("https://www.gstatic.com/draco/versioned/decoders/1.5.7/");
 const gltfLoader = new GLTFLoader();
 gltfLoader.setDRACOLoader(dracoLoader);
+loadRealisticAvatar(gltfLoader);
 
 function parseLc360Pc1(bytes, tileMeta) {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -1262,7 +1292,7 @@ async function loadSplatStage() {
   splatLod0Obj = sm0;
   splatGroup.add(splatLod0Obj);
   ready.splat = true;
-  document.getElementById("meta-splat").textContent = `${(sm0.numSplats / 1e6).toFixed(2)}M (SH3)`;
+  document.getElementById("meta-splat").textContent = `${(sm0.numSplats / 1e6).toFixed(2)}M (LOD0)`;
   applyQualityVisibility();
   dismissLoaderIfReady();
   if (qualityMode === "ultra") startSplatHdUpgrade();
@@ -1410,7 +1440,7 @@ function animate(now) {
     if (u >= 1) anim = null;
   } else if (navMode === "third") {
     const isSprint = keys.has("ShiftLeft") || keys.has("ShiftRight");
-    const speed = isSprint ? 6.4 : 3.0;
+    const speed = isSprint ? 6.2 : 2.8;
     tmpFwd.set(0, 0, -1).applyAxisAngle(yAxis, camYaw);
     tmpRight.set(1, 0, 0).applyAxisAngle(yAxis, camYaw);
     moveVec.set(0, 0, 0);
@@ -1424,30 +1454,27 @@ function animate(now) {
       moveVec.normalize();
       charPos.x += moveVec.x * speed * dt;
       charPos.z += moveVec.z * speed * dt;
-      charPos.y = sampleGroundY(charPos.x, charPos.z);
       const targetYaw = Math.atan2(moveVec.x, moveVec.z);
       charYaw += shortestAngleDiff(charYaw, targetYaw) * Math.min(1, dt * 12);
-
-      walkPhase += dt * (isSprint ? 13.5 : 8.5);
-      const swing = Math.sin(walkPhase) * (isSprint ? 0.65 : 0.48);
-      avatar.leftLeg.hipPivot.rotation.x = swing;
-      avatar.rightLeg.hipPivot.rotation.x = -swing;
-      avatar.leftLeg.kneePivot.rotation.x = Math.max(0, -Math.cos(walkPhase) * 0.55);
-      avatar.rightLeg.kneePivot.rotation.x = Math.max(0, Math.cos(walkPhase) * 0.55);
-      avatar.leftArm.rotation.x = -swing * 0.85;
-      avatar.rightArm.rotation.x = swing * 0.85;
-      avatar.body.position.y = Math.abs(Math.sin(walkPhase)) * 0.045;
-    } else {
-      // Smooth return to idle stance
-      const decay = Math.min(1, dt * 10);
-      avatar.leftLeg.hipPivot.rotation.x *= (1 - decay);
-      avatar.rightLeg.hipPivot.rotation.x *= (1 - decay);
-      avatar.leftLeg.kneePivot.rotation.x *= (1 - decay);
-      avatar.rightLeg.kneePivot.rotation.x *= (1 - decay);
-      avatar.leftArm.rotation.x *= (1 - decay);
-      avatar.rightArm.rotation.x *= (1 - decay);
-      avatar.body.position.y = Math.sin(now * 0.0025) * 0.008;
     }
+
+    const groundY = sampleGroundY(charPos.x, charPos.z);
+    if (!isGrounded) {
+      charVelY -= 16.5 * dt;
+      charPos.y += charVelY * dt;
+      if (charPos.y <= groundY) {
+        charPos.y = groundY;
+        charVelY = 0;
+        isGrounded = true;
+      }
+    } else {
+      charPos.y = groundY;
+    }
+
+    const nextAnim = !isGrounded ? "jump" : moving ? (isSprint ? "run" : "walk") : "idle";
+    fadeToAction(nextAnim, nextAnim === "jump" ? 0.07 : 0.18);
+    if (avatarMixer) avatarMixer.update(dt);
+
     syncAvatarMesh();
     updateThirdPersonCamera(false);
   } else if (navMode === "first") {
