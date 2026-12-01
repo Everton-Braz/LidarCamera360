@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Covent Garden 3D Comparison — Point Cloud vs 3DGS vs Textured Mesh | LidarCamera360</title>
-<meta name="description" content="Interactive side-by-side 3D comparison of Covent Garden (London): LiDAR-guided Dense Point Cloud, 3D Gaussian Splatting, and 8K Textured Mesh in the same camera with WASD walkthrough.">
+<meta name="description" content="Interactive 3D comparison of Covent Garden, London: Dense Point Cloud (LidarCamera360), 3D Gaussian Splatting (Spirula Studio), and 8K Textured Mesh (OpenMVS) with 3rd-person walkthrough.">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Covent Garden 3D: Point Cloud vs 3DGS vs Textured Mesh">
-<meta property="og:description" content="Drag the split-screen slider or walk around Covent Garden in 3D comparing Dense Point Cloud, 3DGS, and 8K Textured Mesh.">
+<meta property="og:description" content="Walk around Covent Garden in 3rd-person or drag the split-screen slider comparing Dense Point Cloud, 3DGS, and 8K Textured Mesh.">
 <meta property="og:url" content="https://everton-braz.github.io/LidarCamera360/covent-garden/">
 <meta property="og:image" content="https://everton-braz.github.io/LidarCamera360/assets/social.jpg">
 <meta name="twitter:card" content="summary_large_image">
@@ -51,8 +51,8 @@
     height: 100%;
     pointer-events: none;
   }
+  #canvas-avatar { z-index: 10; }
 
-  /* Split divider */
   #divider {
     position: fixed;
     top: 0;
@@ -99,14 +99,14 @@
   }
 
   #topbar {
-    top: 14px;
-    left: 14px;
-    right: 14px;
-    padding: 10px 14px;
+    top: 12px;
+    left: 12px;
+    right: 12px;
+    padding: 9px 13px;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 10px 16px;
+    gap: 8px 12px;
   }
   .brand {
     display: flex;
@@ -120,7 +120,7 @@
     letter-spacing: 0.01em;
   }
   .brand-sub {
-    font-size: 12px;
+    font-size: 11.5px;
     color: var(--muted);
   }
   .brand-sub a { color: var(--accent); text-decoration: none; }
@@ -139,9 +139,9 @@
     border: 0;
     background: transparent;
     color: var(--muted);
-    padding: 6px 11px;
+    padding: 5px 10px;
     border-radius: 5px;
-    font: 600 12.5px/1.2 var(--display);
+    font: 600 12px/1.2 var(--display);
     cursor: pointer;
     transition: background 0.15s, color 0.15s;
   }
@@ -164,7 +164,7 @@
 
   .side-pill {
     position: fixed;
-    top: 76px;
+    top: 74px;
     z-index: 25;
     padding: 7px 10px;
     display: flex;
@@ -172,8 +172,8 @@
     gap: 8px;
     font-size: 12.5px;
   }
-  #pill-left { left: 14px; }
-  #pill-right { right: 14px; }
+  #pill-left { left: 12px; }
+  #pill-right { right: 12px; }
   .side-pill label {
     color: var(--muted);
     font-weight: 600;
@@ -182,7 +182,7 @@
     letter-spacing: 0.05em;
   }
   select {
-    background: rgba(10, 14, 20, 0.9);
+    background: rgba(10, 14, 20, 0.92);
     color: var(--ink);
     border: 1px solid rgba(255, 255, 255, 0.18);
     border-radius: 6px;
@@ -192,10 +192,10 @@
   }
 
   #panel-controls {
-    top: 76px;
-    left: 14px;
+    top: 74px;
+    left: 12px;
     padding: 12px 14px;
-    width: 262px;
+    width: 268px;
     display: none;
     flex-direction: column;
     gap: 10px;
@@ -218,14 +218,14 @@
   .chk-meta { font-size: 11px; color: var(--muted); }
 
   #bottom-bar {
-    bottom: 14px;
-    right: 14px;
-    padding: 9px 12px;
+    bottom: 12px;
+    right: 12px;
+    padding: 8px 11px;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
-    max-width: calc(100vw - 28px);
+    gap: 7px;
+    max-width: calc(100vw - 24px);
   }
   .divider-v {
     width: 1px;
@@ -245,30 +245,30 @@
   }
 
   #walk-hint {
-    bottom: 14px;
-    left: 14px;
-    padding: 12px 14px;
+    bottom: 12px;
+    left: 12px;
+    padding: 11px 13px;
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 13px;
   }
   #walk-hint.hidden { display: none; }
   .wasd {
     display: grid;
-    grid-template-columns: repeat(3, 28px);
+    grid-template-columns: repeat(3, 27px);
     gap: 4px;
     text-align: center;
-    font: 700 12px/26px var(--display);
+    font: 700 11.5px/25px var(--display);
   }
   .keycap {
     background: rgba(255, 255, 255, 0.1);
     border: 1px solid rgba(255, 255, 255, 0.22);
     border-radius: 5px;
-    height: 28px;
+    height: 27px;
     color: var(--ink);
   }
   .keycap.empty { background: transparent; border-color: transparent; }
-  .hint-text { font-size: 12px; color: var(--muted); line-height: 1.45; }
+  .hint-text { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
   .hint-text strong { color: var(--ink); }
   #hint-close {
     align-self: flex-start;
@@ -285,7 +285,7 @@
     position: fixed;
     inset: 0;
     z-index: 50;
-    background: rgba(9, 13, 18, 0.86);
+    background: rgba(9, 13, 18, 0.88);
     backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
@@ -298,7 +298,7 @@
     pointer-events: none;
   }
   .loader-card {
-    width: min(460px, 100%);
+    width: min(470px, 100%);
     background: #121a24;
     border: 1px solid var(--panel-border);
     border-radius: 12px;
@@ -335,7 +335,7 @@
   }
   #bg-status {
     position: fixed;
-    top: 124px;
+    top: 122px;
     left: 50%;
     transform: translateX(-50%);
     z-index: 26;
@@ -347,7 +347,7 @@
   #bg-status.visible { display: block; }
   #bg-status.error { border-color: #ff6b6b; color: #ffd4d4; }
 
-  @media (max-width: 780px) {
+  @media (max-width: 860px) {
     .side-pill { top: auto; bottom: 68px; padding: 5px 8px; }
     #pill-left { left: 8px; }
     #pill-right { right: 8px; }
@@ -363,6 +363,7 @@
 <div id="stage">
   <canvas id="canvas-scene"></canvas>
   <canvas id="canvas-splat"></canvas>
+  <canvas id="canvas-avatar"></canvas>
 </div>
 <div id="divider"><div id="divider-handle" title="Drag to compare">⇄</div></div>
 
@@ -372,8 +373,9 @@
     <div>
       <div class="brand-title">Covent Garden, London — 3D Comparison</div>
       <div class="brand-sub">
-        42.2M Dense Cloud (2.1 mm) · 6.48M Tri 8K Mesh · 7.88M 3DGS ·
-        <a href="../" target="_blank" rel="noopener">LidarCamera360</a> ·
+        Dataset: <a href="../" target="_blank" rel="noopener">LidarCamera360</a> ·
+        SfM &amp; 3DGS: <a href="https://github.com/harry7557558/spirula-studio" target="_blank" rel="noopener">Spirula Studio</a> ·
+        Textured Mesh: <a href="https://github.com/cdcseacave/openMVS" target="_blank" rel="noopener">OpenMVS</a> ·
         <a href="https://explore.arrival.space/space/58434958" target="_blank" rel="noopener">Arrival.Space</a> ·
         Capture: Adrian Tsang
       </div>
@@ -385,9 +387,16 @@
     <button id="mode-layers" type="button">Toggle Layers</button>
   </div>
 
-  <div class="seg" role="group" aria-label="Navigation mode">
-    <button id="nav-walk" class="active" type="button">Walk (WASD)</button>
+  <div class="seg" role="group" aria-label="Camera mode">
+    <button id="nav-third" class="active" type="button">3rd Person</button>
+    <button id="nav-first" type="button">1st Person</button>
     <button id="nav-orbit" type="button">Orbit</button>
+  </div>
+
+  <div class="seg" role="group" aria-label="Streaming quality">
+    <button id="qual-fast" type="button" title="Lightweight LOD0 (fast 60 FPS on any device)">Fast LOD0</button>
+    <button id="qual-hd" class="active" type="button" title="8K Tiled Mesh + 16 Cloud Tiles + 1.5M SH3 3DGS (recommended)">HD Tiled</button>
+    <button id="qual-ultra" type="button" title="Full 7.88M SH3 3DGS (high VRAM desktop GPUs)">Ultra 7.88M</button>
   </div>
 
   <button id="btn-fps" class="btn-sm" type="button" title="Lock mouse pointer for FPS look (Esc to exit)">FPS Look</button>
@@ -396,33 +405,33 @@
 <div class="hud side-pill" id="pill-left">
   <label for="sel-left">Left</label>
   <select id="sel-left">
-    <option value="splat" selected>3D Gaussian Splat (3DGS)</option>
-    <option value="mesh">Textured Mesh (8K GLB)</option>
-    <option value="cloud">Dense Point Cloud (4.96M)</option>
+    <option value="splat" selected>3D Gaussian Splat (Spirula)</option>
+    <option value="mesh">Textured Mesh (OpenMVS 8K)</option>
+    <option value="cloud">Dense Point Cloud (LidarCamera360)</option>
   </select>
 </div>
 
 <div class="hud side-pill" id="pill-right">
   <label for="sel-right">Right</label>
   <select id="sel-right">
-    <option value="splat">3D Gaussian Splat (3DGS)</option>
-    <option value="mesh" selected>Textured Mesh (8K GLB)</option>
-    <option value="cloud">Dense Point Cloud (4.96M)</option>
+    <option value="splat">3D Gaussian Splat (Spirula)</option>
+    <option value="mesh" selected>Textured Mesh (OpenMVS 8K)</option>
+    <option value="cloud">Dense Point Cloud (LidarCamera360)</option>
   </select>
 </div>
 
 <aside class="hud" id="panel-controls">
   <div style="font:700 13px/1.2 var(--display);color:var(--accent)">Visible Layers</div>
   <label class="chk-row">
-    <span><input type="checkbox" id="chk-splat" checked> 3D Gaussian Splat</span>
+    <span><input type="checkbox" id="chk-splat" checked> 3DGS (Spirula)</span>
     <span class="chk-meta" id="meta-splat">Loading…</span>
   </label>
   <label class="chk-row">
-    <span><input type="checkbox" id="chk-mesh" checked> Textured Mesh (8K)</span>
+    <span><input type="checkbox" id="chk-mesh" checked> Mesh (OpenMVS)</span>
     <span class="chk-meta" id="meta-mesh">Loading…</span>
   </label>
   <label class="chk-row">
-    <span><input type="checkbox" id="chk-cloud"> Dense Point Cloud</span>
+    <span><input type="checkbox" id="chk-cloud"> Dense Cloud (LC360)</span>
     <span class="chk-meta" id="meta-cloud">Loading…</span>
   </label>
 </aside>
@@ -435,38 +444,37 @@
     <div class="keycap">A</div><div class="keycap">S</div><div class="keycap">D</div>
   </div>
   <div class="hint-text">
-    <strong>Walk:</strong> WASD / Arrows · <strong>Sprint:</strong> Shift<br>
-    <strong>Up/Down:</strong> E / Q · <strong>Look:</strong> Drag or FPS Look
+    <strong>Move:</strong> WASD / Arrows · <strong>Run:</strong> Shift<br>
+    <strong>Look:</strong> Drag · <strong>Zoom:</strong> Scroll · <strong>FPS:</strong> FPS Look
   </div>
   <button id="hint-close" type="button" title="Hide controls hint">&times;</button>
 </div>
 
 <footer class="hud" id="bottom-bar">
   <button class="btn-sm preset-btn" data-preset="stanfords" type="button">Stanfords &amp; Guinness</button>
-  <button class="btn-sm preset-btn" data-preset="guinness" type="button">The Conduit &amp; Pineapple</button>
-  <button class="btn-sm preset-btn" data-preset="yards" type="button">Mercer Walk</button>
+  <button class="btn-sm preset-btn" data-preset="conduit" type="button">The Conduit &amp; Pineapple</button>
+  <button class="btn-sm preset-btn" data-preset="mercer" type="button">Mercer Walk</button>
   <button class="btn-sm preset-btn" data-preset="overview" type="button">Overview</button>
   <div class="divider-v"></div>
-  <label class="range-wrap" title="Dense point cloud splat size">
-    Pts <input type="range" id="pt-size" min="0.012" max="0.065" step="0.002" value="0.024">
+  <label class="range-wrap" title="Dense point cloud point size">
+    Pts <input type="range" id="pt-size" min="0.015" max="0.11" step="0.002" value="0.062">
   </label>
-  <button id="btn-ground" class="btn-sm active" type="button" title="Keep eye height ~1.65 m above ground mesh while walking">Ground Snap</button>
 </footer>
 
 <div id="loader">
   <div class="loader-card">
     <h2>Loading Covent Garden 3D</h2>
-    <p>Streaming metric-aligned 3D assets from Hugging Face. The scene opens as soon as the first two layers are ready.</p>
+    <p>Streaming fast LOD0 preview first (LidarCamera360 + Spirula Studio + OpenMVS), then upgrading spatial HD tiles seamlessly.</p>
     <div class="prog-item">
-      <div class="prog-head"><span>Textured Mesh (8K GLB · 27.6 MB)</span><span id="pct-mesh">0%</span></div>
+      <div class="prog-head"><span>Textured Mesh LOD0 (7.2 MB → 8K Tiled)</span><span id="pct-mesh">0%</span></div>
       <div class="prog-track"><div class="prog-fill" id="bar-mesh"></div></div>
     </div>
     <div class="prog-item">
-      <div class="prog-head"><span>3D Gaussian Splatting (SOG v2 · 111.4 MB)</span><span id="pct-splat">0%</span></div>
+      <div class="prog-head"><span>3D Gaussian Splatting (1.5M SH3 · 21.2 MB)</span><span id="pct-splat">0%</span></div>
       <div class="prog-track"><div class="prog-fill" id="bar-splat"></div></div>
     </div>
     <div class="prog-item">
-      <div class="prog-head"><span>Dense Point Cloud (4.96M pts · 42.5 MB)</span><span id="pct-cloud">0%</span></div>
+      <div class="prog-head"><span>Dense Point Cloud Root (3.55 MB → 16 Tiles)</span><span id="pct-cloud">0%</span></div>
       <div class="prog-track"><div class="prog-fill" id="bar-cloud"></div></div>
     </div>
   </div>
@@ -491,18 +499,23 @@ import { SparkRenderer, SplatMesh, SplatFileType } from "@sparkjsdev/spark";
 
 const HF_BASE = "https://huggingface.co/datasets/EvertonBraz/covent-garden-3d/resolve/main";
 const URLS = {
-  mesh: `${HF_BASE}/mesh_textured_opt.glb?v=2`,
-  splat: `${HF_BASE}/covent_garden.sog?v=2`,
-  cloud: `${HF_BASE}/dense_cloud.bin?v=2`,
+  heightmap: `${HF_BASE}/ground_height.json?v=3`,
+  meshLod0: `${HF_BASE}/mesh_lod0.glb?v=3`,
+  meshHd: `${HF_BASE}/mesh_tiled_opt.glb?v=3`,
+  splatLod0: `${HF_BASE}/covent_garden_lod0.sog?v=3`,
+  splatHd: `${HF_BASE}/covent_garden.sog?v=3`,
+  cloudManifest: `${HF_BASE}/cloud_tiles/manifest.json?v=3`,
+  cloudBase: `${HF_BASE}/cloud_tiles`,
 };
 
 const stage = document.getElementById("stage");
 const sceneCanvas = document.getElementById("canvas-scene");
 const splatCanvas = document.getElementById("canvas-splat");
+const avatarCanvas = document.getElementById("canvas-avatar");
 
-const dpr = Math.min(window.devicePixelRatio || 1, 2);
+// Cap DPR at 1.5 for crisp visuals without 4K fill-rate lag
+const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
 
-// Renderer 1: Textured Mesh + Dense Point Cloud (clean WebGL2, zero SparkJS interference)
 const sceneRenderer = new THREE.WebGLRenderer({
   canvas: sceneCanvas,
   antialias: true,
@@ -514,7 +527,6 @@ sceneRenderer.setSize(window.innerWidth, window.innerHeight, false);
 sceneRenderer.outputColorSpace = THREE.SRGBColorSpace;
 sceneRenderer.toneMapping = THREE.NoToneMapping;
 
-// Renderer 2: Dedicated 3DGS SparkRenderer (never toggled/scissored per frame -> zero flicker)
 const splatRenderer = new THREE.WebGLRenderer({
   canvas: splatCanvas,
   antialias: false,
@@ -527,22 +539,35 @@ splatRenderer.outputColorSpace = THREE.SRGBColorSpace;
 splatRenderer.toneMapping = THREE.NoToneMapping;
 splatRenderer.setClearColor(0x0b1016, 1);
 
-const camera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.08, 300);
+const avatarRenderer = new THREE.WebGLRenderer({
+  canvas: avatarCanvas,
+  antialias: true,
+  alpha: true,
+  powerPreference: "high-performance",
+});
+avatarRenderer.setPixelRatio(dpr);
+avatarRenderer.setSize(window.innerWidth, window.innerHeight, false);
+avatarRenderer.outputColorSpace = THREE.SRGBColorSpace;
+avatarRenderer.setClearColor(0x000000, 0);
+
+const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.08, 280);
 camera.rotation.order = "YXZ";
 
 const sceneWorld = new THREE.Scene();
 const splatWorld = new THREE.Scene();
 splatWorld.background = new THREE.Color(0x0b1016);
+const avatarWorld = new THREE.Scene();
 
 const spark = new SparkRenderer({
   renderer: splatRenderer,
   blurAmount: 0.1,
   maxStdDev: Math.sqrt(8),
   minAlpha: 0.5 / 255,
+  minSortIntervalMs: 36,
 });
 splatWorld.add(spark);
 
-// Shared metric Y-up coordinate frame (GLB already has built-in -90 deg X rotation)
+// Shared metric Y-up frame
 const meshGroup = new THREE.Group();
 const cloudGroup = new THREE.Group();
 const splatGroup = new THREE.Group();
@@ -551,51 +576,271 @@ splatGroup.rotation.x = -Math.PI / 2;
 sceneWorld.add(meshGroup, cloudGroup);
 splatWorld.add(splatGroup);
 
-// Curated camera presets [pos, lookAt] along Mercer Walk -> The Yards
+// Pre-baked O(1) ground heightmap
+let heightmap = null;
+function sampleGroundY(x, z) {
+  if (!heightmap) return -1.18;
+  const fx = (x - heightmap.x_min) / heightmap.step;
+  const fz = (z - heightmap.z_min) / heightmap.step;
+  const ix = Math.max(0, Math.min(heightmap.nx - 2, Math.floor(fx)));
+  const iz = Math.max(0, Math.min(heightmap.nz - 2, Math.floor(fz)));
+  const tx = Math.max(0, Math.min(1, fx - ix));
+  const tz = Math.max(0, Math.min(1, fz - iz));
+  const row0 = iz * heightmap.nx;
+  const row1 = (iz + 1) * heightmap.nx;
+  const h00 = heightmap.cm[row0 + ix] * 0.01;
+  const h10 = heightmap.cm[row0 + ix + 1] * 0.01;
+  const h01 = heightmap.cm[row1 + ix] * 0.01;
+  const h11 = heightmap.cm[row1 + ix + 1] * 0.01;
+  return (h00 * (1 - tx) + h10 * tx) * (1 - tz) + (h01 * (1 - tx) + h11 * tx) * tz;
+}
+
+// 3rd-Person Playable Explorer Avatar (procedural articulated mesh + shadow)
+function buildAvatar() {
+  const root = new THREE.Group();
+
+  // Soft radial contact shadow
+  const shCanvas = document.createElement("canvas");
+  shCanvas.width = 64; shCanvas.height = 64;
+  const ctx = shCanvas.getContext("2d");
+  const grad = ctx.createRadialGradient(32, 32, 4, 32, 32, 30);
+  grad.addColorStop(0, "rgba(0,0,0,0.6)");
+  grad.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 64, 64);
+  const shadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.9, 0.9),
+    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(shCanvas), transparent: true, depthWrite: false })
+  );
+  shadow.rotation.x = -Math.PI / 2;
+  shadow.position.y = 0.02;
+  root.add(shadow);
+
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xdfb190, roughness: 0.65 });
+  const hairMat = new THREE.MeshStandardMaterial({ color: 0x2a2320, roughness: 0.85 });
+  const shirtMat = new THREE.MeshStandardMaterial({ color: 0xd9e1ea, roughness: 0.72 });
+  const pantsMat = new THREE.MeshStandardMaterial({ color: 0x30363e, roughness: 0.8 });
+  const shoeMat = new THREE.MeshStandardMaterial({ color: 0xf4f6f8, roughness: 0.6 });
+
+  const body = new THREE.Group();
+  root.add(body);
+
+  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.155, 0.24, 6, 14), shirtMat);
+  torso.scale.set(1.12, 1.0, 0.68);
+  torso.position.y = 1.13;
+  body.add(torso);
+
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.055, 0.1, 10), skinMat);
+  neck.position.y = 1.40;
+  body.add(neck);
+
+  const pelvis = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.145, 0.16, 12), pantsMat);
+  pelvis.scale.set(1.05, 1.0, 0.68);
+  pelvis.position.y = 0.85;
+  body.add(pelvis);
+
+  // Head + Hair
+  const head = new THREE.Group();
+  head.position.y = 1.51;
+  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.115, 16, 14), skinMat);
+  const hair = new THREE.Mesh(new THREE.SphereGeometry(0.121, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.58), hairMat);
+  hair.rotation.x = -0.15;
+  head.add(skull, hair);
+  body.add(head);
+
+  // Arms
+  function makeArm(side) {
+    const pivot = new THREE.Group();
+    pivot.position.set(side * 0.24, 1.35, 0);
+    const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.05, 0.2, 10), shirtMat);
+    sleeve.position.y = -0.1;
+    const forearm = new THREE.Mesh(new THREE.CylinderGeometry(0.044, 0.036, 0.34, 10), skinMat);
+    forearm.position.y = -0.35;
+    pivot.add(sleeve, forearm);
+    body.add(pivot);
+    return pivot;
+  }
+  const leftArm = makeArm(-1);
+  const rightArm = makeArm(1);
+
+  // Legs
+  function makeLeg(side) {
+    const hipPivot = new THREE.Group();
+    hipPivot.position.set(side * 0.1, 0.82, 0);
+    const thigh = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.058, 0.42, 10), pantsMat);
+    thigh.position.y = -0.21;
+    const kneePivot = new THREE.Group();
+    kneePivot.position.y = -0.42;
+    const shin = new THREE.Mesh(new THREE.CylinderGeometry(0.056, 0.045, 0.36, 10), pantsMat);
+    shin.position.y = -0.18;
+    const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.075, 0.2), shoeMat);
+    shoe.position.set(0, -0.37, 0.04);
+    kneePivot.add(shin, shoe);
+    hipPivot.add(thigh, kneePivot);
+    body.add(hipPivot);
+    return { hipPivot, kneePivot };
+  }
+  const leftLeg = makeLeg(-1);
+  const rightLeg = makeLeg(1);
+
+  return { root, body, head, leftArm, rightArm, leftLeg, rightLeg };
+}
+
+avatarWorld.add(new THREE.HemisphereLight(0xf6f8fc, 0x3b424d, 1.4));
+const sunLight = new THREE.DirectionalLight(0xfff5e0, 1.15);
+sunLight.position.set(12, 22, 10);
+avatarWorld.add(sunLight);
+
+const avatar = buildAvatar();
+avatarWorld.add(avatar.root);
+
+// Curated camera & character presets
+// Note: camera path runs from (-0.3, -0.4) -> (-0.6, 9.8) -> (5.05, 16.9) -> (5.03, 21.0) -> (3.36, 24.6) -> (2.4, 36.5)
 const PRESETS = {
-  stanfords: { pos: [-1.2, 0.55, 12.5], target: [7.5, 1.2, 18.0] },
-  guinness:  { pos: [-0.6, 0.55, 1.8], target: [2.2, 1.0, 12.0] },
-  yards:     { pos: [0.3, 0.65, 22.0], target: [1.0, 1.0, 36.0] },
-  overview:  { pos: [-18.0, 22.0, -14.0], target: [0.5, 0.5, 18.0] },
+  stanfords: {
+    mode: "third",
+    charPos: [2.4, -1.18, 16.5],
+    charYaw: 0.45,
+    camYaw: -2.65,
+    camPitch: -0.08,
+    camDist: 3.1,
+    pos: [1.0, 0.55, 13.8],
+    target: [4.2, 1.0, 22.0],
+  },
+  conduit: {
+    mode: "third",
+    charPos: [-0.8, -1.18, 4.5],
+    charYaw: 0.25,
+    camYaw: -2.9,
+    camPitch: -0.1,
+    camDist: 3.1,
+    pos: [-0.6, 0.55, 1.8],
+    target: [2.2, 1.0, 12.0],
+  },
+  mercer: {
+    mode: "third",
+    charPos: [3.6, -1.18, 23.2],
+    charYaw: -0.54,
+    camYaw: 2.60,
+    camPitch: -0.08,
+    camDist: 3.0,
+    pos: [5.2, 0.55, 20.5],
+    target: [0.5, 0.9, 28.5],
+  },
+  overview: {
+    mode: "orbit",
+    pos: [-9.5, 7.0, 4.0],
+    target: [3.8, 1.2, 18.5],
+  },
 };
 
-let navMode = "walk";
-let groundSnap = true;
+let navMode = "third"; // "third" | "first" | "orbit"
+const charPos = new THREE.Vector3(...PRESETS.stanfords.charPos);
+let charYaw = PRESETS.stanfords.charYaw;
+let walkPhase = 0;
+
+let camYaw = PRESETS.stanfords.camYaw;
+let camPitch = PRESETS.stanfords.camPitch;
+let camDist = PRESETS.stanfords.camDist;
+
 const orbit = new OrbitControls(camera, stage);
 orbit.enableDamping = true;
 orbit.dampingFactor = 0.08;
 orbit.enabled = false;
 
-let yaw = 0;
-let pitch = 0;
-function syncEulerFromCamera() {
-  const e = new THREE.Euler().setFromQuaternion(camera.quaternion, "YXZ");
-  yaw = e.y;
-  pitch = e.x;
+function updateThirdPersonCamera(immediate = false) {
+  const lookTarget = new THREE.Vector3(charPos.x, charPos.y + 1.48, charPos.z);
+  const fwd = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(camPitch, camYaw, 0, "YXZ"));
+  const desiredPos = lookTarget.clone().addScaledVector(fwd, -camDist);
+  const groundAtCam = sampleGroundY(desiredPos.x, desiredPos.z) + 0.35;
+  if (desiredPos.y < groundAtCam) desiredPos.y = groundAtCam;
+  if (immediate) {
+    camera.position.copy(desiredPos);
+  } else {
+    camera.position.lerp(desiredPos, 0.25);
+  }
+  camera.lookAt(lookTarget);
+  orbit.target.copy(lookTarget);
 }
-function lookAtImmediate(pos, target) {
-  camera.position.set(pos[0], pos[1], pos[2]);
-  camera.lookAt(target[0], target[1], target[2]);
-  orbit.target.set(target[0], target[1], target[2]);
-  syncEulerFromCamera();
+
+function syncAvatarMesh() {
+  avatar.root.position.copy(charPos);
+  avatar.root.rotation.y = charYaw;
 }
-lookAtImmediate(PRESETS.stanfords.pos, PRESETS.stanfords.target);
+
+const navThirdBtn = document.getElementById("nav-third");
+const navFirstBtn = document.getElementById("nav-first");
+const navOrbitBtn = document.getElementById("nav-orbit");
+
+function setNavMode(m) {
+  navMode = m;
+  navThirdBtn.classList.toggle("active", m === "third");
+  navFirstBtn.classList.toggle("active", m === "first");
+  navOrbitBtn.classList.toggle("active", m === "orbit");
+  orbit.enabled = m === "orbit";
+  if (m !== "first" && document.pointerLockElement === stage) {
+    document.exitPointerLock();
+  }
+  if (m === "first") {
+    const e = new THREE.Euler().setFromQuaternion(camera.quaternion, "YXZ");
+    camYaw = e.y;
+    camPitch = e.x;
+    camera.position.set(charPos.x, charPos.y + 1.65, charPos.z);
+  } else if (m === "third") {
+    charPos.y = sampleGroundY(charPos.x, charPos.z);
+    syncAvatarMesh();
+    updateThirdPersonCamera(true);
+  }
+}
+navThirdBtn.addEventListener("click", () => setNavMode("third"));
+navFirstBtn.addEventListener("click", () => setNavMode("first"));
+navOrbitBtn.addEventListener("click", () => setNavMode("orbit"));
 
 let anim = null;
-function goToPreset(name) {
+function applyPreset(name) {
   const p = PRESETS[name];
   if (!p) return;
-  const startPos = camera.position.clone();
-  const endPos = new THREE.Vector3(...p.pos);
-  const startQuat = camera.quaternion.clone();
-  const tmpCam = camera.clone();
-  tmpCam.position.copy(endPos);
-  tmpCam.lookAt(...p.target);
-  const endQuat = tmpCam.quaternion.clone();
-  const startTarget = orbit.target.clone();
-  const endTarget = new THREE.Vector3(...p.target);
-  anim = { t0: performance.now(), dur: 850, startPos, endPos, startQuat, endQuat, startTarget, endTarget };
+  if (p.mode === "orbit") {
+    setNavMode("orbit");
+    const startPos = camera.position.clone();
+    const endPos = new THREE.Vector3(...p.pos);
+    const startQuat = camera.quaternion.clone();
+    const tmp = camera.clone();
+    tmp.position.copy(endPos);
+    tmp.lookAt(...p.target);
+    anim = {
+      t0: performance.now(),
+      dur: 800,
+      startPos,
+      endPos,
+      startQuat,
+      endQuat: tmp.quaternion.clone(),
+      startTarget: orbit.target.clone(),
+      endTarget: new THREE.Vector3(...p.target),
+    };
+  } else {
+    anim = null;
+    charPos.set(p.charPos[0], sampleGroundY(p.charPos[0], p.charPos[2]), p.charPos[2]);
+    charYaw = p.charYaw;
+    camYaw = p.camYaw;
+    camPitch = p.camPitch;
+    camDist = p.camDist;
+    setNavMode(navMode === "orbit" ? "third" : navMode);
+    if (navMode === "first") {
+      camera.position.set(p.pos[0], sampleGroundY(p.pos[0], p.pos[2]) + 1.65, p.pos[2]);
+      camera.lookAt(...p.target);
+      const e = new THREE.Euler().setFromQuaternion(camera.quaternion, "YXZ");
+      camYaw = e.y; camPitch = e.x;
+    } else {
+      syncAvatarMesh();
+      updateThirdPersonCamera(true);
+    }
+  }
 }
+
+charPos.y = sampleGroundY(charPos.x, charPos.z);
+syncAvatarMesh();
+updateThirdPersonCamera(true);
 
 const keys = new Set();
 window.addEventListener("keydown", (e) => {
@@ -609,41 +854,48 @@ let draggingLook = false;
 let lastMouseX = 0;
 let lastMouseY = 0;
 stage.addEventListener("pointerdown", (e) => {
-  if (navMode !== "walk" || document.pointerLockElement === stage) return;
+  if (navMode === "orbit" || document.pointerLockElement === stage) return;
   draggingLook = true;
   lastMouseX = e.clientX;
   lastMouseY = e.clientY;
 });
 window.addEventListener("pointermove", (e) => {
-  if (navMode !== "walk") return;
+  if (navMode === "orbit") return;
+  const minPitch = navMode === "third" ? -1.15 : -1.45;
+  const maxPitch = navMode === "third" ? 0.55 : 1.45;
   if (document.pointerLockElement === stage) {
-    yaw -= e.movementX * 0.0022;
-    pitch = Math.max(-1.45, Math.min(1.45, pitch - e.movementY * 0.0022));
-    camera.rotation.set(pitch, yaw, 0, "YXZ");
+    camYaw -= e.movementX * 0.0024;
+    camPitch = Math.max(minPitch, Math.min(maxPitch, camPitch - e.movementY * 0.0024));
   } else if (draggingLook) {
     const dx = e.clientX - lastMouseX;
     const dy = e.clientY - lastMouseY;
     lastMouseX = e.clientX;
     lastMouseY = e.clientY;
-    yaw -= dx * 0.0032;
-    pitch = Math.max(-1.45, Math.min(1.45, pitch - dy * 0.0032));
-    camera.rotation.set(pitch, yaw, 0, "YXZ");
+    camYaw -= dx * 0.0036;
+    camPitch = Math.max(minPitch, Math.min(maxPitch, camPitch - dy * 0.0036));
+  }
+  if (navMode === "first") {
+    camera.rotation.set(camPitch, camYaw, 0, "YXZ");
   }
 });
 window.addEventListener("pointerup", () => { draggingLook = false; });
 
 stage.addEventListener("wheel", (e) => {
-  if (navMode !== "walk") return;
-  const fwd = new THREE.Vector3(0, 0, -1).applyEuler(camera.rotation);
-  camera.position.addScaledVector(fwd, -e.deltaY * 0.004);
+  if (navMode === "third") {
+    camDist = Math.max(1.5, Math.min(8.5, camDist + e.deltaY * 0.0035));
+  } else if (navMode === "first") {
+    const fwd = new THREE.Vector3(0, 0, -1).applyEuler(camera.rotation);
+    camera.position.addScaledVector(fwd, -e.deltaY * 0.004);
+  }
 }, { passive: true });
 
 // Split & Mode UI
 let viewMode = "compare";
-let splitRatio = 0.5;
+let splitRatio = 0.40;
 let leftLayer = "splat";
 let rightLayer = "mesh";
 const divider = document.getElementById("divider");
+divider.style.left = "40.00%";
 
 function setSplit(r) {
   splitRatio = Math.max(0.03, Math.min(0.97, r));
@@ -677,6 +929,22 @@ const pillLeft = document.getElementById("pill-left");
 const pillRight = document.getElementById("pill-right");
 const panelControls = document.getElementById("panel-controls");
 
+const topbarEl = document.getElementById("topbar");
+function updateHudOffsets() {
+  if (window.innerWidth <= 860) {
+    pillLeft.style.top = "";
+    pillRight.style.top = "";
+    panelControls.style.top = "";
+    return;
+  }
+  const topPx = Math.round(topbarEl.getBoundingClientRect().bottom + 10);
+  pillLeft.style.top = `${topPx}px`;
+  pillRight.style.top = `${topPx}px`;
+  panelControls.style.top = `${topPx}px`;
+}
+updateHudOffsets();
+window.addEventListener("resize", updateHudOffsets);
+
 function setViewMode(m) {
   viewMode = m;
   const isCmp = m === "compare";
@@ -686,38 +954,14 @@ function setViewMode(m) {
   pillLeft.style.display = isCmp ? "flex" : "none";
   pillRight.style.display = isCmp ? "flex" : "none";
   panelControls.classList.toggle("visible", !isCmp);
+  updateHudOffsets();
 }
 modeCompareBtn.addEventListener("click", () => setViewMode("compare"));
 modeLayersBtn.addEventListener("click", () => setViewMode("layers"));
 
-const navWalkBtn = document.getElementById("nav-walk");
-const navOrbitBtn = document.getElementById("nav-orbit");
-function setNavMode(m) {
-  navMode = m;
-  const isWalk = m === "walk";
-  navWalkBtn.classList.toggle("active", isWalk);
-  navOrbitBtn.classList.toggle("active", !isWalk);
-  orbit.enabled = !isWalk;
-  if (isWalk) {
-    if (document.pointerLockElement === stage) document.exitPointerLock();
-    syncEulerFromCamera();
-  } else {
-    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-    orbit.target.copy(camera.position).addScaledVector(fwd, 8.0);
-  }
-}
-navWalkBtn.addEventListener("click", () => setNavMode("walk"));
-navOrbitBtn.addEventListener("click", () => setNavMode("orbit"));
-
 document.getElementById("btn-fps").addEventListener("click", () => {
-  setNavMode("walk");
+  setNavMode("first");
   stage.requestPointerLock?.();
-});
-
-const btnGround = document.getElementById("btn-ground");
-btnGround.addEventListener("click", () => {
-  groundSnap = !groundSnap;
-  btnGround.classList.toggle("active", groundSnap);
 });
 
 document.getElementById("hint-close").addEventListener("click", () => {
@@ -725,13 +969,104 @@ document.getElementById("hint-close").addEventListener("click", () => {
 });
 
 document.querySelectorAll(".preset-btn").forEach((btn) => {
-  btn.addEventListener("click", () => goToPreset(btn.dataset.preset));
+  btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
 });
 
-let cloudMaterial = null;
-document.getElementById("pt-size").addEventListener("input", (e) => {
-  if (cloudMaterial) cloudMaterial.size = parseFloat(e.target.value);
+// Shared point cloud material (large points by default!)
+const cloudMaterial = new THREE.PointsMaterial({
+  size: parseFloat(document.getElementById("pt-size").value),
+  sizeAttenuation: true,
+  vertexColors: true,
 });
+document.getElementById("pt-size").addEventListener("input", (e) => {
+  cloudMaterial.size = parseFloat(e.target.value);
+});
+
+// Quality Mode: Fast LOD0 vs HD Tiled (default, safe RAM + 8K tiled mesh) vs Ultra (7.88M SH3)
+let qualityMode = "hd"; // "fast" | "hd" | "ultra"
+const qualFastBtn = document.getElementById("qual-fast");
+const qualHdBtn = document.getElementById("qual-hd");
+const qualUltraBtn = document.getElementById("qual-ultra");
+let meshLod0Obj = null;
+let meshHdObj = null;
+let splatLod0Obj = null;
+let splatHdObj = null;
+
+function applyQualityVisibility() {
+  const wantMeshHd = qualityMode !== "fast";
+  const wantSplatUltra = qualityMode === "ultra";
+  if (meshLod0Obj) meshLod0Obj.visible = !wantMeshHd || !meshHdObj;
+  if (meshHdObj) meshHdObj.visible = wantMeshHd;
+  if (splatLod0Obj) splatLod0Obj.visible = !wantSplatUltra || !splatHdObj;
+  if (splatHdObj) splatHdObj.visible = wantSplatUltra;
+}
+
+function setQualityButtons(mode) {
+  qualFastBtn.classList.toggle("active", mode === "fast");
+  qualHdBtn.classList.toggle("active", mode === "hd");
+  qualUltraBtn.classList.toggle("active", mode === "ultra");
+}
+
+qualFastBtn.addEventListener("click", () => {
+  qualityMode = "fast";
+  setQualityButtons("fast");
+  if (!meshLod0Obj) {
+    if (meshHdObj) { meshGroup.remove(meshHdObj); disposeObject3D(meshHdObj); meshHdObj = null; meshHdStarted = false; }
+    loadMeshStage();
+  }
+  if (!splatLod0Obj) {
+    if (splatHdObj) { splatGroup.remove(splatHdObj); splatHdObj.dispose?.(); splatHdObj = null; splatHdStarted = false; }
+    loadSplatStage();
+  }
+  applyQualityVisibility();
+  updateBanner();
+});
+qualHdBtn.addEventListener("click", () => {
+  qualityMode = "hd";
+  setQualityButtons("hd");
+  if (!splatLod0Obj) {
+    if (splatHdObj) { splatGroup.remove(splatHdObj); splatHdObj.dispose?.(); splatHdObj = null; splatHdStarted = false; }
+    loadSplatStage();
+  }
+  applyQualityVisibility();
+  triggerHdUpgrades();
+  updateBanner();
+});
+qualUltraBtn.addEventListener("click", () => {
+  qualityMode = "ultra";
+  setQualityButtons("ultra");
+  applyQualityVisibility();
+  triggerHdUpgrades();
+  updateBanner();
+});
+
+// Apply optional URL parameters (?preset=overview&left=splat&right=cloud&q=fast)
+const qp = new URLSearchParams(window.location.search);
+if (qp.get("left") && ["splat", "mesh", "cloud"].includes(qp.get("left"))) {
+  leftLayer = qp.get("left");
+  selLeft.value = leftLayer;
+}
+if (qp.get("right") && ["splat", "mesh", "cloud"].includes(qp.get("right"))) {
+  rightLayer = qp.get("right");
+  selRight.value = rightLayer;
+}
+if (qp.get("q") && ["fast", "hd", "ultra"].includes(qp.get("q"))) {
+  qualityMode = qp.get("q");
+  setQualityButtons(qualityMode);
+}
+const initPreset = qp.get("preset");
+if (initPreset && PRESETS[initPreset]) {
+  const p = PRESETS[initPreset];
+  if (p.mode === "orbit") {
+    setNavMode("orbit");
+    camera.position.set(...p.pos);
+    camera.lookAt(...p.target);
+    orbit.target.set(...p.target);
+    orbit.update();
+  } else {
+    applyPreset(initPreset);
+  }
+}
 
 async function fetchWithProgress(url, onProgress) {
   const resp = await fetch(url);
@@ -774,18 +1109,26 @@ function updateProgressUI(key, loaded, total) {
   document.getElementById(`meta-${key}`).textContent = `${pct}%`;
 }
 
+let cloudTilesLoaded = 0;
+let cloudTilesTotal = 0;
+
 function updateBanner() {
   if (errors.length) {
     bgStatus.textContent = errors.join(" · ");
     bgStatus.className = "hud visible error";
     return;
   }
-  const pending = [];
-  if (!ready.mesh) pending.push("Textured Mesh");
-  if (!ready.splat) pending.push("3DGS");
-  if (!ready.cloud) pending.push("Dense Point Cloud");
-  if (pending.length && loaderEl.classList.contains("done")) {
-    bgStatus.textContent = `Streaming in background: ${pending.join(", ")}…`;
+  if (!loaderEl.classList.contains("done")) return;
+  const tasks = [];
+  if (qualityMode !== "fast") {
+    if (!meshHdObj) tasks.push("8K Tiled Mesh");
+    if (qualityMode === "ultra" && !splatHdObj) tasks.push("Ultra 7.88M 3DGS");
+    if (cloudTilesTotal && cloudTilesLoaded < cloudTilesTotal) {
+      tasks.push(`Cloud Tiles (${cloudTilesLoaded}/${cloudTilesTotal})`);
+    }
+  }
+  if (tasks.length) {
+    bgStatus.textContent = `Streaming HD in background: ${tasks.join(" · ")}…`;
     bgStatus.className = "hud visible";
   } else {
     bgStatus.className = "hud";
@@ -800,54 +1143,19 @@ function dismissLoaderIfReady() {
   updateBanner();
 }
 
-let meshRayTargets = [];
-async function loadMesh() {
-  const dracoLoader = new DRACOLoader();
-  dracoLoader.setDecoderPath("https://www.gstatic.com/draco/versioned/decoders/1.5.7/");
-  const gltfLoader = new GLTFLoader();
-  gltfLoader.setDRACOLoader(dracoLoader);
+const dracoLoader = new DRACOLoader();
+dracoLoader.setDecoderPath("https://www.gstatic.com/draco/versioned/decoders/1.5.7/");
+const gltfLoader = new GLTFLoader();
+gltfLoader.setDRACOLoader(dracoLoader);
 
-  const bytes = await fetchWithProgress(URLS.mesh, (l, t) => updateProgressUI("mesh", l, t));
-  document.getElementById("pct-mesh").textContent = "Decoding Draco + 8K WebP…";
-  const gltf = await gltfLoader.parseAsync(bytes.buffer, "");
-  gltf.scene.traverse((obj) => {
-    if (obj.isMesh) {
-      obj.frustumCulled = false;
-      if (obj.material) obj.material.side = THREE.DoubleSide;
-      meshRayTargets.push(obj);
-    }
-  });
-  meshGroup.add(gltf.scene);
-  ready.mesh = true;
-  document.getElementById("meta-mesh").textContent = "6.48M tris";
-  dismissLoaderIfReady();
-}
-
-async function loadSplat() {
-  const bytes = await fetchWithProgress(URLS.splat, (l, t) => updateProgressUI("splat", l, t));
-  document.getElementById("pct-splat").textContent = "Decoding SOG v2 splats…";
-  const splatMesh = new SplatMesh({
-    fileBytes: bytes,
-    fileType: SplatFileType.PCSOGSZIP,
-  });
-  splatMesh.maxSh = 3;
-  await splatMesh.initialized;
-  splatGroup.add(splatMesh);
-  ready.splat = true;
-  document.getElementById("meta-splat").textContent = `${(splatMesh.numSplats / 1e6).toFixed(2)}M splats`;
-  dismissLoaderIfReady();
-}
-
-async function loadCloud() {
-  const bytes = await fetchWithProgress(URLS.cloud, (l, t) => updateProgressUI("cloud", l, t));
+function parseLc360Pc1(bytes, tileMeta) {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const magic = String.fromCharCode(...bytes.slice(0, 8));
-  if (magic !== "LC360PC1") throw new Error("Unexpected point cloud header: " + magic);
+  if (magic !== "LC360PC1") throw new Error("Bad cloud header: " + magic);
   const count = dv.getUint32(8, true);
   const minX = dv.getFloat32(12, true), minY = dv.getFloat32(16, true), minZ = dv.getFloat32(20, true);
   const maxX = dv.getFloat32(24, true), maxY = dv.getFloat32(28, true), maxZ = dv.getFloat32(32, true);
   const sx = (maxX - minX) / 65535, sy = (maxY - minY) / 65535, sz = (maxZ - minZ) / 65535;
-
   const qxyz = new Uint16Array(bytes.buffer, bytes.byteOffset + 40, count * 3);
   const rgb = new Uint8Array(bytes.buffer, bytes.byteOffset + 40 + count * 6, count * 3);
   const pos = new Float32Array(count * 3);
@@ -863,42 +1171,208 @@ async function loadCloud() {
   const geom = new THREE.BufferGeometry();
   geom.setAttribute("position", new THREE.BufferAttribute(pos, 3));
   geom.setAttribute("color", new THREE.BufferAttribute(col, 3));
-  cloudMaterial = new THREE.PointsMaterial({
-    size: parseFloat(document.getElementById("pt-size").value),
-    sizeAttenuation: true,
-    vertexColors: true,
-  });
+  geom.computeBoundingSphere();
   const pts = new THREE.Points(geom, cloudMaterial);
-  pts.frustumCulled = false;
-  cloudGroup.add(pts);
-  ready.cloud = true;
-  document.getElementById("meta-cloud").textContent = `${(count / 1e6).toFixed(2)}M pts`;
-  dismissLoaderIfReady();
+  pts.frustumCulled = true;
+  if (tileMeta) pts.name = tileMeta.file;
+  return { pts, count };
 }
 
-loadMesh().catch((e) => {
+// 1. Heightmap first (tiny 75 KB)
+fetch(URLS.heightmap)
+  .then((r) => r.json())
+  .then((data) => {
+    heightmap = data;
+    charPos.y = sampleGroundY(charPos.x, charPos.z);
+    syncAvatarMesh();
+    if (navMode === "third") updateThirdPersonCamera(true);
+  })
+  .catch((e) => console.warn("Heightmap fallback:", e));
+
+// 2. Mesh LOD0 -> then Spatial-Tiled 8K Mesh
+async function loadMeshStage() {
+  const bytes0 = await fetchWithProgress(URLS.meshLod0, (l, t) => updateProgressUI("mesh", l, t));
+  const gltf0 = await gltfLoader.parseAsync(bytes0.buffer, "");
+  gltf0.scene.traverse((obj) => {
+    if (obj.isMesh) {
+      obj.frustumCulled = true;
+      if (obj.material) obj.material.side = THREE.DoubleSide;
+    }
+  });
+  meshLod0Obj = gltf0.scene;
+  meshGroup.add(meshLod0Obj);
+  ready.mesh = true;
+  document.getElementById("meta-mesh").textContent = "778K (LOD0)";
+  applyQualityVisibility();
+  dismissLoaderIfReady();
+  if (qualityMode === "hd") startMeshHdUpgrade();
+}
+
+function disposeObject3D(root) {
+  if (!root) return;
+  root.traverse((obj) => {
+    if (obj.geometry) obj.geometry.dispose();
+    const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+    for (const m of mats) {
+      for (const k of Object.keys(m)) {
+        if (m[k] && m[k].isTexture) m[k].dispose();
+      }
+      m.dispose?.();
+    }
+  });
+}
+
+let meshHdStarted = false;
+async function startMeshHdUpgrade() {
+  if (meshHdStarted) return;
+  meshHdStarted = true;
+  try {
+    const resp = await fetch(URLS.meshHd);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const buf = await resp.arrayBuffer();
+    const gltf = await gltfLoader.parseAsync(buf, "");
+    gltf.scene.traverse((obj) => {
+      if (obj.isMesh) {
+        obj.frustumCulled = true;
+        if (obj.material) obj.material.side = THREE.DoubleSide;
+      }
+    });
+    if (meshLod0Obj) {
+      meshGroup.remove(meshLod0Obj);
+      disposeObject3D(meshLod0Obj);
+      meshLod0Obj = null;
+    }
+    meshHdObj = gltf.scene;
+    meshGroup.add(meshHdObj);
+    document.getElementById("meta-mesh").textContent = "6.48M (8K)";
+    applyQualityVisibility();
+    updateBanner();
+  } catch (e) {
+    console.warn("Mesh HD upgrade error:", e);
+  }
+}
+
+// 3. 3DGS LOD0 -> then Full SH3 HD
+async function loadSplatStage() {
+  const bytes0 = await fetchWithProgress(URLS.splatLod0, (l, t) => updateProgressUI("splat", l, t));
+  document.getElementById("pct-splat").textContent = "Decoding LOD0 splats…";
+  const sm0 = new SplatMesh({ fileBytes: bytes0, fileType: SplatFileType.PCSOGSZIP });
+  sm0.maxSh = 3;
+  await sm0.initialized;
+  splatLod0Obj = sm0;
+  splatGroup.add(splatLod0Obj);
+  ready.splat = true;
+  document.getElementById("meta-splat").textContent = `${(sm0.numSplats / 1e6).toFixed(2)}M (SH3)`;
+  applyQualityVisibility();
+  dismissLoaderIfReady();
+  if (qualityMode === "ultra") startSplatHdUpgrade();
+}
+
+let splatHdStarted = false;
+async function startSplatHdUpgrade() {
+  if (splatHdStarted) return;
+  splatHdStarted = true;
+  try {
+    const resp = await fetch(URLS.splatHd);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    // Free LOD0 splat buffer BEFORE allocating 7.88M SH3 splats so browser tab RAM stays low
+    if (splatLod0Obj) {
+      splatGroup.remove(splatLod0Obj);
+      splatLod0Obj.dispose?.();
+      splatLod0Obj = null;
+    }
+    const sm = new SplatMesh({ fileBytes: bytes, fileType: SplatFileType.PCSOGSZIP });
+    sm.maxSh = 3;
+    await sm.initialized;
+    splatHdObj = sm;
+    splatGroup.add(splatHdObj);
+    document.getElementById("meta-splat").textContent = `${(sm.numSplats / 1e6).toFixed(2)}M (SH3)`;
+    applyQualityVisibility();
+    updateBanner();
+  } catch (e) {
+    console.warn("Splat HD upgrade error:", e);
+  }
+}
+
+// 4. Spatial-Tiled Point Cloud (root.bin -> nearest 16 tiles)
+let cloudHdStarted = false;
+let pendingCloudManifest = null;
+async function loadCloudStage() {
+  const manifest = await (await fetch(URLS.cloudManifest)).json();
+  pendingCloudManifest = manifest;
+  cloudTilesTotal = manifest.tiles.length;
+
+  const rootBytes = await fetchWithProgress(`${URLS.cloudBase}/${manifest.root.file}?v=3`, (l, t) => updateProgressUI("cloud", l, t));
+  const { pts, count } = parseLc360Pc1(rootBytes);
+  cloudGroup.add(pts);
+  ready.cloud = true;
+  let loadedPts = count;
+  document.getElementById("meta-cloud").textContent = `${(loadedPts / 1e6).toFixed(2)}M (Root)`;
+  dismissLoaderIfReady();
+
+  if (qualityMode === "hd") startCloudTilesUpgrade(loadedPts);
+}
+
+async function startCloudTilesUpgrade(initialPts = 0) {
+  if (cloudHdStarted || !pendingCloudManifest) return;
+  cloudHdStarted = true;
+  let totalPts = initialPts;
+  // Sort tiles nearest-first relative to camera
+  const sorted = [...pendingCloudManifest.tiles].sort((a, b) => {
+    const da = camera.position.distanceToSquared(new THREE.Vector3(...a.center));
+    const db = camera.position.distanceToSquared(new THREE.Vector3(...b.center));
+    return da - db;
+  });
+
+  // Stream 2 tiles concurrently so browser stays responsive
+  let idx = 0;
+  async function worker() {
+    while (idx < sorted.length) {
+      const tile = sorted[idx++];
+      try {
+        const resp = await fetch(`${URLS.cloudBase}/${tile.file}?v=3`);
+        if (!resp.ok) continue;
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const { pts, count } = parseLc360Pc1(bytes, tile);
+        cloudGroup.add(pts);
+        totalPts += count;
+        cloudTilesLoaded++;
+        document.getElementById("meta-cloud").textContent = `${(totalPts / 1e6).toFixed(2)}M`;
+        updateBanner();
+      } catch (e) {
+        console.warn("Tile load error:", tile.file, e);
+      }
+    }
+  }
+  await Promise.all([worker(), worker()]);
+}
+
+function triggerHdUpgrades() {
+  if (qualityMode !== "fast" && ready.mesh) startMeshHdUpgrade();
+  if (qualityMode === "ultra" && ready.splat) startSplatHdUpgrade();
+  if (qualityMode !== "fast" && ready.cloud) startCloudTilesUpgrade(pendingCloudManifest?.root?.count || 0);
+}
+
+loadMeshStage().catch((e) => {
   console.error("Mesh load error:", e);
   document.getElementById("pct-mesh").textContent = "Error";
   errors.push(`Mesh error: ${e.message}`);
   updateBanner();
 });
-loadSplat().catch((e) => {
+loadSplatStage().catch((e) => {
   console.error("Splat load error:", e);
   document.getElementById("pct-splat").textContent = "Error";
   errors.push(`3DGS error: ${e.message}`);
-  // Still unblock the viewer if Mesh is ready so the user is not stuck on the splash screen
   ready.splat = true;
   dismissLoaderIfReady();
 });
-loadCloud().catch((e) => {
+loadCloudStage().catch((e) => {
   console.error("Cloud load error:", e);
   document.getElementById("pct-cloud").textContent = "Error";
   errors.push(`Point cloud error: ${e.message}`);
   updateBanner();
 });
-
-const raycaster = new THREE.Raycaster();
-const downVec = new THREE.Vector3(0, -1, 0);
 
 window.addEventListener("resize", () => {
   const w = window.innerWidth;
@@ -907,12 +1381,20 @@ window.addEventListener("resize", () => {
   camera.updateProjectionMatrix();
   sceneRenderer.setSize(w, h, false);
   splatRenderer.setSize(w, h, false);
+  avatarRenderer.setSize(w, h, false);
 });
 
 let lastT = performance.now();
 const moveVec = new THREE.Vector3();
 const tmpRight = new THREE.Vector3();
 const tmpFwd = new THREE.Vector3();
+const yAxis = new THREE.Vector3(0, 1, 0);
+
+function shortestAngleDiff(a, b) {
+  let d = ((b - a + Math.PI) % (Math.PI * 2)) - Math.PI;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
 
 function animate(now) {
   requestAnimationFrame(animate);
@@ -925,34 +1407,69 @@ function animate(now) {
     camera.position.lerpVectors(anim.startPos, anim.endPos, k);
     camera.quaternion.slerpQuaternions(anim.startQuat, anim.endQuat, k);
     orbit.target.lerpVectors(anim.startTarget, anim.endTarget, k);
-    if (u >= 1) {
-      syncEulerFromCamera();
-      anim = null;
-    }
-  } else if (navMode === "walk") {
-    const speed = (keys.has("ShiftLeft") || keys.has("ShiftRight") ? 9.5 : 3.8) * dt;
-    tmpFwd.set(0, 0, -1).applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
-    tmpRight.set(1, 0, 0).applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+    if (u >= 1) anim = null;
+  } else if (navMode === "third") {
+    const isSprint = keys.has("ShiftLeft") || keys.has("ShiftRight");
+    const speed = isSprint ? 6.4 : 3.0;
+    tmpFwd.set(0, 0, -1).applyAxisAngle(yAxis, camYaw);
+    tmpRight.set(1, 0, 0).applyAxisAngle(yAxis, camYaw);
     moveVec.set(0, 0, 0);
     if (keys.has("KeyW") || keys.has("ArrowUp")) moveVec.add(tmpFwd);
     if (keys.has("KeyS") || keys.has("ArrowDown")) moveVec.sub(tmpFwd);
     if (keys.has("KeyD") || keys.has("ArrowRight")) moveVec.add(tmpRight);
     if (keys.has("KeyA") || keys.has("ArrowLeft")) moveVec.sub(tmpRight);
-    let verticalMoved = false;
-    if (keys.has("KeyE") || keys.has("Space")) { camera.position.y += speed * 0.7; verticalMoved = true; }
-    if (keys.has("KeyQ") || keys.has("KeyC")) { camera.position.y -= speed * 0.7; verticalMoved = true; }
+
+    const moving = moveVec.lengthSq() > 0;
+    if (moving) {
+      moveVec.normalize();
+      charPos.x += moveVec.x * speed * dt;
+      charPos.z += moveVec.z * speed * dt;
+      charPos.y = sampleGroundY(charPos.x, charPos.z);
+      const targetYaw = Math.atan2(moveVec.x, moveVec.z);
+      charYaw += shortestAngleDiff(charYaw, targetYaw) * Math.min(1, dt * 12);
+
+      walkPhase += dt * (isSprint ? 13.5 : 8.5);
+      const swing = Math.sin(walkPhase) * (isSprint ? 0.65 : 0.48);
+      avatar.leftLeg.hipPivot.rotation.x = swing;
+      avatar.rightLeg.hipPivot.rotation.x = -swing;
+      avatar.leftLeg.kneePivot.rotation.x = Math.max(0, -Math.cos(walkPhase) * 0.55);
+      avatar.rightLeg.kneePivot.rotation.x = Math.max(0, Math.cos(walkPhase) * 0.55);
+      avatar.leftArm.rotation.x = -swing * 0.85;
+      avatar.rightArm.rotation.x = swing * 0.85;
+      avatar.body.position.y = Math.abs(Math.sin(walkPhase)) * 0.045;
+    } else {
+      // Smooth return to idle stance
+      const decay = Math.min(1, dt * 10);
+      avatar.leftLeg.hipPivot.rotation.x *= (1 - decay);
+      avatar.rightLeg.hipPivot.rotation.x *= (1 - decay);
+      avatar.leftLeg.kneePivot.rotation.x *= (1 - decay);
+      avatar.rightLeg.kneePivot.rotation.x *= (1 - decay);
+      avatar.leftArm.rotation.x *= (1 - decay);
+      avatar.rightArm.rotation.x *= (1 - decay);
+      avatar.body.position.y = Math.sin(now * 0.0025) * 0.008;
+    }
+    syncAvatarMesh();
+    updateThirdPersonCamera(false);
+  } else if (navMode === "first") {
+    const speed = (keys.has("ShiftLeft") || keys.has("ShiftRight") ? 8.5 : 3.6) * dt;
+    tmpFwd.set(0, 0, -1).applyAxisAngle(yAxis, camYaw);
+    tmpRight.set(1, 0, 0).applyAxisAngle(yAxis, camYaw);
+    moveVec.set(0, 0, 0);
+    if (keys.has("KeyW") || keys.has("ArrowUp")) moveVec.add(tmpFwd);
+    if (keys.has("KeyS") || keys.has("ArrowDown")) moveVec.sub(tmpFwd);
+    if (keys.has("KeyD") || keys.has("ArrowRight")) moveVec.add(tmpRight);
+    if (keys.has("KeyA") || keys.has("ArrowLeft")) moveVec.sub(tmpRight);
+    let vert = false;
+    if (keys.has("KeyE") || keys.has("Space")) { camera.position.y += speed * 0.7; vert = true; }
+    if (keys.has("KeyQ") || keys.has("KeyC")) { camera.position.y -= speed * 0.7; vert = true; }
     if (moveVec.lengthSq() > 0) {
       moveVec.normalize().multiplyScalar(speed);
       camera.position.add(moveVec);
-      if (groundSnap && !verticalMoved && meshRayTargets.length) {
-        const origin = new THREE.Vector3(camera.position.x, camera.position.y + 1.5, camera.position.z);
-        raycaster.set(origin, downVec);
-        const hits = raycaster.intersectObjects(meshRayTargets, false);
-        if (hits.length) {
-          const targetY = hits[0].point.y + 1.65;
-          camera.position.y += (targetY - camera.position.y) * Math.min(1, dt * 8);
-        }
+      if (!vert) {
+        const targetY = sampleGroundY(camera.position.x, camera.position.z) + 1.65;
+        camera.position.y += (targetY - camera.position.y) * Math.min(1, dt * 10);
       }
+      charPos.set(camera.position.x, sampleGroundY(camera.position.x, camera.position.z), camera.position.z);
     }
   } else {
     orbit.update();
@@ -992,7 +1509,6 @@ function animate(now) {
         sceneCanvas.style.display = "none";
       }
     } else {
-      // Neither side is 3DGS (e.g. Dense Point Cloud vs Textured Mesh): pure Three.js scissor, zero flicker
       splatCanvas.style.display = "none";
       sceneCanvas.style.display = "block";
       sceneCanvas.style.zIndex = "1";
@@ -1043,6 +1559,14 @@ function animate(now) {
     } else {
       sceneCanvas.style.display = "none";
     }
+  }
+
+  // Transparent 3rd-person character overlay spanning across both sides of the split
+  if (navMode === "third") {
+    avatarCanvas.style.display = "block";
+    avatarRenderer.render(avatarWorld, camera);
+  } else {
+    avatarCanvas.style.display = "none";
   }
 }
 
