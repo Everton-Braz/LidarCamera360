@@ -347,6 +347,65 @@
   #bg-status.visible { display: block; }
   #bg-status.error { border-color: #ff6b6b; color: #ffd4d4; }
 
+  #measure-panel {
+    top: 74px;
+    right: 12px;
+    width: 268px;
+    padding: 11px 13px;
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 27;
+  }
+  #measure-panel.visible { display: flex; }
+  .measure-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font: 700 13px/1.2 var(--display);
+    color: var(--accent);
+  }
+  .measure-help { font-size: 11.5px; color: var(--muted); line-height: 1.35; }
+  #measure-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 170px;
+    overflow-y: auto;
+    font-size: 12px;
+  }
+  .measure-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: rgba(255, 255, 255, 0.06);
+    border-radius: 6px;
+    padding: 5px 8px;
+  }
+  .measure-row strong { color: var(--accent); font-family: var(--display); }
+  .measure-row span { color: var(--muted); font-size: 11px; }
+  #measure-labels {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 15;
+    overflow: hidden;
+  }
+  .measure-pill {
+    position: fixed;
+    transform: translate(-50%, -125%);
+    background: rgba(14, 20, 28, 0.92);
+    border: 1px solid var(--accent);
+    color: var(--ink);
+    padding: 3px 8px;
+    border-radius: 999px;
+    font: 700 12px/1.2 var(--display);
+    white-space: nowrap;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  }
+  .measure-pill small { color: var(--muted); font-weight: 500; margin-left: 4px; }
+
   @media (max-width: 860px) {
     .side-pill { top: auto; bottom: 68px; padding: 5px 8px; }
     #pill-left { left: 8px; }
@@ -365,6 +424,7 @@
   <canvas id="canvas-splat"></canvas>
   <canvas id="canvas-avatar"></canvas>
 </div>
+<div id="measure-labels"></div>
 <div id="divider"><div id="divider-handle" title="Drag to compare">⇄</div></div>
 
 <header class="hud" id="topbar">
@@ -377,6 +437,7 @@
         SfM &amp; 3DGS: <a href="https://github.com/harry7557558/spirula-studio" target="_blank" rel="noopener">Spirula Studio</a> ·
         Textured Mesh: <a href="https://github.com/cdcseacave/openMVS" target="_blank" rel="noopener">OpenMVS</a> ·
         <a href="https://explore.arrival.space/space/58434958" target="_blank" rel="noopener">Arrival.Space</a> ·
+        <a href="https://huggingface.co/datasets/EvertonBraz/covent-garden-3d/tree/main" target="_blank" rel="noopener">Download (HF)</a> ·
         Capture: Adrian Tsang
       </div>
     </div>
@@ -396,9 +457,10 @@
   <div class="seg" role="group" aria-label="Streaming quality">
     <button id="qual-fast" type="button" title="Lightweight LOD0 (fast 60 FPS on any device)">Fast LOD0</button>
     <button id="qual-hd" class="active" type="button" title="8K Tiled Mesh + 16 Cloud Tiles + 2.0M 3DGS (recommended)">HD Tiled</button>
-    <button id="qual-ultra" type="button" title="Full 9.99M SH3 3DGS (high VRAM desktop GPUs)">Ultra 9.99M</button>
+    <button id="qual-ultra" type="button" title="Full 9.98M SH3 3DGS (high VRAM desktop GPUs)">Ultra 9.98M</button>
   </div>
 
+  <button id="btn-measure" class="btn-sm" type="button" title="3D Measuring Ruler (M)">Measure</button>
   <button id="btn-fps" class="btn-sm" type="button" title="Lock mouse pointer for FPS look (Esc to exit)">FPS Look</button>
 </header>
 
@@ -436,6 +498,15 @@
   </label>
 </aside>
 
+<aside class="hud" id="measure-panel">
+  <div class="measure-head">
+    <span>3D Ruler (Meters)</span>
+    <button id="btn-measure-clear" class="btn-sm" type="button" style="padding:3px 8px;font-size:11px">Clear</button>
+  </div>
+  <div class="measure-help" id="measure-help">Click point A and point B on any surface. Press <strong>Esc</strong> to cancel or <strong>M</strong> to toggle.</div>
+  <div id="measure-list"></div>
+</aside>
+
 <div class="hud" id="bg-status"></div>
 
 <div class="hud" id="walk-hint">
@@ -445,7 +516,7 @@
   </div>
   <div class="hint-text">
     <strong>Move:</strong> WASD / Arrows · <strong>Run:</strong> Shift · <strong>Jump:</strong> Space<br>
-    <strong>Look:</strong> Drag · <strong>Zoom:</strong> Scroll · <strong>FPS:</strong> FPS Look
+    <strong>Look:</strong> Drag · <strong>Zoom:</strong> Scroll · <strong>Measure:</strong> M
   </div>
   <button id="hint-close" type="button" title="Hide controls hint">&times;</button>
 </div>
@@ -503,8 +574,10 @@ const URLS = {
   heightmap: `${HF_BASE}/ground_height.json?v=3`,
   meshLod0: `${HF_BASE}/mesh_lod0.glb?v=3`,
   meshHd: `${HF_BASE}/mesh_tiled_opt.glb?v=3`,
-  splatLod0: `${HF_BASE}/covent_garden_lod0.sog?v=4`,
-  splatHd: `${HF_BASE}/covent_garden.sog?v=4`,
+  splatLod0: `${HF_BASE}/covent_garden_lod0.sog?v=5`,
+  splatHd: `${HF_BASE}/covent_garden.sog?v=5`,
+  voxelMeta: `${HF_BASE}/collision.voxel.json?v=5`,
+  voxelBin: `${HF_BASE}/collision.voxel.bin?v=5`,
   cloudManifest: `${HF_BASE}/cloud_tiles/manifest.json?v=3`,
   cloudBase: `${HF_BASE}/cloud_tiles`,
   avatar: `${HF_BASE}/avatar/avatar.glb?v=4`,
@@ -584,7 +657,7 @@ splatGroup.rotation.x = -Math.PI / 2;
 sceneWorld.add(meshGroup, cloudGroup);
 splatWorld.add(splatGroup);
 
-// Pre-baked O(1) ground heightmap
+// Pre-baked O(1) ground heightmap (fast startup fallback)
 let heightmap = null;
 function sampleGroundY(x, z) {
   if (!heightmap) return -1.18;
@@ -601,6 +674,169 @@ function sampleGroundY(x, z) {
   const h01 = heightmap.cm[row1 + ix] * 0.01;
   const h11 = heightmap.cm[row1 + ix + 1] * 0.01;
   return (h00 * (1 - tx) + h10 * tx) * (1 - tz) + (h01 * (1 - tx) + h11 * tx) * tz;
+}
+
+// LichtFeld Studio Laine-Karras Sparse Voxel Octree (SVO v1.1) Collision & DDA Raycaster
+const SOLID_NODE = 0xff000000 >>> 0;
+const BLOCK_EMPTY = -1;
+const BLOCK_SOLID = -2;
+const countBits8 = (v) => {
+  v -= (v >> 1) & 0x55;
+  v = (v & 0x33) + ((v >> 2) & 0x33);
+  return (v + (v >> 4)) & 0x0f;
+};
+class VoxelGrid {
+  constructor(meta, buf) {
+    const words = new Uint32Array(buf);
+    this.nodes = words.subarray(0, meta.nodeCount);
+    this.leafData = words.subarray(meta.nodeCount, meta.nodeCount + meta.leafDataCount);
+    this.treeDepth = meta.treeDepth;
+    this.rootSpan = 2 ** meta.treeDepth;
+    this.voxelSize = meta.voxelResolution;
+    const { min, max } = meta.gridBounds;
+    const blockSize = 4 * this.voxelSize;
+    this.nbx = Math.round((max[0] - min[0]) / blockSize);
+    this.nby = Math.round((max[1] - min[1]) / blockSize);
+    this.nbz = Math.round((max[2] - min[2]) / blockSize);
+    this.nx = this.nbx * 4;
+    this.ny = this.nby * 4;
+    this.nz = this.nbz * 4;
+    this.minX = min[0];
+    this.minY = min[1];
+    this.minZ = min[2];
+  }
+  _findBlock(bx, by, bz) {
+    if (this.nodes.length === 0 || bx < 0 || by < 0 || bz < 0 || bx >= this.rootSpan || by >= this.rootSpan || bz >= this.rootSpan) {
+      return BLOCK_EMPTY;
+    }
+    let idx = 0;
+    let level = this.treeDepth;
+    for (;;) {
+      const word = this.nodes[idx];
+      if (word === SOLID_NODE) return BLOCK_SOLID;
+      const childMask = word >>> 24;
+      if (childMask === 0) return word;
+      level--;
+      const octant = (bx >> level & 1) | ((by >> level & 1) << 1) | ((bz >> level & 1) << 2);
+      const bit = 1 << octant;
+      if ((childMask & bit) === 0) return BLOCK_EMPTY;
+      idx = (word & 0xffffff) + countBits8(childMask & (bit - 1));
+    }
+  }
+  isVoxelSolid(ix, iy, iz) {
+    if (ix < 0 || iy < 0 || iz < 0 || ix >= this.nx || iy >= this.ny || iz >= this.nz) return false;
+    const block = this._findBlock(ix >> 2, iy >> 2, iz >> 2);
+    if (block === BLOCK_EMPTY) return false;
+    if (block === BLOCK_SOLID) return true;
+    const bit = (ix & 3) | ((iy & 3) << 2) | ((iz & 3) << 4);
+    return ((this.leafData[block * 2 + (bit >> 5)] >>> (bit & 31)) & 1) === 1;
+  }
+  isSolidWorld(wx, wy, wz) {
+    const ix = Math.floor((-wx - this.minX) / this.voxelSize);
+    const iy = Math.floor((wy - this.minY) / this.voxelSize);
+    const iz = Math.floor((-wz - this.minZ) / this.voxelSize);
+    return this.isVoxelSolid(ix, iy, iz);
+  }
+  findGroundY(wx, wyRef, wz) {
+    const ix = Math.floor((-wx - this.minX) / this.voxelSize);
+    const iz = Math.floor((-wz - this.minZ) / this.voxelSize);
+    if (ix < 0 || iz < 0 || ix >= this.nx || iz >= this.nz) return null;
+    const iyStart = Math.min(this.ny - 3, Math.floor((wyRef + 0.55 - this.minY) / this.voxelSize));
+    const iyEnd = Math.max(0, Math.floor((wyRef - 2.0 - this.minY) / this.voxelSize));
+    for (let iy = iyStart; iy >= iyEnd; iy--) {
+      if (this.isVoxelSolid(ix, iy, iz) && !this.isVoxelSolid(ix, iy + 1, iz) && !this.isVoxelSolid(ix, iy + 2, iz)) {
+        return this.minY + (iy + 1) * this.voxelSize;
+      }
+    }
+    return null;
+  }
+  isCapsuleBlocked(wx, baseY, wz, radius = 0.26) {
+    for (let hi = 0; hi < 3; hi++) {
+      const y = baseY + (hi === 0 ? 0.52 : hi === 1 ? 0.96 : 1.44);
+      if (this.isSolidWorld(wx, y, wz)) return true;
+      for (let k = 0; k < 8; k++) {
+        const ang = (k * Math.PI) / 4;
+        if (this.isSolidWorld(wx + Math.cos(ang) * radius, y, wz + Math.sin(ang) * radius)) return true;
+      }
+    }
+    return false;
+  }
+  hasCeiling(wx, headY, wz) {
+    if (this.isSolidWorld(wx, headY, wz)) return true;
+    for (let k = 0; k < 4; k++) {
+      const ang = (k * Math.PI) / 2;
+      if (this.isSolidWorld(wx + Math.cos(ang) * 0.18, headY, wz + Math.sin(ang) * 0.18)) return true;
+    }
+    return false;
+  }
+  raycastWorld(origin, dirUnit, maxDistance = 120) {
+    const size = this.voxelSize;
+    const ox = (-origin.x - this.minX) / size;
+    const oy = (origin.y - this.minY) / size;
+    const oz = (-origin.z - this.minZ) / size;
+    const dx = -dirUnit.x;
+    const dy = dirUnit.y;
+    const dz = -dirUnit.z;
+    let tEnter = 0;
+    let tExit = maxDistance / size;
+    const clipAxis = (o, d, n) => {
+      if (d === 0) return o >= 0 && o < n;
+      const t0 = -o / d;
+      const t1 = (n - o) / d;
+      tEnter = Math.max(tEnter, Math.min(t0, t1));
+      tExit = Math.min(tExit, Math.max(t0, t1));
+      return true;
+    };
+    if (!clipAxis(ox, dx, this.nx) || !clipAxis(oy, dy, this.ny) || !clipAxis(oz, dz, this.nz) || tEnter > tExit) {
+      return null;
+    }
+    let ix = Math.min(Math.max(Math.floor(ox + dx * tEnter), 0), this.nx - 1);
+    let iy = Math.min(Math.max(Math.floor(oy + dy * tEnter), 0), this.ny - 1);
+    let iz = Math.min(Math.max(Math.floor(oz + dz * tEnter), 0), this.nz - 1);
+    const stepX = Math.sign(dx), stepY = Math.sign(dy), stepZ = Math.sign(dz);
+    const deltaX = dx === 0 ? Infinity : Math.abs(1 / dx);
+    const deltaY = dy === 0 ? Infinity : Math.abs(1 / dy);
+    const deltaZ = dz === 0 ? Infinity : Math.abs(1 / dz);
+    let nextX = dx > 0 ? (ix + 1 - ox) / dx : dx < 0 ? (ix - ox) / dx : Infinity;
+    let nextY = dy > 0 ? (iy + 1 - oy) / dy : dy < 0 ? (iy - oy) / dy : Infinity;
+    let nextZ = dz > 0 ? (iz + 1 - oz) / dz : dz < 0 ? (iz - oz) / dz : Infinity;
+    let t = tEnter;
+    let cachedBlockIdx = -1;
+    let lo = 0, hi = 0;
+    for (let iter = 0; iter < 6000; iter++) {
+      const bIdx = (ix >> 2) + this.nbx * ((iy >> 2) + this.nby * (iz >> 2));
+      if (bIdx !== cachedBlockIdx) {
+        cachedBlockIdx = bIdx;
+        const blk = this._findBlock(ix >> 2, iy >> 2, iz >> 2);
+        if (blk === BLOCK_SOLID) { lo = 0xffffffff >>> 0; hi = 0xffffffff >>> 0; }
+        else if (blk === BLOCK_EMPTY) { lo = 0; hi = 0; }
+        else { lo = this.leafData[blk * 2]; hi = this.leafData[blk * 2 + 1]; }
+      }
+      const bit = (ix & 3) | ((iy & 3) << 2) | ((iz & 3) << 4);
+      const word = (bit >> 5) === 0 ? lo : hi;
+      if (((word >>> (bit & 31)) & 1) === 1) {
+        const dist = t * size;
+        return { dist, point: origin.clone().addScaledVector(dirUnit, dist) };
+      }
+      if (nextX < nextY && nextX < nextZ) {
+        t = nextX; nextX += deltaX; ix += stepX;
+      } else if (nextY < nextZ) {
+        t = nextY; nextY += deltaY; iy += stepY;
+      } else {
+        t = nextZ; nextZ += deltaZ; iz += stepZ;
+      }
+      if (t > tExit || ix < 0 || iy < 0 || iz < 0 || ix >= this.nx || iy >= this.ny || iz >= this.nz) return null;
+    }
+    return null;
+  }
+}
+let voxelGrid = null;
+function getGroundHeight(x, yRef, z) {
+  if (voxelGrid) {
+    const vy = voxelGrid.findGroundY(x, yRef, z);
+    if (vy !== null) return vy;
+  }
+  return sampleGroundY(x, z);
 }
 
 // 3rd-Person Playable Realistic Human Avatar (Ready Player Me GLB + Mocap Idle/Walk/Run/Jump)
@@ -759,13 +995,24 @@ orbit.dampingFactor = 0.08;
 orbit.enabled = false;
 
 function updateThirdPersonCamera(immediate = false) {
-  const groundY = sampleGroundY(charPos.x, charPos.z);
+  const groundY = getGroundHeight(charPos.x, charPos.y, charPos.z);
   const airH = Math.max(0, charPos.y - groundY);
   const lookTarget = new THREE.Vector3(charPos.x, groundY + 1.48 + airH * 0.45, charPos.z);
   const fwd = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(camPitch, camYaw, 0, "YXZ"));
   const desiredPos = lookTarget.clone().addScaledVector(fwd, -camDist);
-  const groundAtCam = sampleGroundY(desiredPos.x, desiredPos.z) + 0.35;
+  const groundAtCam = getGroundHeight(desiredPos.x, desiredPos.y, desiredPos.z) + 0.35;
   if (desiredPos.y < groundAtCam) desiredPos.y = groundAtCam;
+  if (voxelGrid) {
+    const camVec = desiredPos.clone().sub(lookTarget);
+    const camLen = camVec.length();
+    if (camLen > 0.2) {
+      const hit = voxelGrid.raycastWorld(lookTarget, camVec.divideScalar(camLen), camLen);
+      if (hit && hit.dist < camLen - 0.1) {
+        const pull = Math.max(0.85, hit.dist - 0.25);
+        desiredPos.copy(lookTarget).addScaledVector(camVec, pull);
+      }
+    }
+  }
   if (immediate) {
     camera.position.copy(desiredPos);
   } else {
@@ -776,7 +1023,7 @@ function updateThirdPersonCamera(immediate = false) {
 }
 
 function syncAvatarMesh() {
-  const groundY = sampleGroundY(charPos.x, charPos.z);
+  const groundY = getGroundHeight(charPos.x, charPos.y, charPos.z);
   avatarRoot.position.copy(charPos);
   avatarRoot.rotation.y = charYaw;
   const airH = Math.max(0, charPos.y - groundY);
@@ -865,6 +1112,15 @@ updateThirdPersonCamera(true);
 
 const keys = new Set();
 window.addEventListener("keydown", (e) => {
+  if (e.code === "KeyM" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    setMeasureMode(!measureMode);
+    return;
+  }
+  if (e.code === "Escape" && measureMode) {
+    if (pendingPointA) cancelPendingMeasure();
+    else setMeasureMode(false);
+    return;
+  }
   if (e.code === "Space" && navMode === "third") {
     e.preventDefault();
     if (isGrounded) {
@@ -882,13 +1138,22 @@ window.addEventListener("keyup", (e) => keys.delete(e.code));
 let draggingLook = false;
 let lastMouseX = 0;
 let lastMouseY = 0;
+let ptrDownX = 0;
+let ptrDownY = 0;
+let ptrDownBtn = 0;
 stage.addEventListener("pointerdown", (e) => {
+  ptrDownX = e.clientX;
+  ptrDownY = e.clientY;
+  ptrDownBtn = e.button;
   if (navMode === "orbit" || document.pointerLockElement === stage) return;
   draggingLook = true;
   lastMouseX = e.clientX;
   lastMouseY = e.clientY;
 });
 window.addEventListener("pointermove", (e) => {
+  if (measureMode && !draggingLook && document.pointerLockElement !== stage) {
+    updateMeasureHover(e.clientX, e.clientY);
+  }
   if (navMode === "orbit") return;
   const minPitch = navMode === "third" ? -1.15 : -1.45;
   const maxPitch = navMode === "third" ? 0.55 : 1.45;
@@ -907,7 +1172,13 @@ window.addEventListener("pointermove", (e) => {
     camera.rotation.set(camPitch, camYaw, 0, "YXZ");
   }
 });
-window.addEventListener("pointerup", () => { draggingLook = false; });
+window.addEventListener("pointerup", (e) => {
+  const wasClick = Math.hypot(e.clientX - ptrDownX, e.clientY - ptrDownY) < 5 && ptrDownBtn === 0;
+  draggingLook = false;
+  if (wasClick && measureMode && e.target === stage || (wasClick && measureMode && stage.contains(e.target))) {
+    handleMeasureClick(e.clientX, e.clientY);
+  }
+});
 
 stage.addEventListener("wheel", (e) => {
   if (navMode === "third") {
@@ -957,6 +1228,163 @@ const modeLayersBtn = document.getElementById("mode-layers");
 const pillLeft = document.getElementById("pill-left");
 const pillRight = document.getElementById("pill-right");
 const panelControls = document.getElementById("panel-controls");
+const measurePanel = document.getElementById("measure-panel");
+const measureLabelsEl = document.getElementById("measure-labels");
+const measureListEl = document.getElementById("measure-list");
+const btnMeasure = document.getElementById("btn-measure");
+
+// 3D Measuring Ruler State
+const rulerGroup = new THREE.Group();
+avatarWorld.add(rulerGroup);
+const raycaster = new THREE.Raycaster();
+const ndcTmp = new THREE.Vector2();
+const projTmp = new THREE.Vector3();
+const pinGeom = new THREE.SphereGeometry(0.055, 12, 10);
+const pinMat = new THREE.MeshBasicMaterial({ color: 0xf4c542 });
+const pinHoverMat = new THREE.MeshBasicMaterial({ color: 0x5eead4 });
+const lineMat = new THREE.LineBasicMaterial({ color: 0xf4c542 });
+const previewMat = new THREE.LineBasicMaterial({ color: 0x5eead4, transparent: true, opacity: 0.85 });
+
+const hoverDot = new THREE.Mesh(new THREE.SphereGeometry(0.042, 10, 8), pinHoverMat);
+hoverDot.visible = false;
+rulerGroup.add(hoverDot);
+
+const startPin = new THREE.Mesh(pinGeom, pinMat);
+startPin.visible = false;
+rulerGroup.add(startPin);
+
+const previewLineGeom = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+const previewLine = new THREE.Line(previewLineGeom, previewMat);
+previewLine.visible = false;
+previewLine.frustumCulled = false;
+rulerGroup.add(previewLine);
+
+const previewPill = document.createElement("div");
+previewPill.className = "measure-pill";
+previewPill.style.display = "none";
+measureLabelsEl.appendChild(previewPill);
+
+let measureMode = false;
+let pendingPointA = null;
+let liveHoverB = null;
+const rulerSegments = [];
+
+function updateMeasurePanelVis() {
+  measurePanel.classList.toggle("visible", measureMode || rulerSegments.length > 0);
+}
+function cancelPendingMeasure() {
+  pendingPointA = null;
+  liveHoverB = null;
+  startPin.visible = false;
+  previewLine.visible = false;
+  previewPill.style.display = "none";
+}
+function setMeasureMode(on) {
+  measureMode = on;
+  btnMeasure.classList.toggle("active", on);
+  stage.style.cursor = on ? "crosshair" : "";
+  if (!on) {
+    hoverDot.visible = false;
+    cancelPendingMeasure();
+  }
+  updateMeasurePanelVis();
+}
+btnMeasure.addEventListener("click", () => setMeasureMode(!measureMode));
+document.getElementById("btn-measure-clear").addEventListener("click", () => {
+  cancelPendingMeasure();
+  while (rulerSegments.length) {
+    const seg = rulerSegments.pop();
+    rulerGroup.remove(seg.group);
+    seg.lineGeom.dispose();
+    seg.pill.remove();
+  }
+  measureListEl.innerHTML = "";
+  updateMeasurePanelVis();
+});
+
+function pickWorldPoint(clientX, clientY) {
+  ndcTmp.set((clientX / window.innerWidth) * 2 - 1, -(clientY / window.innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndcTmp, camera);
+  if (voxelGrid) {
+    const hit = voxelGrid.raycastWorld(raycaster.ray.origin, raycaster.ray.direction, 120);
+    if (hit) return hit.point;
+  }
+  const hits = raycaster.intersectObjects(meshGroup.children, true);
+  return hits.length ? hits[0].point.clone() : null;
+}
+
+function updateMeasureHover(clientX, clientY) {
+  const pt = pickWorldPoint(clientX, clientY);
+  if (!pt) {
+    hoverDot.visible = false;
+    previewLine.visible = false;
+    previewPill.style.display = "none";
+    liveHoverB = null;
+    return;
+  }
+  hoverDot.visible = true;
+  hoverDot.position.copy(pt);
+  if (pendingPointA) {
+    liveHoverB = pt;
+    previewLineGeom.setFromPoints([pendingPointA, pt]);
+    previewLineGeom.computeBoundingSphere();
+    previewLine.visible = true;
+    const d = pendingPointA.distanceTo(pt);
+    const dy = pt.y - pendingPointA.y;
+    previewPill.innerHTML = `${d.toFixed(2)} m <small>ΔY ${dy >= 0 ? "+" : ""}${dy.toFixed(2)}</small>`;
+  }
+}
+
+function handleMeasureClick(clientX, clientY) {
+  const pt = pickWorldPoint(clientX, clientY);
+  if (!pt) return;
+  if (!pendingPointA) {
+    pendingPointA = pt;
+    startPin.position.copy(pt);
+    startPin.visible = true;
+  } else {
+    const a = pendingPointA.clone();
+    const b = pt.clone();
+    const d = a.distanceTo(b);
+    const dy = b.y - a.y;
+    const grp = new THREE.Group();
+    const pA = new THREE.Mesh(pinGeom, pinMat); pA.position.copy(a);
+    const pB = new THREE.Mesh(pinGeom, pinMat); pB.position.copy(b);
+    const lineGeom = new THREE.BufferGeometry().setFromPoints([a, b]);
+    const line = new THREE.Line(lineGeom, lineMat);
+    line.frustumCulled = false;
+    grp.add(pA, pB, line);
+    rulerGroup.add(grp);
+
+    const pill = document.createElement("div");
+    pill.className = "measure-pill";
+    pill.innerHTML = `${d.toFixed(2)} m <small>ΔY ${dy >= 0 ? "+" : ""}${dy.toFixed(2)}</small>`;
+    measureLabelsEl.appendChild(pill);
+
+    const idx = rulerSegments.length + 1;
+    const row = document.createElement("div");
+    row.className = "measure-row";
+    row.innerHTML = `<strong>#${idx} · ${d.toFixed(2)} m</strong><span>ΔY ${dy >= 0 ? "+" : ""}${dy.toFixed(2)} m</span>`;
+    measureListEl.appendChild(row);
+
+    rulerSegments.push({ a, b, mid: a.clone().add(b).multiplyScalar(0.5), group: grp, lineGeom, pill });
+    cancelPendingMeasure();
+    updateMeasurePanelVis();
+  }
+}
+
+function projectMeasureLabel(pos3, el) {
+  projTmp.copy(pos3).project(camera);
+  if (projTmp.z > 1 || projTmp.z < -1) {
+    el.style.display = "none";
+    return;
+  }
+  const x = (projTmp.x * 0.5 + 0.5) * window.innerWidth;
+  const y = (-projTmp.y * 0.5 + 0.5) * window.innerHeight;
+  el.style.display = "block";
+  el.style.left = `${x.toFixed(1)}px`;
+  el.style.top = `${y.toFixed(1)}px`;
+}
 
 const topbarEl = document.getElementById("topbar");
 function updateHudOffsets() {
@@ -964,12 +1392,15 @@ function updateHudOffsets() {
     pillLeft.style.top = "";
     pillRight.style.top = "";
     panelControls.style.top = "";
+    measurePanel.style.top = "";
     return;
   }
   const topPx = Math.round(topbarEl.getBoundingClientRect().bottom + 10);
   pillLeft.style.top = `${topPx}px`;
   pillRight.style.top = `${topPx}px`;
   panelControls.style.top = `${topPx}px`;
+  const rightBottom = viewMode === "compare" ? Math.round(pillRight.getBoundingClientRect().bottom + 8) : topPx;
+  measurePanel.style.top = `${rightBottom}px`;
 }
 updateHudOffsets();
 window.addEventListener("resize", updateHudOffsets);
@@ -1208,16 +1639,28 @@ function parseLc360Pc1(bytes, tileMeta) {
   return { pts, count };
 }
 
-// 1. Heightmap first (tiny 75 KB)
+// 1. Heightmap first (tiny 75 KB) + LichtFeld SVO Collision in background
 fetch(URLS.heightmap)
   .then((r) => r.json())
   .then((data) => {
     heightmap = data;
-    charPos.y = sampleGroundY(charPos.x, charPos.z);
+    charPos.y = getGroundHeight(charPos.x, charPos.y, charPos.z);
     syncAvatarMesh();
     if (navMode === "third") updateThirdPersonCamera(true);
   })
   .catch((e) => console.warn("Heightmap fallback:", e));
+
+Promise.all([
+  fetch(URLS.voxelMeta).then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); }),
+  fetch(URLS.voxelBin).then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.arrayBuffer(); }),
+])
+  .then(([meta, buf]) => {
+    voxelGrid = new VoxelGrid(meta, buf);
+    charPos.y = getGroundHeight(charPos.x, charPos.y, charPos.z);
+    syncAvatarMesh();
+    if (navMode === "third") updateThirdPersonCamera(true);
+  })
+  .catch((e) => console.warn("Voxel collision fallback:", e));
 
 // 2. Mesh LOD0 -> then Spatial-Tiled 8K Mesh
 async function loadMeshStage() {
@@ -1452,15 +1895,26 @@ function animate(now) {
     const moving = moveVec.lengthSq() > 0;
     if (moving) {
       moveVec.normalize();
-      charPos.x += moveVec.x * speed * dt;
-      charPos.z += moveVec.z * speed * dt;
+      const nx = charPos.x + moveVec.x * speed * dt;
+      const nz = charPos.z + moveVec.z * speed * dt;
+      if (!voxelGrid || !voxelGrid.isCapsuleBlocked(nx, charPos.y, nz)) {
+        charPos.x = nx;
+        charPos.z = nz;
+      } else if (!voxelGrid.isCapsuleBlocked(nx, charPos.y, charPos.z)) {
+        charPos.x = nx;
+      } else if (!voxelGrid.isCapsuleBlocked(charPos.x, charPos.y, nz)) {
+        charPos.z = nz;
+      }
       const targetYaw = Math.atan2(moveVec.x, moveVec.z);
       charYaw += shortestAngleDiff(charYaw, targetYaw) * Math.min(1, dt * 12);
     }
 
-    const groundY = sampleGroundY(charPos.x, charPos.z);
+    const groundY = getGroundHeight(charPos.x, charPos.y, charPos.z);
     if (!isGrounded) {
       charVelY -= 16.5 * dt;
+      if (charVelY > 0 && voxelGrid?.hasCeiling(charPos.x, charPos.y + 1.72, charPos.z)) {
+        charVelY = 0;
+      }
       charPos.y += charVelY * dt;
       if (charPos.y <= groundY) {
         charPos.y = groundY;
@@ -1491,12 +1945,23 @@ function animate(now) {
     if (keys.has("KeyQ") || keys.has("KeyC")) { camera.position.y -= speed * 0.7; vert = true; }
     if (moveVec.lengthSq() > 0) {
       moveVec.normalize().multiplyScalar(speed);
-      camera.position.add(moveVec);
+      const nx = camera.position.x + moveVec.x;
+      const nz = camera.position.z + moveVec.z;
+      const baseFootY = camera.position.y - 1.65;
+      if (!voxelGrid || vert || !voxelGrid.isCapsuleBlocked(nx, baseFootY, nz, 0.22)) {
+        camera.position.x = nx;
+        camera.position.z = nz;
+      } else if (!voxelGrid.isCapsuleBlocked(nx, baseFootY, camera.position.z, 0.22)) {
+        camera.position.x = nx;
+      } else if (!voxelGrid.isCapsuleBlocked(camera.position.x, baseFootY, nz, 0.22)) {
+        camera.position.z = nz;
+      }
       if (!vert) {
-        const targetY = sampleGroundY(camera.position.x, camera.position.z) + 1.65;
+        const gY = getGroundHeight(camera.position.x, baseFootY, camera.position.z);
+        const targetY = gY + 1.65;
         camera.position.y += (targetY - camera.position.y) * Math.min(1, dt * 10);
       }
-      charPos.set(camera.position.x, sampleGroundY(camera.position.x, camera.position.z), camera.position.z);
+      charPos.set(camera.position.x, getGroundHeight(camera.position.x, camera.position.y - 1.65, camera.position.z), camera.position.z);
     }
   } else {
     orbit.update();
@@ -1588,12 +2053,20 @@ function animate(now) {
     }
   }
 
-  // Transparent 3rd-person character overlay spanning across both sides of the split
-  if (navMode === "third") {
+  // Transparent 3rd-person character + 3D Ruler overlay spanning across both sides of the split
+  const showAvatar = navMode === "third";
+  avatarRoot.visible = showAvatar;
+  shadowMesh.visible = showAvatar;
+  if (showAvatar || measureMode || rulerSegments.length > 0) {
     avatarCanvas.style.display = "block";
     avatarRenderer.render(avatarWorld, camera);
   } else {
     avatarCanvas.style.display = "none";
+  }
+
+  for (const seg of rulerSegments) projectMeasureLabel(seg.mid, seg.pill);
+  if (pendingPointA && liveHoverB) {
+    projectMeasureLabel(projTmp.copy(pendingPointA).add(liveHoverB).multiplyScalar(0.5).clone(), previewPill);
   }
 }
 
