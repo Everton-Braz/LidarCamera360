@@ -624,7 +624,7 @@ avatarRenderer.setPixelRatio(dpr);
 avatarRenderer.setSize(window.innerWidth, window.innerHeight, false);
 avatarRenderer.outputColorSpace = THREE.SRGBColorSpace;
 avatarRenderer.toneMapping = THREE.ACESFilmicToneMapping;
-avatarRenderer.toneMappingExposure = 1.05;
+avatarRenderer.toneMappingExposure = 0.98;
 avatarRenderer.setClearColor(0x000000, 0);
 
 const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.08, 280);
@@ -834,15 +834,27 @@ function getGroundHeight(x, yRef, z) {
   }
   return sampleGroundY(x, z);
 }
+function getSmoothGroundY(x, yRef, z) {
+  if (!voxelGrid) return sampleGroundY(x, z);
+  const hits = [];
+  const offsets = [[0, 0], [0.14, 0], [-0.14, 0], [0, 0.14], [0, -0.14]];
+  for (const [dx, dz] of offsets) {
+    const vy = voxelGrid.findGroundY(x + dx, yRef, z + dz);
+    if (vy !== null) hits.push(vy);
+  }
+  if (!hits.length) return sampleGroundY(x, z);
+  hits.sort((a, b) => a - b);
+  return hits[Math.floor(hits.length / 2)];
+}
 
-// 3rd-Person Playable Realistic Human Avatar (Ready Player Me GLB + Mocap Idle/Walk/Run/Jump)
+// 3rd-Person Playable Realistic Human Avatar (Mixamo GLB + Mocap Idle/Walk/Run/Jump)
 const avatarPmrem = new THREE.PMREMGenerator(avatarRenderer);
 avatarWorld.environment = avatarPmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-avatarWorld.add(new THREE.HemisphereLight(0xf6f8fc, 0x3b424d, 0.9));
-const sunLight = new THREE.DirectionalLight(0xfff5e0, 1.35);
+avatarWorld.add(new THREE.HemisphereLight(0xf2f5fa, 0x454b54, 1.35));
+const sunLight = new THREE.DirectionalLight(0xfff5e0, 0.95);
 sunLight.position.set(12, 22, 10);
 avatarWorld.add(sunLight);
-const rimLight = new THREE.DirectionalLight(0xbfd8ff, 0.45);
+const rimLight = new THREE.DirectionalLight(0xbfd8ff, 0.25);
 rimLight.position.set(-10, 12, -12);
 avatarWorld.add(rimLight);
 
@@ -885,7 +897,21 @@ function loadRealisticAvatar(loader) {
     .then((gltf) => {
       const model = gltf.scene;
       model.traverse((obj) => {
-        if (obj.isMesh || obj.isSkinnedMesh) obj.frustumCulled = false;
+        if (obj.isMesh || obj.isSkinnedMesh) {
+          obj.frustumCulled = false;
+          const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+          for (const m of mats) {
+            m.roughnessMap = null;
+            m.metalnessMap = null;
+            m.metalness = 0.0;
+            m.roughness = 0.92;
+            m.envMapIntensity = 0.18;
+            if ("specularIntensity" in m) m.specularIntensity = 0.12;
+            if ("specularIntensityMap" in m) m.specularIntensityMap = null;
+            if ("clearcoat" in m) m.clearcoat = 0.0;
+            m.needsUpdate = true;
+          }
+        }
       });
       const box = new THREE.Box3().setFromObject(model);
       const height = box.max.y - box.min.y;
@@ -963,46 +989,62 @@ let isGrounded = true;
 let camYaw = PRESETS.stanfords.camYaw;
 let camPitch = PRESETS.stanfords.camPitch;
 let camDist = PRESETS.stanfords.camDist;
+let smoothGroundY = PRESETS.stanfords.charPos[1];
+let smoothCamDist = PRESETS.stanfords.camDist;
+const smoothLookTarget = new THREE.Vector3();
 
 const orbit = new OrbitControls(camera, stage);
 orbit.enableDamping = true;
 orbit.dampingFactor = 0.08;
 orbit.enabled = false;
 
-function updateThirdPersonCamera(immediate = false) {
-  const groundY = getGroundHeight(charPos.x, charPos.y, charPos.z);
-  const airH = Math.max(0, charPos.y - groundY);
-  const lookTarget = new THREE.Vector3(charPos.x, groundY + 1.48 + airH * 0.45, charPos.z);
+function updateThirdPersonCamera(immediate = false, dt = 1 / 60) {
+  const airH = Math.max(0, charPos.y - smoothGroundY);
+  const rawLook = new THREE.Vector3(charPos.x, smoothGroundY + 1.48 + airH * 0.45, charPos.z);
   const fwd = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(camPitch, camYaw, 0, "YXZ"));
-  const desiredPos = lookTarget.clone().addScaledVector(fwd, -camDist);
-  const groundAtCam = getGroundHeight(desiredPos.x, desiredPos.y, desiredPos.z) + 0.35;
-  if (desiredPos.y < groundAtCam) desiredPos.y = groundAtCam;
+
+  let targetDist = camDist;
   if (voxelGrid) {
-    const camVec = desiredPos.clone().sub(lookTarget);
-    const camLen = camVec.length();
-    if (camLen > 0.2) {
-      const hit = voxelGrid.raycastWorld(lookTarget, camVec.divideScalar(camLen), camLen);
-      if (hit && hit.dist < camLen - 0.1) {
-        const pull = Math.max(0.85, hit.dist - 0.25);
-        desiredPos.copy(lookTarget).addScaledVector(camVec, pull);
+    const backDir = fwd.clone().negate();
+    const hit = voxelGrid.raycastWorld(rawLook, backDir, camDist);
+    if (hit && hit.dist < camDist - 0.15) {
+      const checkPt = rawLook.clone().addScaledVector(backDir, hit.dist + 0.15);
+      if (voxelGrid.isSolidWorld(checkPt.x, checkPt.y, checkPt.z)) {
+        targetDist = Math.max(0.85, hit.dist - 0.25);
       }
     }
   }
+
+  if (immediate) {
+    smoothLookTarget.copy(rawLook);
+    smoothCamDist = targetDist;
+  } else {
+    const kXZ = 1 - Math.exp(-18 * dt);
+    const kY = 1 - Math.exp(-6 * dt);
+    smoothLookTarget.x += (rawLook.x - smoothLookTarget.x) * kXZ;
+    smoothLookTarget.z += (rawLook.z - smoothLookTarget.z) * kXZ;
+    smoothLookTarget.y += (rawLook.y - smoothLookTarget.y) * kY;
+    const kDist = 1 - Math.exp(-(targetDist < smoothCamDist ? 14 : 4.5) * dt);
+    smoothCamDist += (targetDist - smoothCamDist) * kDist;
+  }
+
+  const desiredPos = smoothLookTarget.clone().addScaledVector(fwd, -smoothCamDist);
+  const groundAtCam = sampleGroundY(desiredPos.x, desiredPos.z) + 0.35;
+  if (desiredPos.y < groundAtCam) desiredPos.y = groundAtCam;
   if (immediate) {
     camera.position.copy(desiredPos);
   } else {
-    camera.position.lerp(desiredPos, 0.25);
+    camera.position.lerp(desiredPos, 1 - Math.exp(-14 * dt));
   }
-  camera.lookAt(lookTarget);
-  orbit.target.copy(lookTarget);
+  camera.lookAt(smoothLookTarget);
+  orbit.target.copy(smoothLookTarget);
 }
 
 function syncAvatarMesh() {
-  const groundY = getGroundHeight(charPos.x, charPos.y, charPos.z);
   avatarRoot.position.copy(charPos);
   avatarRoot.rotation.y = charYaw;
-  const airH = Math.max(0, charPos.y - groundY);
-  shadowMesh.position.set(charPos.x, groundY + 0.02, charPos.z);
+  const airH = Math.max(0, charPos.y - smoothGroundY);
+  shadowMesh.position.set(charPos.x, smoothGroundY + 0.02, charPos.z);
   shadowMesh.scale.setScalar(Math.max(0.45, 1 - airH * 0.35));
   shadowMesh.material.opacity = Math.max(0.25, 0.85 - airH * 0.4);
 }
@@ -1028,7 +1070,8 @@ function setNavMode(m) {
   } else if (m === "third") {
     charVelY = 0;
     isGrounded = true;
-    charPos.y = sampleGroundY(charPos.x, charPos.z);
+    charPos.y = getSmoothGroundY(charPos.x, charPos.y, charPos.z);
+    smoothGroundY = charPos.y;
     syncAvatarMesh();
     updateThirdPersonCamera(true);
   }
@@ -1063,7 +1106,8 @@ function applyPreset(name) {
     };
   } else {
     anim = null;
-    charPos.set(p.charPos[0], sampleGroundY(p.charPos[0], p.charPos[2]), p.charPos[2]);
+    charPos.set(p.charPos[0], getSmoothGroundY(p.charPos[0], p.charPos[1], p.charPos[2]), p.charPos[2]);
+    smoothGroundY = charPos.y;
     charYaw = p.charYaw;
     camYaw = p.camYaw;
     camPitch = p.camPitch;
@@ -1082,6 +1126,7 @@ function applyPreset(name) {
 }
 
 charPos.y = sampleGroundY(charPos.x, charPos.z);
+smoothGroundY = charPos.y;
 syncAvatarMesh();
 updateThirdPersonCamera(true);
 
@@ -1619,7 +1664,8 @@ fetch(URLS.heightmap)
   .then((r) => r.json())
   .then((data) => {
     heightmap = data;
-    charPos.y = getGroundHeight(charPos.x, charPos.y, charPos.z);
+    charPos.y = getSmoothGroundY(charPos.x, charPos.y, charPos.z);
+    smoothGroundY = charPos.y;
     syncAvatarMesh();
     if (navMode === "third") updateThirdPersonCamera(true);
   })
@@ -1631,7 +1677,8 @@ Promise.all([
 ])
   .then(([meta, buf]) => {
     voxelGrid = new VoxelGrid(meta, buf);
-    charPos.y = getGroundHeight(charPos.x, charPos.y, charPos.z);
+    charPos.y = getSmoothGroundY(charPos.x, charPos.y, charPos.z);
+    smoothGroundY = charPos.y;
     syncAvatarMesh();
     if (navMode === "third") updateThirdPersonCamera(true);
   })
@@ -1884,20 +1931,21 @@ function animate(now) {
       charYaw += shortestAngleDiff(charYaw, targetYaw) * Math.min(1, dt * 12);
     }
 
-    const groundY = getGroundHeight(charPos.x, charPos.y, charPos.z);
+    const targetGroundY = getSmoothGroundY(charPos.x, charPos.y, charPos.z);
+    smoothGroundY += (targetGroundY - smoothGroundY) * (1 - Math.exp(-10 * dt));
     if (!isGrounded) {
       charVelY -= 16.5 * dt;
       if (charVelY > 0 && voxelGrid?.hasCeiling(charPos.x, charPos.y + 1.72, charPos.z)) {
         charVelY = 0;
       }
       charPos.y += charVelY * dt;
-      if (charPos.y <= groundY) {
-        charPos.y = groundY;
+      if (charPos.y <= targetGroundY) {
+        charPos.y = targetGroundY;
         charVelY = 0;
         isGrounded = true;
       }
     } else {
-      charPos.y = groundY;
+      charPos.y += (smoothGroundY - charPos.y) * (1 - Math.exp(-12 * dt));
     }
 
     const nextAnim = !isGrounded ? "jump" : moving ? (isSprint ? "run" : "walk") : "idle";
@@ -1905,7 +1953,7 @@ function animate(now) {
     if (avatarMixer) avatarMixer.update(dt);
 
     syncAvatarMesh();
-    updateThirdPersonCamera(false);
+    updateThirdPersonCamera(false, dt);
   } else if (navMode === "first") {
     const speed = (keys.has("ShiftLeft") || keys.has("ShiftRight") ? 8.5 : 3.6) * dt;
     tmpFwd.set(0, 0, -1).applyAxisAngle(yAxis, camYaw);
@@ -1932,11 +1980,12 @@ function animate(now) {
         camera.position.z = nz;
       }
       if (!vert) {
-        const gY = getGroundHeight(camera.position.x, baseFootY, camera.position.z);
+        const gY = getSmoothGroundY(camera.position.x, baseFootY, camera.position.z);
         const targetY = gY + 1.65;
-        camera.position.y += (targetY - camera.position.y) * Math.min(1, dt * 10);
+        camera.position.y += (targetY - camera.position.y) * (1 - Math.exp(-8 * dt));
       }
-      charPos.set(camera.position.x, getGroundHeight(camera.position.x, camera.position.y - 1.65, camera.position.z), camera.position.z);
+      charPos.set(camera.position.x, getSmoothGroundY(camera.position.x, camera.position.y - 1.65, camera.position.z), camera.position.z);
+      smoothGroundY = charPos.y;
     }
   } else {
     orbit.update();
