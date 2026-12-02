@@ -580,7 +580,7 @@ const URLS = {
   voxelBin: `${HF_BASE}/collision.voxel.bin?v=5`,
   cloudManifest: `${HF_BASE}/cloud_tiles/manifest.json?v=3`,
   cloudBase: `${HF_BASE}/cloud_tiles`,
-  avatar: `${HF_BASE}/avatar/surveyor.glb?v=6`,
+  avatar: `${HF_BASE}/avatar/surveyor.glb?v=7`,
 };
 
 const stage = document.getElementById("stage");
@@ -877,7 +877,7 @@ function fadeToAction(name, dur = 0.18) {
   activeAvatarAction = next;
   activeAnimName = name;
   if (prev && prev !== next) prev.fadeOut(dur);
-  next.reset().setEffectiveTimeScale(name === "jump" ? 1.35 : 1).setEffectiveWeight(1).fadeIn(dur).play();
+  next.reset().setEffectiveTimeScale(name === "jump" ? 1.15 : 1).setEffectiveWeight(1).fadeIn(dur).play();
 }
 
 function loadRealisticAvatar(loader) {
@@ -903,7 +903,7 @@ function loadRealisticAvatar(loader) {
             if (name === "jump") {
               action.setLoop(THREE.LoopOnce, 1);
               action.clampWhenFinished = true;
-              action.timeScale = 1.35;
+              action.timeScale = 1.15;
             }
             avatarActions[name] = action;
           }
