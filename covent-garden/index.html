@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Covent Garden 3D Comparison — Point Cloud vs 3DGS vs Textured Mesh | LidarCamera360</title>
-<meta name="description" content="Interactive 3D comparison of Covent Garden, London: Dense Point Cloud (LidarCamera360), 3D Gaussian Splatting (Spirula Studio), and 8K Textured Mesh (OpenMVS) with 3rd-person walkthrough.">
+<meta name="description" content="Interactive 3D comparison of Covent Garden, London: Dense Point Cloud (OpenMVS), 3D Gaussian Splatting (Spirula Studio), and 8K Textured Mesh (OpenMVS) with 3rd-person walkthrough.">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Covent Garden 3D: Point Cloud vs 3DGS vs Textured Mesh">
 <meta property="og:description" content="Walk around Covent Garden in 3rd-person or drag the split-screen slider comparing Dense Point Cloud, 3DGS, and 8K Textured Mesh.">
@@ -435,7 +435,7 @@
       <div class="brand-sub">
         Dataset: <a href="../" target="_blank" rel="noopener">LidarCamera360</a> ·
         SfM &amp; 3DGS: <a href="https://github.com/harry7557558/spirula-studio" target="_blank" rel="noopener">Spirula Studio</a> ·
-        Textured Mesh: <a href="https://github.com/cdcseacave/openMVS" target="_blank" rel="noopener">OpenMVS</a> ·
+        Dense Cloud &amp; Mesh: <a href="https://github.com/cdcseacave/openMVS" target="_blank" rel="noopener">OpenMVS</a> ·
         <a href="https://explore.arrival.space/space/58434958" target="_blank" rel="noopener">Arrival.Space</a> ·
         <a href="https://huggingface.co/datasets/EvertonBraz/covent-garden-3d/tree/main" target="_blank" rel="noopener">Download (HF)</a> ·
         Capture: Adrian Tsang
@@ -469,7 +469,7 @@
   <select id="sel-left">
     <option value="splat" selected>3D Gaussian Splat (Spirula)</option>
     <option value="mesh">Textured Mesh (OpenMVS 8K)</option>
-    <option value="cloud">Dense Point Cloud (LidarCamera360)</option>
+    <option value="cloud">Dense Point Cloud (OpenMVS)</option>
   </select>
 </div>
 
@@ -478,7 +478,7 @@
   <select id="sel-right">
     <option value="splat">3D Gaussian Splat (Spirula)</option>
     <option value="mesh" selected>Textured Mesh (OpenMVS 8K)</option>
-    <option value="cloud">Dense Point Cloud (LidarCamera360)</option>
+    <option value="cloud">Dense Point Cloud (OpenMVS)</option>
   </select>
 </div>
 
@@ -493,7 +493,7 @@
     <span class="chk-meta" id="meta-mesh">Loading…</span>
   </label>
   <label class="chk-row">
-    <span><input type="checkbox" id="chk-cloud"> Dense Cloud (LC360)</span>
+    <span><input type="checkbox" id="chk-cloud"> Dense Cloud (OpenMVS)</span>
     <span class="chk-meta" id="meta-cloud">Loading…</span>
   </label>
 </aside>
@@ -1520,8 +1520,9 @@ qualUltraBtn.addEventListener("click", () => {
   updateBanner();
 });
 
-// Apply optional URL parameters (?preset=overview&left=splat&right=cloud&q=fast)
+// Apply optional URL parameters (?preset=overview&left=splat&right=cloud&q=fast&clean=1&avatar=0)
 const qp = new URLSearchParams(window.location.search);
+let showAvatarOverride = qp.get("avatar") !== "0";
 if (qp.get("left") && ["splat", "mesh", "cloud"].includes(qp.get("left"))) {
   leftLayer = qp.get("left");
   selLeft.value = leftLayer;
@@ -1547,6 +1548,78 @@ if (initPreset && PRESETS[initPreset]) {
     applyPreset(initPreset);
   }
 }
+
+function setCleanMode(on) {
+  document.querySelectorAll(".hud, #divider, #walk-hint").forEach((el) => {
+    el.style.display = on ? "none" : "";
+  });
+  if (!on) setViewMode(viewMode);
+}
+if (qp.get("clean") === "1") setCleanMode(true);
+
+window.__viewerApi = {
+  applyPreset(name, instant = true) {
+    const p = PRESETS[name];
+    if (!p) return;
+    if (p.mode === "orbit" && instant) {
+      setNavMode("orbit");
+      anim = null;
+      camera.position.set(...p.pos);
+      camera.lookAt(...p.target);
+      orbit.target.set(...p.target);
+      orbit.update();
+    } else {
+      applyPreset(name);
+    }
+  },
+  setCompareLayers(left, right, ratio = 0.5) {
+    if (left) { leftLayer = left; selLeft.value = left; }
+    if (right) { rightLayer = right; selRight.value = right; }
+    setSplit(ratio);
+    setViewMode("compare");
+  },
+  setClean(on) { setCleanMode(Boolean(on)); },
+  setShowAvatar(on) { showAvatarOverride = Boolean(on); },
+  closeHint() { document.getElementById("walk-hint").classList.add("hidden"); },
+  setMeasureMode(on) { setMeasureMode(Boolean(on)); },
+  clickMeasureScreen(x, y) { handleMeasureClick(x, y); },
+  addMeasurePoints(ax, ay, az, bx, by, bz) {
+    const a = new THREE.Vector3(ax, ay, az);
+    const b = new THREE.Vector3(bx, by, bz);
+    const d = a.distanceTo(b);
+    const dy = b.y - a.y;
+    const grp = new THREE.Group();
+    const pA = new THREE.Mesh(pinGeom, pinMat); pA.position.copy(a);
+    const pB = new THREE.Mesh(pinGeom, pinMat); pB.position.copy(b);
+    const lineGeom = new THREE.BufferGeometry().setFromPoints([a, b]);
+    const line = new THREE.Line(lineGeom, lineMat);
+    line.frustumCulled = false;
+    grp.add(pA, pB, line);
+    rulerGroup.add(grp);
+    const pill = document.createElement("div");
+    pill.className = "measure-pill";
+    pill.innerHTML = `${d.toFixed(2)} m <small>ΔY ${dy >= 0 ? "+" : ""}${dy.toFixed(2)}</small>`;
+    measureLabelsEl.appendChild(pill);
+    const idx = rulerSegments.length + 1;
+    const row = document.createElement("div");
+    row.className = "measure-row";
+    row.innerHTML = `<strong>#${idx} · ${d.toFixed(2)} m</strong><span>ΔY ${dy >= 0 ? "+" : ""}${dy.toFixed(2)} m</span>`;
+    measureListEl.appendChild(row);
+    rulerSegments.push({ a, b, mid: a.clone().add(b).multiplyScalar(0.5), group: grp, lineGeom, pill });
+    updateMeasurePanelVis();
+  },
+  isHdReady() {
+    return {
+      meshLod0: ready.mesh,
+      splatLod0: ready.splat,
+      meshHd: Boolean(meshHdObj),
+      voxel: Boolean(voxelGrid),
+      cloudLoaded: cloudTilesLoaded,
+      cloudTotal: cloudTilesTotal,
+      avatarLoaded: Boolean(avatarMixer),
+    };
+  },
+};
 
 async function fetchWithProgress(url, onProgress) {
   const resp = await fetch(url);
@@ -2078,7 +2151,7 @@ function animate(now) {
   }
 
   // Transparent 3rd-person character + 3D Ruler overlay spanning across both sides of the split
-  const showAvatar = navMode === "third";
+  const showAvatar = navMode === "third" && showAvatarOverride;
   avatarRoot.visible = showAvatar;
   shadowMesh.visible = showAvatar;
   if (showAvatar || measureMode || rulerSegments.length > 0) {
