@@ -67,6 +67,12 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   interactive 2D map selector in Studio/Colorize to speed up colorization, 3DGS export, and dense photogrammetry/meshing.
 - **Optional GLB compression (`optimize-glb`, `--optimize-glb`):** compresses textured `.glb` meshes using WebP textures
   and Draco geometry when `DracoPy` is installed, with non-fatal fallback to uncompressed GLB.
+- **Timelapse dataset trimming (`--trim-time-base`):** choose between real-time LiDAR seconds (`lidar`) or video
+  playback seconds (`video-playback`, player timelines) in CLI and Studio, with automatic timelapse detection and
+  frame-accurate `.insv` + `.bag` synchronized slicing.
+- **Timelapse dataset trimming (`--trim-time-base`):** choose between real-time LiDAR seconds (`lidar`) or video
+  playback seconds (`video-playback`, player timelines) in CLI and Studio, with automatic timelapse detection and
+  frame-accurate `.insv` + `.bag` synchronized slicing.
 
 ---
 
