@@ -469,9 +469,9 @@ class AddSourceDialog(QDialog):
     def _browse_insv(self):
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            tr("Select Auxiliary Insta360 INSV File"),
+            tr("Select Auxiliary 360° Video (.insv)"),
             "",
-            "Insta360 videos (*.insv);;All files (*.*)",
+            tr("360° videos (*.insv);;All files (*.*)"),
         )
         if file_path:
             self._set_source(file_path)

@@ -231,11 +231,11 @@ class GeoreferenceView(QWidget):
         inputs_title = SubtitleLabel(tr("Input Data"))
         form.addWidget(inputs_title, 0, 0, 1, 3)
 
-        self.insv_label = BodyLabel(tr("INSV video:"))
+        self.insv_label = BodyLabel(tr("360° video:"))
         self.insv_input = LineEdit()
-        self.insv_input.setPlaceholderText(tr("Select an Insta360 .insv file..."))
+        self.insv_input.setPlaceholderText(tr("Select a 360° video file (.insv or .mp4)..."))
         self.insv_browse = PushButton(tr("Browse"), icon=FluentIcon.FOLDER)
-        self.insv_browse.clicked.connect(lambda: self._browse_file(self.insv_input, tr("Select INSV Video"), "Insta360 Video (*.insv *.mp4)"))
+        self.insv_browse.clicked.connect(lambda: self._browse_file(self.insv_input, tr("Select 360° Video"), tr("360° Video (*.insv *.mp4)")))
 
         self.cloud_label = BodyLabel(tr("Point Cloud (optional):"))
         self.cloud_input = LineEdit()
@@ -690,7 +690,7 @@ class GeoreferenceView(QWidget):
             return
         insv = self.insv_input.text().strip()
         if not insv or not Path(insv).is_file():
-            InfoBar.error(title=tr("Missing INSV video"), content=tr("Please select an existing Insta360 .INSV video file."), parent=self)
+            InfoBar.error(title=tr("Missing 360° video"), content=tr("Please select an existing 360° video file (.insv or .mp4)."), parent=self)
             return
 
         output = self.output_input.text().strip()

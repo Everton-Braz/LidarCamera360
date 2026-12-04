@@ -164,23 +164,23 @@ class UnifiedWorkflowView(QWidget):
         inputs_layout.addLayout(image_bag_row)
         inputs_layout.addWidget(self.bag_camera_info_label)
 
-        # Row 2: INSV Video
+        # Row 2: 360 Video
         insv_row = QHBoxLayout()
-        self.insv_label = BodyLabel(tr("Insta360 Video (.insv):"))
+        self.insv_label = BodyLabel(tr("360° Video (.insv / .mp4):"))
         self.insv_label.setFixedWidth(170)
         self.insv_input = LineEdit()
-        self.insv_input.setPlaceholderText(tr("Select Insta360 X4 / X6 video (.insv or .mp4)..."))
+        self.insv_input.setPlaceholderText(tr("Select 360° video (.insv or .mp4)..."))
         self.btn_browse_insv = PushButton(tr("Browse"), icon=FluentIcon.VIDEO)
         insv_row.addWidget(self.insv_label)
         insv_row.addWidget(self.insv_input)
         insv_row.addWidget(self.btn_browse_insv)
         inputs_layout.addLayout(insv_row)
 
-        # Row 2.1: Dual INSV option (Insta360 ONE RS 360)
+        # Row 2.1: Dual-file 360 camera option
         dual_insv_opt_row = QHBoxLayout()
         dual_insv_spacer = BodyLabel("")
         dual_insv_spacer.setFixedWidth(170)
-        self.dual_insv_chk = CheckBox(tr("Allow select two INSV files (Insta360 ONE RS 360)"))
+        self.dual_insv_chk = CheckBox(tr("Allow two separate lens files (dual-file 360° camera)"))
         self.dual_insv_chk.setChecked(False)
         self.dual_insv_chk.setToolTip(tr("Enable support for dual-file 360 cameras where front and rear lenses are saved in separate .insv files."))
         dual_insv_opt_row.addWidget(dual_insv_spacer)
@@ -386,10 +386,10 @@ class UnifiedWorkflowView(QWidget):
         self.trim_timebase_label = CaptionLabel(tr("Time reference:"))
         self.trim_timebase_combo = ComboBox()
         self.trim_timebase_combo.addItem(tr("LiDAR / Real time (s)"), userData="lidar")
-        self.trim_timebase_combo.addItem(tr("Video playback (Insta360 Studio)"), userData="video_playback")
+        self.trim_timebase_combo.addItem(tr("Video playback (player timeline)"), userData="video_playback")
         self.trim_timebase_combo.setMinimumWidth(220)
         self.trim_timebase_combo.setEnabled(False)
-        self.trim_timebase_combo.setToolTip(tr("Choose whether Start/Keep until values are real-world LiDAR seconds or player timeline seconds (e.g. Insta360 Studio for timelapses)."))
+        self.trim_timebase_combo.setToolTip(tr("Choose whether Start/Keep until values are real-world LiDAR seconds or video player timeline seconds (useful for timelapses)."))
         trim_row.addWidget(self.trim_timebase_label)
         trim_row.addWidget(self.trim_timebase_combo)
 
@@ -1011,7 +1011,7 @@ class UnifiedWorkflowView(QWidget):
             play_dur = float(info["playback_duration_sec"])
             cap_fps = float(info["capture_fps"])
             speedup = float(info["speedup"])
-            base = tr("Timelapse detected ({cap_fps:.2g} fps): {play_dur} playback in Insta360 Studio = {cap_dur} real time ({speedup:.1f}×).").format(
+            base = tr("Timelapse detected ({cap_fps:.2g} fps): {play_dur} video playback = {cap_dur} real time ({speedup:.1f}×).").format(
                 cap_fps=cap_fps,
                 play_dur=self._format_mmss(play_dur),
                 cap_dur=f"{cap_dur:.1f}s ({self._format_mmss(cap_dur)})",
@@ -1050,7 +1050,7 @@ class UnifiedWorkflowView(QWidget):
                         frames = int(np.searchsorted(times, eff_end_real, side="right") - np.searchsorted(times, start_v, side="left"))
                     else:
                         frames = max(0, int(round((eff_end_real - start_v) * cap_fps)) + 1)
-                    conv = tr("Real time {s:.1f}s–{e:.1f}s → ~{play_s_mmss}–{play_e_mmss} in Insta360 Studio (~{frames} frames).").format(
+                    conv = tr("Real time {s:.1f}s–{e:.1f}s → ~{play_s_mmss}–{play_e_mmss} video playback (~{frames} frames).").format(
                         s=start_v,
                         e=eff_end_real,
                         play_s_mmss=self._format_mmss(play_s),
@@ -1417,7 +1417,7 @@ class UnifiedWorkflowView(QWidget):
 
     def _browse_insv(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select Insta360 Video (.insv)", "", "Insta360 Video (*.insv *.mp4);;All files (*.*)"
+            self, tr("Select 360° Video (.insv / .mp4)"), "", tr("360° Video (*.insv *.mp4);;All files (*.*)")
         )
         if path:
             self.insv_input.setText(path)
@@ -1425,7 +1425,7 @@ class UnifiedWorkflowView(QWidget):
     def _browse_secondary_insv(self):
         path, _ = QFileDialog.getOpenFileName(
             self, tr("Select Secondary 360 Video (Rear Lens)"), "",
-            "Insta360 Video (*.insv *.mp4);;All files (*.*)"
+            tr("360° Video (*.insv *.mp4);;All files (*.*)")
         )
         if path:
             self.secondary_insv_input.setText(path)
@@ -2403,8 +2403,8 @@ class UnifiedWorkflowView(QWidget):
         self.image_bag_label.setText(tr("Front Camera Bag (.bag):"))
         self.image_bag_input.setPlaceholderText(tr("Optional IMAGE_*.bag for front camera & VIO..."))
         self.btn_browse_image_bag.setText(tr("Browse"))
-        self.insv_label.setText(tr("Insta360 Video (.insv):"))
-        self.insv_input.setPlaceholderText(tr("Select Insta360 X4 / X6 video (.insv or .mp4)..."))
+        self.insv_label.setText(tr("360° Video (.insv / .mp4):"))
+        self.insv_input.setPlaceholderText(tr("Select 360° video (.insv or .mp4)..."))
         self.btn_browse_insv.setText(tr("Browse"))
         self.aux_label.setText(tr("Auxiliary Camera:"))
         self.aux_input.setPlaceholderText(tr("No auxiliary cameras configured."))
@@ -2432,8 +2432,8 @@ class UnifiedWorkflowView(QWidget):
         self.trim_end_label.setText(tr("Keep until (s, 0 = end):"))
         self.trim_timebase_label.setText(tr("Time reference:"))
         self.trim_timebase_combo.setItemText(0, tr("LiDAR / Real time (s)"))
-        self.trim_timebase_combo.setItemText(1, tr("Video playback (Insta360 Studio)"))
-        self.trim_timebase_combo.setToolTip(tr("Choose whether Start/Keep until values are real-world LiDAR seconds or player timeline seconds (e.g. Insta360 Studio for timelapses)."))
+        self.trim_timebase_combo.setItemText(1, tr("Video playback (player timeline)"))
+        self.trim_timebase_combo.setToolTip(tr("Choose whether Start/Keep until values are real-world LiDAR seconds or video player timeline seconds (useful for timelapses)."))
         self.btn_export_trim.setText(tr("Save Trimmed..."))
         self.btn_chunk_dataset.setText(tr("Divide in Chunks..."))
         self._update_trim_preview()

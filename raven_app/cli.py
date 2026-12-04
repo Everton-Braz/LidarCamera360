@@ -386,7 +386,7 @@ def parse(argv=None):
     wf.add_argument('--trim-end-at', type=float, default=0.0, help='Keep the dataset only until this time (s from the start); overrides --trim-end')
     wf.add_argument('--trim-end', type=float, default=0.0, help='Seconds to trim from end of dataset')
     wf.add_argument('--trim-time-base', choices=('lidar', 'video-playback'), default='lidar',
-                    help='Whether --trim-start/--trim-end-at/--trim-end are in LiDAR real seconds or video playback seconds (e.g. Insta360 Studio)')
+                    help='Whether --trim-start/--trim-end-at/--trim-end are in LiDAR real seconds or video playback seconds (useful for timelapses)')
     wf.add_argument('--image-bag',dest='image_bag_path',type=Path,default=None,help='Optional path to IMAGE_*.bag for camera frame extraction')
     wf.add_argument('--use-image-bag',action='store_true',default=False,help='Extract and include camera images from the ROS bag in colorization and 3DGS')
     wf.add_argument('--run-spirula',action='store_true',default=False,help='Run Spirula SfM if not already built')
@@ -547,7 +547,7 @@ def parse(argv=None):
     chunk.add_argument('--dt', dest='dt_sync', type=float, default=None, help='Manual time sync offset (seconds; auto-computed if omitted)')
     for cut_parser in (trim, chunk):
         cut_parser.add_argument('--trim-time-base', choices=('lidar', 'video-playback'), default='lidar',
-                                help='Whether trim bounds are in LiDAR real seconds or video playback seconds (e.g. Insta360 Studio)')
+                                help='Whether trim bounds are in LiDAR real seconds or video playback seconds (useful for timelapses)')
         cut_parser.add_argument('--secondary-insv', type=Path, default=None,
                                 help='Rear-lens file of a dual-file camera (ONE RS / ONE R); a _10_ sibling of a _00_ file is found automatically')
         cut_parser.add_argument('--third-camera', type=Path, default=None,
