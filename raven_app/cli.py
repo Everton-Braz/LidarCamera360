@@ -454,7 +454,7 @@ def parse(argv=None):
     dense.add_argument('--coverage-every-n', type=positive_int, default=2)
     dense.add_argument('--coverage-percent', type=percentage_pos_100, default=50.0)
     sel = sub.add_parser('select-cameras',
-                         help='Select an optimal post-SfM image subset by coverage, overlap, stride, random %, or 3D cropbox')
+                         help='Select an optimal post-SfM image subset by coverage, overlap, stride, random %%, or 3D cropbox')
     sel.add_argument('--dataset', type=Path, required=True,
                      help='Run output folder, colmap_3dgs folder, or .lc360 project folder')
     sel.add_argument('--mode', choices=('auto', 'distinct', 'every_n', 'random', 'cropbox'), default='auto')
