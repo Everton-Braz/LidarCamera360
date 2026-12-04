@@ -87,6 +87,7 @@ def main():
         '--collect-all', 'jsonschema',
         '--collect-all', 'tifffile',
         '--hidden-import', 'onnx',
+        '--hidden-import', 'DracoPy',
         '--add-data', f'{ROOT / "FAST-LIVO2/config"};FAST-LIVO2/config',
         '--add-data', f'{ROOT / "calibracao_rigida_raven_insta360.json"};.',
         '--add-data', f'{ROOT / "raven_app/schema"};raven_app/schema',

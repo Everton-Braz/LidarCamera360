@@ -260,7 +260,7 @@ def _write_colmap_points3d_bin(bin_path: Path, xyz: np.ndarray, rgb: np.ndarray)
 
 def colmap_from_poses(project_dir, out_dir, *, poses_path: Path | None = None,
                       images_dir: Path | None = None, masks_dir: Path | None = None,
-                      write_binary: bool = True, log=print) -> Path:
+                      write_binary: bool = True, include_images=None, log=print) -> Path:
     """Reconstruct a complete COLMAP 3DGS dataset directly from a `.lc360` project's poses + assets.
 
     Writes `sparse/0/cameras.txt`, `sparse/0/images.txt`, `sparse/0/points3D.txt`, `sparse/0/points3D.ply`,
@@ -341,9 +341,15 @@ def colmap_from_poses(project_dir, out_dir, *, poses_path: Path | None = None,
             '#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME',
             '#   POINTS2D[] as (X, Y, POINT3D_ID)',
         ]
+        allowed_set = (
+            {str(n).replace('\\', '/').lstrip('./') for n in include_images}
+            if include_images is not None else None
+        )
         image_id = 1
         for entry in poses_doc.get('images', []):
-            name = str(entry['image'])
+            name = str(entry['image']).replace('\\', '/')
+            if allowed_set is not None and name not in allowed_set:
+                continue
             cam_name = str(entry['cam'])
             if cam_name not in cam_ids:
                 raise ValueError(f'camera {cam_name!r} for image {name!r} is missing from intrinsics')
@@ -802,7 +808,7 @@ def cleanup_workspace(project_dir, *, remove_caches=True, remove_superseded_slam
     }
 
 
-def export_from_project(project_dir, formats, dest=None, log=print) -> dict:
+def export_from_project(project_dir, formats, dest=None, *, include_images=None, log=print) -> dict:
     """Write extra formats from the project into `dest` (default: project/exports). Returns {format: [files]}."""
     root = Path(project_dir)
     dest = Path(dest) if dest else root / 'exports'
@@ -855,7 +861,8 @@ def export_from_project(project_dir, formats, dest=None, log=print) -> dict:
         if images_src is None and (root / 'images').is_dir():
             images_src = root / 'images'
         if poses_path is not None and poses_path.is_file() and images_src is not None and images_src.is_dir():
-            colmap_from_poses(root, out_colmap, poses_path=poses_path, images_dir=images_src, log=log)
+            colmap_from_poses(root, out_colmap, poses_path=poses_path, images_dir=images_src,
+                              include_images=include_images, log=log)
         else:
             calib = _manifest_asset(root, 'calibration')
             if calib is None or not calib.is_file():
@@ -879,7 +886,8 @@ def export_from_project(project_dir, formats, dest=None, log=print) -> dict:
                     third_cfgs = load_third_camera_configs(root / aux_name)
                     break
             export_colmap_3dgs(root, calib, dt_sync=dt_sync, masks_dir=masks_dir,
-                               third_camera=third_cfgs, export_path=out_colmap)
+                               third_camera=third_cfgs, export_path=out_colmap,
+                               include_images=include_images)
         made['colmap'] = [str(out_colmap)]
         log(f'[+] COLMAP 3DGS dataset exported to {out_colmap}')
     for prog in ('realityscan', 'metashape'):

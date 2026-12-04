@@ -193,8 +193,11 @@ def _image_size(dataset, camera):
     first = next(iter(sorted((Path(dataset) / 'images' / camera).glob('*.jpg'))), None)
     if first is None:
         return 0, 0
-    with Image.open(first) as image:
-        return image.size
+    try:
+        with Image.open(first) as image:
+            return image.size
+    except (OSError, ValueError):
+        return 0, 0
 
 
 def cube_rotations():

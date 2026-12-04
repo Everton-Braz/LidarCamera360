@@ -1257,7 +1257,8 @@ def export_dmap_outputs(work, colmap_dir, cameras, images, specs, *, out_dir=Non
 def densify_openmvs(colmap_dir, binary, *, out_dir=None, quality='balanced', mode='fused', use_lidar=True,
                     refine=True, run_dir=None, mesh=None, normals=None, seed_voxel_m=0.06, keep_work=False,
                     reuse_dmaps=True, export_sky_masks=False, combine_sky_into_masks=False,
-                    export_depths=False, export_normals=False, log=print):
+                    export_depths=False, export_normals=False, include_images=None,
+                    optimize_glb=False, log=print):
     """Dense photogrammetry of a 3DGS export. Never changes the export's own files. Returns the report.
 
     Fisheye cameras stay single equidistant fisheyes (OpenMVS SPHERICAL); rectilinear auxiliary cameras
@@ -1297,6 +1298,12 @@ def densify_openmvs(colmap_dir, binary, *, out_dir=None, quality='balanced', mod
 
     cameras, images = read_colmap_text(colmap_dir / 'sparse' / '0')
     images = [i for i in images if (colmap_dir / 'images' / i[0]).is_file()]
+    if include_images is not None:
+        from raven_app.camera_selector import normalize_image_name
+        allowed = {normalize_image_name(n) for n in include_images}
+        before = len(images)
+        images = [i for i in images if normalize_image_name(i[0]) in allowed]
+        log(f'[*] Image coverage filter: using {len(images)} of {before} photo(s) for OpenMVS dense reconstruction')
     if len(images) < 3:
         raise ValueError(f'{colmap_dir}: {len(images)} registered photos; dense photogrammetry needs at least 3')
     smooth = None
@@ -1461,7 +1468,8 @@ def densify_openmvs(colmap_dir, binary, *, out_dir=None, quality='balanced', mod
             report['mesh'] = openmvs_mesh.build_mesh(
                 binary, work, out, size, images, np.vstack([dense_xyz, lidar_xyz[keep]]),
                 np.vstack([dense_rgb, lidar_rgb[keep]]), stack_views(dense_views, gap_views), fmt=mesh,
-                lidar_xyz=lidar_xyz, smooth=smooth, camera_specs=specs if has_pinhole else None, log=log)
+                lidar_xyz=lidar_xyz, smooth=smooth, camera_specs=specs if has_pinhole else None,
+                optimize_glb=optimize_glb, log=log)
         except Exception as exc:
             report['mesh'] = {'error': str(exc)}
             log(f'[!] The mesh was not built: {exc}')

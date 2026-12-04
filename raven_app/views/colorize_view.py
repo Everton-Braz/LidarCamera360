@@ -27,6 +27,7 @@ class ColorizeView(QWidget):
         self.runner = runner
         self._mask_downloader = None
         self.mask_config = None
+        self._camera_selection_path = None
         self.third_camera_configs = []
         self._next_aux_camera_index = 2
         self._current_log_path = None
@@ -214,6 +215,63 @@ class ColorizeView(QWidget):
         self.chk_recalib = CheckBox(tr("Recalibrate spatial extrinsics from SfM alignment"))
         params_layout.addWidget(self.chk_spirula)
         params_layout.addWidget(self.chk_recalib)
+
+        # Image Coverage Selection (Post-SfM)
+        cov_row = QHBoxLayout()
+        cov_row.setSpacing(12)
+        self.coverage_mode_label = BodyLabel(tr("Image coverage (Post-SfM):"))
+        self.coverage_mode_label.setFixedWidth(180)
+        self.coverage_mode_combo = ComboBox()
+        self.coverage_mode_combo.setMinimumWidth(260)
+        self.coverage_mode_combo.addItem(tr("Off (use all images)"), userData="off")
+        self.coverage_mode_combo.addItem(tr("Auto — Smart Coverage (LiDAR + Overlap)"), userData="auto")
+        self.coverage_mode_combo.addItem(tr("Auto — Distinct Cameras (Overlap)"), userData="distinct")
+        self.coverage_mode_combo.addItem(tr("Auto — Every N-th image"), userData="every_n")
+        self.coverage_mode_combo.addItem(tr("Auto — Random %"), userData="random")
+        self.coverage_mode_combo.addItem(tr("Manual selection"), userData="manual")
+        self.coverage_mode_combo.currentIndexChanged.connect(self._update_coverage_controls)
+        self.btn_camera_selector = PushButton(tr("Select Images..."), icon=FluentIcon.CAMERA)
+        self.btn_camera_selector.clicked.connect(self._open_camera_selector)
+        cov_row.addWidget(self.coverage_mode_label)
+        cov_row.addWidget(self.coverage_mode_combo)
+        cov_row.addWidget(self.btn_camera_selector)
+        cov_row.addStretch()
+        params_layout.addLayout(cov_row)
+
+        cov_params_row = QHBoxLayout()
+        cov_params_row.setSpacing(12)
+        from qfluentwidgets import SpinBox
+        self.coverage_overlap_label = BodyLabel(tr("Max overlap:"))
+        self.coverage_overlap_spin = SpinBox()
+        self.coverage_overlap_spin.setRange(5, 95)
+        self.coverage_overlap_spin.setValue(65)
+        self.coverage_overlap_spin.setSuffix("%")
+        self.coverage_views_label = BodyLabel(tr("Views/point:"))
+        self.coverage_views_spin = SpinBox()
+        self.coverage_views_spin.setRange(1, 8)
+        self.coverage_views_spin.setValue(3)
+        self.coverage_every_n_label = BodyLabel(tr("Every N:"))
+        self.coverage_every_n_spin = SpinBox()
+        self.coverage_every_n_spin.setRange(1, 50)
+        self.coverage_every_n_spin.setValue(2)
+        self.coverage_percent_label = BodyLabel(tr("Keep:"))
+        self.coverage_percent_spin = SpinBox()
+        self.coverage_percent_spin.setRange(1, 100)
+        self.coverage_percent_spin.setValue(50)
+        self.coverage_percent_spin.setSuffix("%")
+        self.coverage_status_label = CaptionLabel("")
+        cov_params_row.addWidget(self.coverage_overlap_label)
+        cov_params_row.addWidget(self.coverage_overlap_spin)
+        cov_params_row.addWidget(self.coverage_views_label)
+        cov_params_row.addWidget(self.coverage_views_spin)
+        cov_params_row.addWidget(self.coverage_every_n_label)
+        cov_params_row.addWidget(self.coverage_every_n_spin)
+        cov_params_row.addWidget(self.coverage_percent_label)
+        cov_params_row.addWidget(self.coverage_percent_spin)
+        cov_params_row.addWidget(self.coverage_status_label)
+        cov_params_row.addStretch()
+        params_layout.addLayout(cov_params_row)
+        self._update_coverage_controls()
 
         # Person & Scanner Masking (Row 1: Enable & Backend)
         mask_row = QHBoxLayout()
@@ -559,6 +617,42 @@ class ColorizeView(QWidget):
             text = tr('Use NVIDIA TensorRT for person-mask inference; its optional runtime is downloaded separately. Point-cloud colorization has a separate setting.')
         self.mask_backend_combo.setToolTip(text)
 
+    def _update_coverage_controls(self, *_args):
+        mode = str(self.coverage_mode_combo.currentData() or "off")
+        show_overlap = mode in ("auto", "distinct")
+        show_views = mode == "auto"
+        show_every_n = mode == "every_n"
+        show_percent = mode == "random"
+        self.coverage_overlap_label.setVisible(show_overlap)
+        self.coverage_overlap_spin.setVisible(show_overlap)
+        self.coverage_views_label.setVisible(show_views)
+        self.coverage_views_spin.setVisible(show_views)
+        self.coverage_every_n_label.setVisible(show_every_n)
+        self.coverage_every_n_spin.setVisible(show_every_n)
+        self.coverage_percent_label.setVisible(show_percent)
+        self.coverage_percent_spin.setVisible(show_percent)
+        self.coverage_status_label.setVisible(mode == "manual" and bool(self.coverage_status_label.text()))
+
+    def _open_camera_selector(self):
+        from raven_app.camera_selection_dialog import CameraSelectionDialog
+        ds = self.ds_input.text().strip()
+        dlg = CameraSelectionDialog(ds if ds and Path(ds).is_dir() else None, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            sel_path = dlg.selection_path()
+            if sel_path is not None:
+                self._camera_selection_path = str(sel_path)
+            summary = dlg.selection_summary()
+            idx_manual = self.coverage_mode_combo.findData("manual")
+            if idx_manual >= 0:
+                self.coverage_mode_combo.setCurrentIndex(idx_manual)
+            self.coverage_status_label.setText(
+                tr("Manual selection: {sel} / {total} images").format(
+                    sel=summary.get("selected_count", 0),
+                    total=summary.get("total_count", 0),
+                )
+            )
+            self._update_coverage_controls()
+
     def _open_mask_settings(self):
         from raven_app.mask_settings_dialog import MaskSettingsDialog
         from raven_app.person_masks import read_mask_config
@@ -669,6 +763,18 @@ class ColorizeView(QWidget):
         if self.chk_mask_persons.isChecked():
             args.extend(['--operator-radius', str(self.operator_radius_spin.value())])
 
+        cov_mode = str(self.coverage_mode_combo.currentData() or 'off')
+        if cov_mode != 'off':
+            args.extend([
+                '--coverage-mode', cov_mode,
+                '--coverage-overlap', str(self.coverage_overlap_spin.value()),
+                '--coverage-views', str(self.coverage_views_spin.value()),
+                '--coverage-every-n', str(self.coverage_every_n_spin.value()),
+                '--coverage-percent', str(self.coverage_percent_spin.value()),
+            ])
+            if cov_mode == 'manual' and self._camera_selection_path:
+                args.extend(['--coverage-selection', self._camera_selection_path])
+
         log_path = make_run_log_path(ds, f'{Path(ds).name}_colorization')
         if self.runner.start_job(
             args, log_path=log_path,
@@ -772,6 +878,26 @@ class ColorizeView(QWidget):
         self.dt_label.setText(tr("Manual Δt (s):"))
         self.chk_spirula.setText(tr("Run Spirula SfM automatically if sparse reconstruction is missing"))
         self.chk_recalib.setText(tr("Recalibrate spatial extrinsics from SfM alignment"))
+        self.coverage_mode_label.setText(tr("Image coverage (Post-SfM):"))
+        cov_labels = (
+            "Off (use all images)",
+            "Auto — Smart Coverage (LiDAR + Overlap)",
+            "Auto — Distinct Cameras (Overlap)",
+            "Auto — Every N-th image",
+            "Auto — Random %",
+            "Manual selection",
+        )
+        cov_idx = self.coverage_mode_combo.currentIndex()
+        self.coverage_mode_combo.blockSignals(True)
+        for i, text in enumerate(cov_labels):
+            self.coverage_mode_combo.setItemText(i, tr(text))
+        self.coverage_mode_combo.setCurrentIndex(cov_idx)
+        self.coverage_mode_combo.blockSignals(False)
+        self.coverage_overlap_label.setText(tr("Max overlap:"))
+        self.coverage_views_label.setText(tr("Views/point:"))
+        self.coverage_every_n_label.setText(tr("Every N:"))
+        self.coverage_percent_label.setText(tr("Keep:"))
+        self.btn_camera_selector.setText(tr("Select Images..."))
         self.chk_mask_persons.setText(tr("Generate masks"))
         self.chk_mask_persons.setToolTip(tr("RF-DETR masks people; use Mask settings to mark your scanner or mount."))
         self.mask_backend_label.setText(tr("Mask backend:"))

@@ -63,3 +63,17 @@ def test_densify_export_makes_the_fused_cloud_the_seed_and_moves_roma_out_of_den
     again = densify_colmap_export(tmp_path, spirula_bin=None, query_voxel_m=0, log=lambda *_: None)
     assert again['added'] == report['added'], 'a rerun fuses from the LiDAR-only seed, not the fused one'
     assert len(read_ply(sparse / 'points3D.ply')[0]) == len(lidar) + report['added']
+
+
+def test_non_planar_geometry_gaps_are_filled_while_far_outliers_stay_out():
+    # Genuine 3D non-planar corner/foliage cluster with a missing patch + a distant sky floater
+    rng = np.random.default_rng(7)
+    pts = rng.uniform([-0.4, -0.4, -0.4], [0.4, 0.4, 0.4], size=(3000, 3))
+    hole_mask = (pts[:, 0] > 0.0) & (pts[:, 0] < 0.25) & (pts[:, 1] > 0.0) & (pts[:, 1] < 0.25) & (pts[:, 2] > 0.0)
+    lidar = pts[~hole_mask]
+    dense = np.vstack([pts[hole_mask], [[5.0, 5.0, 5.0]]])
+    keep, report = additive_fusion(lidar, dense, query_voxel_m=0)
+    added = dense[keep]
+    assert report['non_planar_added'] > 0
+    assert len(added) > 0
+    assert (np.linalg.norm(added, axis=1) < 2.5).all(), 'distant floater must stay excluded'

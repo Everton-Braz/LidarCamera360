@@ -831,6 +831,7 @@ def _read_colmap_cameras(path: Union[str, Path]) -> Dict[int, Dict[str, Any]]:
             params = struct.unpack(f"<{param_count}d", param_data)
             cameras[camera_id] = {
                 "model_id": model_id,
+                "model_name": _COLMAP_CAMERA_MODEL_NAMES.get(model_id, f"MODEL_{model_id}"),
                 "width": int(width),
                 "height": int(height),
                 "params": params,

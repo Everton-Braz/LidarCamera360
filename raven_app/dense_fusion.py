@@ -15,6 +15,7 @@ dataset's seed, sparse/0/points3D.*; the LiDAR-only seed is kept beside it):
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -76,47 +77,82 @@ def _voxel_thin(xyz, size):
     return np.sort(first)
 
 
-def additive_fusion(lidar_xyz, dense_xyz, *, gap_factor=1.5, min_gap_m=0.015, max_gap_m=0.30,
-                    voxel_m=0.01, spacing_k=4, query_voxel_m=0.01, plane_radius_m=0.20, plane_tol_m=0.01,
-                    plane_min_points=20):
+def additive_fusion(lidar_xyz, dense_xyz, *, gap_factor=1.05, min_gap_m=0.012, max_gap_m=0.50,
+                    voxel_m=0.01, spacing_k=4, query_voxel_m=0.01, plane_radius_m=0.45, plane_tol_m=0.025,
+                    plane_min_points=16, planarity_ratio=0.08, non_planar_max_gap_m=0.15):
     """Indices of the dense points to append to the LiDAR cloud, and a report.
 
-    A candidate must lie in a LiDAR gap AND on the LiDAR surface around it: within `plane_tol_m` of the
-    plane fitted to its LiDAR neighbours within `plane_radius_m`. Without that test a dense cloud with
-    depth errors adds a loose shell in front of the walls: on CASA 374 Home3 the RoMa additions sat a
-    median 11 cm off the local LiDAR plane and only 2 % within 1 cm. Points with no local plane are not
-    added. The LiDAR is thinned to `query_voxel_m` for the queries (its spacing there is the k-th neighbour
-    distance), which keeps a 30 M point cloud tractable without changing where it has gaps.
+    A candidate must lie in a LiDAR gap AND stay geometrically anchored to the scan:
+    - On planar LiDAR neighborhoods (walls, floors), within `plane_tol_m` of the local SVD plane
+      (blocking loose floating shells in front of walls while filling real gaps up to `max_gap_m`).
+    - On non-planar LiDAR neighborhoods (vehicles, trees, curbs), within `non_planar_max_gap_m` of
+      the nearest LiDAR points (filling curved/3D gaps without admitting sky or distant floaters).
     """
     from scipy.spatial import cKDTree
+    if len(lidar_xyz) == 0 or len(dense_xyz) == 0:
+        empty = np.zeros(0, dtype=np.int64)
+        return empty, {'dense_points': int(len(dense_xyz)), 'lidar_points': int(len(lidar_xyz)),
+                       'lidar_query_points': 0, 'within_max_gap': 0, 'in_lidar_gaps': 0,
+                       'with_local_plane': 0, 'on_lidar_surface': 0, 'planar_added': 0,
+                       'non_planar_added': 0, 'added': 0, 'plane_distance_median_m': None,
+                       'lidar_spacing_median_m': None}
+
     lidar = lidar_xyz[_voxel_thin(lidar_xyz, query_voxel_m)] if query_voxel_m else lidar_xyz
     tree = cKDTree(lidar)
-    spacing = tree.query(lidar, k=spacing_k + 1, workers=-1)[0][:, -1]
+    k_sp = min(spacing_k + 1, len(lidar))
+    spacing = tree.query(lidar, k=k_sp, workers=-1)[0][:, -1] if k_sp >= 2 else np.full(len(lidar), min_gap_m)
     gap, nearest = tree.query(dense_xyz, k=1, distance_upper_bound=max_gap_m, workers=-1)
     near = np.isfinite(gap)
     threshold = np.full(len(dense_xyz), np.inf)
     threshold[near] = np.maximum(min_gap_m, gap_factor * spacing[nearest[near]])
     in_gap = np.flatnonzero(near & (gap > threshold))
-    plane_distance = np.full(len(in_gap), np.inf)
-    for i, neighbours in enumerate(tree.query_ball_point(dense_xyz[in_gap], plane_radius_m, workers=-1)):
-        if len(neighbours) >= plane_min_points:
-            patch = lidar[neighbours]
-            centre = patch.mean(0)
-            normal = np.linalg.svd(patch - centre, full_matrices=False)[2][2]
-            plane_distance[i] = abs((dense_xyz[in_gap[i]] - centre) @ normal)
-    candidates = in_gap[plane_distance <= plane_tol_m]
-    keep = candidates[_voxel_thin(dense_xyz[candidates], voxel_m)] if len(candidates) else candidates
+
+    plane_distance = np.full(len(in_gap), np.inf, dtype=np.float64)
+    is_flat = np.zeros(len(in_gap), dtype=bool)
+    has_nb = np.zeros(len(in_gap), dtype=bool)
+    k_plane = min(int(plane_min_points), len(lidar))
+    if len(in_gap) and k_plane >= 3:
+        cand_pts = dense_xyz[in_gap]
+        d_k, idx_k = tree.query(cand_pts, k=k_plane, distance_upper_bound=plane_radius_m, workers=-1)
+        has_nb = np.isfinite(d_k).all(axis=1)
+        valid_idx = np.flatnonzero(has_nb)
+        for start in range(0, len(valid_idx), 100_000):
+            sl = valid_idx[start:start + 100_000]
+            nb = lidar[idx_k[sl]]
+            centre = nb.mean(axis=1)
+            q = nb - centre[:, None]
+            cov = np.einsum('nki,nkj->nij', q, q) / q.shape[1]
+            evals, evecs = np.linalg.eigh(cov)
+            is_flat[sl] = evals[:, 0] < planarity_ratio * np.maximum(evals[:, 1], 1e-12)
+            plane_distance[sl] = np.abs(((cand_pts[sl] - centre) * evecs[:, :, 0]).sum(axis=1))
+
+    ok_flat = is_flat & (plane_distance <= plane_tol_m)
+    ok_nonflat = has_nb & (~is_flat) & (gap[in_gap] <= non_planar_max_gap_m)
+    candidates = in_gap[ok_flat | ok_nonflat]
+    if len(candidates):
+        thin_idx = _voxel_thin(dense_xyz[candidates], voxel_m)
+        keep = candidates[thin_idx]
+        flat_kept = ok_flat[ok_flat | ok_nonflat][thin_idx]
+        planar_added = int(flat_kept.sum())
+        non_planar_added = int(len(keep) - planar_added)
+    else:
+        keep = candidates
+        planar_added = 0
+        non_planar_added = 0
     finite = np.isfinite(plane_distance)
     report = {'dense_points': int(len(dense_xyz)), 'lidar_points': int(len(lidar_xyz)),
               'lidar_query_points': int(len(lidar)), 'within_max_gap': int(near.sum()),
               'in_lidar_gaps': int(len(in_gap)), 'with_local_plane': int(finite.sum()),
-              'on_lidar_surface': int(len(candidates)), 'added': int(len(keep)),
+              'on_lidar_surface': int(len(candidates)),
+              'planar_added': planar_added, 'non_planar_added': non_planar_added,
+              'added': int(len(keep)),
               'plane_distance_median_m': float(np.median(plane_distance[finite])) if finite.any() else None,
               'lidar_spacing_median_m': float(np.median(spacing)),
               'parameters': {'gap_factor': gap_factor, 'min_gap_m': min_gap_m, 'max_gap_m': max_gap_m,
                              'voxel_m': voxel_m, 'spacing_k': spacing_k, 'query_voxel_m': query_voxel_m,
                              'plane_radius_m': plane_radius_m, 'plane_tol_m': plane_tol_m,
-                             'plane_min_points': plane_min_points}}
+                             'plane_min_points': plane_min_points, 'planarity_ratio': planarity_ratio,
+                             'non_planar_max_gap_m': non_planar_max_gap_m}}
     return keep, report
 
 
@@ -170,6 +206,22 @@ def densify_colmap_export(colmap_dir, spirula_bin, preset='balanced', log=print,
     keep, report = additive_fusion(lidar_xyz, dense_xyz, **fusion)
     write_ply(out / 'roma_additions.ply', dense_xyz[keep], dense_rgb[keep])
     write_colmap_points3d(sparse, np.vstack([lidar_xyz, dense_xyz[keep]]), np.vstack([lidar_rgb, dense_rgb[keep]]))
+    for suffix in ('.ply', '.bin', '.txt'):
+        src_p = sparse / f'points3D{suffix}'
+        dst_p = colmap_dir / 'sparse' / f'points3D{suffix}'
+        if src_p.is_file() and dst_p.exists():
+            dst_p.unlink()
+            try:
+                os.link(src_p, dst_p)
+            except OSError:
+                pass
+    root_ply = colmap_dir / 'points3D.ply'
+    if (sparse / 'points3D.ply').is_file() and root_ply.exists():
+        root_ply.unlink()
+        try:
+            os.link(sparse / 'points3D.ply', root_ply)
+        except OSError:
+            pass
     report.update(roma=str(roma), lidar_seed=str(lidar_only), fused_seed=str(sparse / 'points3D.ply'),
                   seconds=round(time.time() - t0, 1))
     (out / 'additive_fusion.json').write_text(json.dumps(report, indent=2), encoding='utf-8')

@@ -59,6 +59,14 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   NVIDIA GPU (GTX 16xx, RTX or newer) with driver 580 or newer; everything else works without one.
 - **Open in RealityScan / Metashape:** optional exports of the photos, masks, poses and LiDAR for people who own those
   programs. Opening RealityScan selects its Division lens, which RealityScan may keep as its own setting.
+- **Mixed pinhole + fisheye OpenMVS & `.lc360` v1.1:** supports mixed `SPHERICAL` (fisheye) and `PINHOLE` (auxiliary
+  rectilinear) cameras in dense matching and meshing, plus `.lc360` v1.1 project export and workspace cleanup (`export`
+  and `clean` CLI commands).
+- **Post-SfM image coverage selection (`select-cameras`, `--coverage-mode`):** keeps 100 % of frames for SfM, then
+  reduces redundant views automatically (`auto` LiDAR + overlap, `distinct`, `every_n`, `random`) or manually via the
+  interactive 2D map selector in Studio/Colorize to speed up colorization, 3DGS export, and dense photogrammetry/meshing.
+- **Optional GLB compression (`optimize-glb`, `--optimize-glb`):** compresses textured `.glb` meshes using WebP textures
+  and Draco geometry when `DracoPy` is installed, with non-fatal fallback to uncompressed GLB.
 
 ---
 

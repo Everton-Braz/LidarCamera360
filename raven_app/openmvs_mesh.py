@@ -177,7 +177,8 @@ def pack_glb(path):
 
 
 def build_mesh(binary, work, out, size, images, xyz, rgb, views, *, fmt='glb', max_faces=MAX_FACES,
-               lidar_xyz=None, smooth=None, camera_specs=None, log=print):
+               lidar_xyz=None, smooth=None, camera_specs=None, optimize_glb=False,
+               glb_texture_quality=92, glb_max_texture_size=None, log=print):
     """Mesh points that know their photos; `work` holds images/ and masks/. Returns the report.
 
     `smooth(vertices, faces)` returns the vertices to texture and a report of it; if it fails, the mesh stays as it
@@ -228,6 +229,18 @@ def build_mesh(binary, work, out, size, images, xyz, rgb, views, *, fmt='glb', m
                 shutil.move(str(path), out / path.name)
         if fmt == 'glb':
             pack_glb(out / textured.name)
+            if optimize_glb:
+                try:
+                    from raven_app.glb_optimize import optimize_glb as _optimize_glb
+                    report['glb_optimize'] = _optimize_glb(
+                        out / textured.name,
+                        texture_quality=glb_texture_quality,
+                        max_texture_size=glb_max_texture_size,
+                        log=log,
+                    )
+                except Exception as exc:
+                    report['glb_optimize'] = {'error': str(exc)}
+                    log(f'[!] GLB optimization skipped ({exc}); kept uncompressed GLB')
         report['textured_mesh'] = str(out / textured.name)
         report['seconds']['texture'] = round(time.time() - t0, 1)
     return report

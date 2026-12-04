@@ -1712,7 +1712,7 @@ def _aligned_trees(aligned, dataset_dir, masks_dir):
 
 def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=None, operator_radius=0.0,
                            photometric='off', photometric_params=None, time_window=DEFAULT_TIME_WINDOW_S,
-                           remove_dynamic=False, aligned=None, calib_json_path=None):
+                           remove_dynamic=False, aligned=None, calib_json_path=None, include_images=None):
     """Executa a coloração de alta precisão projetando as poses alinhadas do SfM.
 
     With ``time_window`` > 0 each SfM view only colours (and occludes with) points
@@ -1767,6 +1767,14 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
         if blurred:
             images = [im for im in images if im['name'].replace('\\', '/') not in blurred]
             print(f"[*] Left out {len(blurred)} motion-blurred image(s) (sharpness < half of their neighbours')")
+    if include_images is not None:
+        from raven_app.camera_selector import normalize_image_name
+        allowed_set = {normalize_image_name(n) for n in include_images}
+        before_count = len(images)
+        images = [im for im in images if normalize_image_name(im['name']) in allowed_set]
+        if not images:
+            raise ValueError("Image coverage selection left 0 SfM views for colorization")
+        print(f"[*] Image coverage selection: using {len(images)} of {before_count} view(s) for SfM colorization")
     pts_lidar, point_times, carved_points = _load_slam_points(dataset_dir, slam_pcd, time_window, remove_dynamic)
     n_pts = len(pts_lidar)
     t_slam_start, dt_align = None, al.get('dt_sync_seconds')
@@ -1933,7 +1941,8 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
             return colorize_via_spirula_sfm(dataset_dir, fps=fps, use_vulkan=False, masks_dir=masks_dir,
                                            operator_radius=operator_radius, photometric=photometric,
                                            photometric_params=photometric_params, time_window=time_window,
-                                           remove_dynamic=remove_dynamic, aligned=aligned)
+                                           remove_dynamic=remove_dynamic, aligned=aligned,
+                                           calib_json_path=calib_json_path, include_images=include_images)
     else:
         colors = np.full((n_pts, 3), 180, dtype=np.uint8)
         n_obs = np.count_nonzero(top_scores > 0, axis=1)
@@ -2018,7 +2027,7 @@ def _prepare_direct_photometric(dataset_dir, mode, params, masks_dir):
 
 def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_override=None, use_vulkan=True, masks_dir=None, operator_radius=0.0,
                             photometric='off', photometric_params=None, third_camera=None,
-                            time_window=DEFAULT_TIME_WINDOW_S, remove_dynamic=False, aligned=None):
+                            time_window=DEFAULT_TIME_WINDOW_S, remove_dynamic=False, aligned=None, include_images=None):
     """Executa a coloração direta rápida usando matriz rígida e tempo calibrado.
 
     Poses come only from the SLAM trajectory and the rigid calibration. With
@@ -2262,6 +2271,14 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
               f"({added} exact poses, {model}; rigid clock/baseline remain uncalibrated)")
 
     events.sort(key=lambda event: (event[0], event[2], event[3].name))
+    if include_images is not None:
+        from raven_app.camera_selector import normalize_image_name
+        allowed_set = {normalize_image_name(n) for n in include_images}
+        before_count = len(events)
+        events = [ev for ev in events if normalize_image_name(f"{ev[2]}/{ev[3].name}") in allowed_set]
+        if not events:
+            raise ValueError("Image coverage selection left 0 views for direct colorization")
+        print(f"[*] Image coverage selection: using {len(events)} of {before_count} view(s) for direct colorization")
     for event_index, (video_time, camera_offset, cam_name, img_path, params,
                       R_LC, t_LC, model, pose_override) in enumerate(events):
         view_time = None
@@ -2371,7 +2388,8 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
                                              masks_dir=masks_dir, operator_radius=operator_radius,
                                              photometric=photometric, photometric_params=photometric_params,
                                              third_camera=third_camera, time_window=time_window,
-                                             remove_dynamic=remove_dynamic, aligned=aligned)
+                                             remove_dynamic=remove_dynamic, aligned=aligned,
+                                             include_images=include_images)
     else:
         colors = np.full((n_pts, 3), 180, dtype=np.uint8)
         n_obs = np.count_nonzero(top_scores > 0, axis=1)

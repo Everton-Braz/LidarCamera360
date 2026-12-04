@@ -2057,7 +2057,8 @@ def _replace_dir(source, target, attempts=8, first_delay_s=0.5):
 def export_colmap_3dgs(dataset_dir: Path, calib_path: Path, fps: float = 2.0, dt_sync: float = 0.0,
                        max_points: Optional[int] = None, masks_dir: Optional[Path] = None,
                        third_camera: Optional[Any] = None, seed_percent: float = 100.0,
-                       pose_source: str = 'auto', export_path: Optional[Path] = None, aligned=None) -> Path:
+                       pose_source: str = 'auto', export_path: Optional[Path] = None, aligned=None,
+                       include_images: Optional[Any] = None, selection_report: Optional[dict] = None) -> Path:
     """Build a clean COLMAP export, preserving any prior export as a recoverable backup.
 
     `aligned` (photo_alignment.AlignedPhotos) replaces the photos, poses and lenses of a 'ba' export.
@@ -2071,7 +2072,7 @@ def export_colmap_3dgs(dataset_dir: Path, calib_path: Path, fps: float = 2.0, dt
     try:
         _build_colmap_3dgs_dataset(
             dataset_dir, calib_path, fps, dt_sync, max_points, masks_dir, third_camera,
-            seed_percent, pose_source, stage_dir, aligned,
+            seed_percent, pose_source, stage_dir, aligned, include_images, selection_report,
         )
         backup_dir = None
         if target_dir.exists():
@@ -2127,7 +2128,8 @@ def timelapse_alignment_dt(dataset_dir, alignment=None):
 
 
 def _build_colmap_3dgs_dataset(dataset_dir, calib_path, fps, dt_sync, max_points,
-                              masks_dir, third_camera, seed_percent, pose_source, out_dir, aligned=None):
+                              masks_dir, third_camera, seed_percent, pose_source, out_dir, aligned=None,
+                              include_images=None, selection_report=None):
     """Generate a complete COLMAP dataset configured for 3D Gaussian Splatting (3DGS) training.
 
     Transforms camera poses into the LiDAR metric coordinate frame and seeds the model with
@@ -2390,6 +2392,17 @@ def _build_colmap_3dgs_dataset(dataset_dir, calib_path, fps, dt_sync, max_points
         allowed_names -= blurred
         print(f"  [*] Left out {len(blurred)} motion-blurred image(s) (sharpness < half of their neighbours')")
 
+    include_set = None
+    if include_images is not None:
+        from raven_app.camera_selector import normalize_image_name
+        include_set = {normalize_image_name(n) for n in include_images}
+        before_count = len(selected_images)
+        selected_images = [(n, p) for n, p in selected_images if normalize_image_name(n) in include_set]
+        allowed_names = {n for n, _ in selected_images}
+        if not selected_images:
+            raise ValueError("Image coverage selection left 0 images for COLMAP/3DGS export")
+        print(f"  [*] Image coverage selection: exporting {len(selected_images)} of {before_count} image(s) to COLMAP/3DGS")
+
     if aligned is not None:
         if pose_source != 'ba':
             aligned = None
@@ -2540,6 +2553,9 @@ def _build_colmap_3dgs_dataset(dataset_dir, calib_path, fps, dt_sync, max_points
                         't_cw': translation_cw, 'q_cw': quaternion,
                         'C': center, 'camera_id': camera_index,
                     })
+                if include_set is not None:
+                    from raven_app.camera_selector import normalize_image_name
+                    poses = [p for p in poses if normalize_image_name(p['name']) in include_set]
                 if poses:
                     inject_third_camera_into_colmap(
                         sparse_out, camera, poses, camera_id=camera_index)
@@ -2549,6 +2565,9 @@ def _build_colmap_3dgs_dataset(dataset_dir, calib_path, fps, dt_sync, max_points
             try:
                 poses = synthesize_third_camera_poses(
                     dataset_dir, camera, fps=fps, dt_sync=sync_for_export)
+                if include_set is not None:
+                    from raven_app.camera_selector import normalize_image_name
+                    poses = [p for p in poses if normalize_image_name(p['name']) in include_set]
                 if poses:
                     inject_third_camera_into_colmap(
                         sparse_out, camera, poses, camera_id=camera_index)
@@ -2626,6 +2645,8 @@ def _build_colmap_3dgs_dataset(dataset_dir, calib_path, fps, dt_sync, max_points
                                      ('status', 'reason', 'before', 'after', 'pose_shift_cm',
                                       'pose_rotation_deg')
                                      if key in pose_adjustment}
+    if selection_report is not None:
+        report['camera_selection'] = selection_report
     (out_dir / 'colmap_export_report.json').write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
 
@@ -3235,6 +3256,7 @@ def execute_unified_workflow(
     densify_preset: str = 'balanced',
     dense_quality: str = 'balanced',
     dense_mesh: str | None = None,
+    optimize_glb: bool = False,
     keep_dense_work: bool = False,
     photo_alignment: bool = True,
     slam_profile: str = 'timelapse',
@@ -3244,8 +3266,25 @@ def execute_unified_workflow(
     time_window: float = DEFAULT_TIME_WINDOW_S,
     rig_refine: str = DEFAULT_RIG_REFINE,
     remove_dynamic: bool = False,
+    coverage_mode: str = 'off',
+    coverage_scope: str = 'all',
+    coverage_overlap: float = 65.0,
+    coverage_views: int = 3,
+    coverage_target: float = 95.0,
+    coverage_every_n: int = 2,
+    coverage_percent: float = 50.0,
+    coverage_max_images: Optional[int] = None,
+    coverage_min_distance: Optional[float] = None,
+    coverage_selection: Optional[Path] = None,
 ) -> int:
     """Run end-to-end unified workflow: Extract -> SLAM -> Sync -> SfM/Recalibrate -> Colorize -> Deliverables."""
+    from raven_app.camera_selector import COVERAGE_MODES, COVERAGE_SCOPES
+    coverage_mode = str(coverage_mode or 'off').strip().lower()
+    coverage_scope = str(coverage_scope or 'all').strip().lower()
+    if coverage_mode not in COVERAGE_MODES:
+        raise ValueError(f"coverage_mode must be one of {COVERAGE_MODES}")
+    if coverage_scope not in COVERAGE_SCOPES:
+        raise ValueError(f"coverage_scope must be one of {COVERAGE_SCOPES}")
     t_start = time.time()
     has_insv = bool(
         insv_path is not None
@@ -4184,6 +4223,75 @@ def execute_unified_workflow(
     elif method in ("sfm", "all"):
         alignment_valid = False
 
+    selected_image_names = None
+    coverage_report = None
+    if coverage_mode != 'off':
+        from raven_app.camera_selector import (
+            SELECTION_FILE,
+            load_camera_selection,
+            load_dataset_cameras,
+            save_camera_selection,
+            select_cameras,
+        )
+        if coverage_mode == 'manual':
+            sel_path = Path(coverage_selection) if coverage_selection is not None else (output_dir / SELECTION_FILE)
+            loaded_sel = load_camera_selection(sel_path)
+            selected_image_names = set(loaded_sel['selected_images'])
+            coverage_report = {
+                'mode': 'manual',
+                'scope': coverage_scope,
+                'selection_file': str(sel_path),
+                'selected_count': len(selected_image_names),
+                'total_count': int(loaded_sel.get('total_count', len(selected_image_names))),
+                'metrics': loaded_sel.get('metrics', {}),
+            }
+            print(f"[*] Image coverage selection (manual): {len(selected_image_names)} image(s) from {sel_path.name}")
+        else:
+            views, cloud_xyz, _meta = load_dataset_cameras(
+                output_dir, fps=fps, dt_sync=dt_sync, calib_path=calib,
+                third_cameras=third_cfgs, prefer_sfm=(method in ('sfm', 'all') and alignment_valid),
+            )
+            if views:
+                sel_result = select_cameras(
+                    views,
+                    mode=coverage_mode,
+                    points_xyz=cloud_xyz,
+                    overlap_threshold=coverage_overlap,
+                    views_per_point=coverage_views,
+                    target_coverage_pct=coverage_target,
+                    every_n=coverage_every_n,
+                    percentage=coverage_percent,
+                    max_images=coverage_max_images,
+                    min_distance_m=coverage_min_distance,
+                    time_window=(time_window if coverage_scope == 'all' and time_window and time_window > 0 else None),
+                )
+                sel_path = save_camera_selection(output_dir / SELECTION_FILE, sel_result)
+                selected_image_names = set(sel_result.selected_names)
+                coverage_report = {
+                    'mode': coverage_mode,
+                    'scope': coverage_scope,
+                    'selection_file': str(sel_path),
+                    'selected_count': sel_result.selected_count,
+                    'total_count': sel_result.total_count,
+                    'metrics': sel_result.metrics,
+                }
+                cov_str = (
+                    f" · {sel_result.metrics['surface_coverage_pct']:.1f}% surface coverage"
+                    if 'surface_coverage_pct' in sel_result.metrics else ""
+                )
+                print(
+                    f"[*] Image coverage selection ({coverage_mode}, scope={coverage_scope}): "
+                    f"{sel_result.selected_count} / {sel_result.total_count} image(s) "
+                    f"({100.0 - sel_result.metrics.get('reduction_pct', 0.0):.1f}% kept{cov_str})"
+                )
+            else:
+                print("[!] Image coverage selection skipped: no posed images could be loaded yet")
+        if coverage_report is not None:
+            run_record['camera_selection'] = coverage_report
+            _persist_workflow_run(output_dir, run_record)
+
+    colorize_include_images = selected_image_names if coverage_scope == 'all' else None
+
     def aligned_photos():
         """The photos of this run, aligned with each other and the scan; None: as they are."""
         if not photo_alignment or method == 'direct':
@@ -4207,7 +4315,7 @@ def execute_unified_workflow(
                 masks_dir=active_masks_dir, operator_radius=operator_radius,
                 photometric=photometric, photometric_params=photometric_params,
                 time_window=time_window, remove_dynamic=remove_dynamic, aligned=aligned,
-                calib_json_path=calib,
+                calib_json_path=calib, include_images=colorize_include_images,
             )
             sfm_done = True
         except Exception as e:
@@ -4252,7 +4360,8 @@ def execute_unified_workflow(
             masks_dir=active_masks_dir, operator_radius=operator_radius,
             photometric=photometric, photometric_params=photometric_params,
             third_camera=calibrated_cameras, time_window=time_window,
-            remove_dynamic=remove_dynamic, aligned=aligned
+            remove_dynamic=remove_dynamic, aligned=aligned,
+            include_images=colorize_include_images,
         )
 
     # --------------------------------------------------------------------------
@@ -4310,7 +4419,9 @@ def execute_unified_workflow(
                            masks_dir=active_masks_dir, third_camera=third_cfgs,
                            seed_percent=seed_percent,
                            pose_source='direct' if method == 'direct' else 'ba',
-                           export_path=colmap_export_dir, aligned=aligned)
+                           export_path=colmap_export_dir, aligned=aligned,
+                           include_images=selected_image_names,
+                           selection_report=coverage_report)
         if densify == 'roma':
             from raven_app.config import get_spirula_bin
             from raven_app.dense_fusion import densify_colmap_export
@@ -4327,7 +4438,8 @@ def execute_unified_workflow(
             colmap_dir = Path(colmap_export_dir) if colmap_export_dir else output_dir / 'colmap_3dgs'
             try:
                 run_record['densification'] = densify_openmvs(colmap_dir, get_openmvs_bin(), quality=dense_quality,
-                                                                  mesh=dense_mesh, run_dir=output_dir,
+                                                                  mesh=dense_mesh, optimize_glb=optimize_glb,
+                                                                  run_dir=output_dir,
                                                                   keep_work=keep_dense_work,
                                                                   export_sky_masks=True, combine_sky_into_masks=False,
                                                                   export_depths=False, export_normals=False)

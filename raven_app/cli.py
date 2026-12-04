@@ -131,6 +131,47 @@ def add_rig_refine_option(p, default='photometric'):
                         f'none = use the calibration as is (default: {default})')
 
 
+def percentage_0_100(value):
+    v = finite(value)
+    if not 0.0 <= v <= 100.0:
+        raise argparse.ArgumentTypeError('must be between 0 and 100')
+    return v
+
+
+def percentage_pos_100(value):
+    v = finite(value)
+    if not 0.0 < v <= 100.0:
+        raise argparse.ArgumentTypeError('must be greater than 0 and at most 100')
+    return v
+
+
+def add_coverage_options(p, *, include_scope: bool = False):
+    p.add_argument('--coverage-mode', choices=('off', 'auto', 'distinct', 'every_n', 'random', 'manual'),
+                   default='off',
+                   help='Post-SfM image coverage selection: auto (LiDAR + overlap), distinct, every_n, '
+                        'random, manual (from camera_selection.json), or off (default: off)')
+    if include_scope:
+        p.add_argument('--coverage-scope', choices=('all', 'export_only'), default='all',
+                       help='Where the selected image subset applies: all (colorization + 3DGS + dense/mesh) '
+                            'or export_only (3DGS + dense/mesh only, keeping all images for colorization)')
+    p.add_argument('--coverage-overlap', type=percentage_0_100, default=65.0,
+                   help='Maximum overlap score %% before suppressing redundant cameras in auto/distinct modes (default: 65)')
+    p.add_argument('--coverage-views', type=positive_int, default=3,
+                   help='Target multi-view observations per surface voxel in auto mode (default: 3)')
+    p.add_argument('--coverage-target', type=percentage_pos_100, default=95.0,
+                   help='Target weighted surface coverage %% in auto mode (default: 95)')
+    p.add_argument('--coverage-every-n', type=positive_int, default=2,
+                   help='Stride N when --coverage-mode every_n is active (default: 2)')
+    p.add_argument('--coverage-percent', type=percentage_pos_100, default=50.0,
+                   help='Percentage of images when --coverage-mode random is active (default: 50)')
+    p.add_argument('--coverage-max-images', type=positive_int, default=None,
+                   help='Optional hard cap on selected images')
+    p.add_argument('--coverage-min-distance', type=nonnegative, default=None,
+                   help='Optional minimum distance in meters between selected camera centres')
+    p.add_argument('--coverage-selection', type=Path, default=None,
+                   help='Path to camera_selection.json for --coverage-mode manual (default: <output>/camera_selection.json)')
+
+
 def bag_options(p):
     p.add_argument('--bag',type=Path,nargs='+',required=True,help='One merged bag, or non-overlapping split bags')
     p.add_argument('--scanner', '--preset', choices=['auto', 'raven', 'eagle'], default='auto', help='Scanner preset (auto, raven, eagle)')
@@ -300,6 +341,7 @@ def parse(argv=None):
     color.add_argument('--third-camera', type=Path, default=None,
                        help='Optional path to third camera JSON configuration, video file, or image folder')
     add_rig_options(color)
+    add_coverage_options(color, include_scope=False)
     wf=sub.add_parser('workflow',help='Run end-to-end processing: Bag + INSV -> SLAM -> Sync -> Colorize -> Deliverables')
     wf.add_argument('--bag',type=Path,required=True,help='LiDAR ROS bag file')
     wf.add_argument('--insv', '--video', dest='insv', type=optional_path, nargs='?', const=None, required=False, default=None, help='Insta360 video file (.insv) or 360 equirectangular video (.mp4)')
@@ -331,6 +373,8 @@ def parse(argv=None):
                     help='Photo size of --densify openmvs: 1024, 1664, 2496 or 3328 px')
     wf.add_argument('--dense-mesh',choices=('glb','obj','ply'),default=None,
                     help='with --densify openmvs: also build a surface mesh. glb/obj: textured from the fisheye photos; ply: without texture')
+    wf.add_argument('--optimize-glb',action='store_true',default=False,
+                    help='with --dense-mesh glb: compress geometry with Draco and textures with high-quality WebP (keeps resolution)')
     wf.add_argument('--keep-dense-work',action='store_true',
                     help='with --densify openmvs: keep prepared photos and .dmap files in dense_openmvs/work for future reuse')
     wf.add_argument('--slam-profile',choices=('timelapse','classic'),default='timelapse',
@@ -363,6 +407,7 @@ def parse(argv=None):
     add_mask_options(wf)
     add_photometric_options(wf)
     add_rig_options(wf)
+    add_coverage_options(wf, include_scope=True)
     
     # MCP Server
     mcp = sub.add_parser('mcp', help='Run native Model Context Protocol (MCP) server for AI agent automation')
@@ -392,12 +437,54 @@ def parse(argv=None):
     exp.add_argument('--formats', nargs='+', required=True,
                      help='lc360 pcd laz las dense_laz dense_las dense_pcd colmap realityscan metashape georef gps trajectory')
     exp.add_argument('--dest', type=Path, default=None, help='Destination folder (default: <project>/exports)')
+    exp.add_argument('--camera-selection', type=Path, default=None,
+                     help='Optional camera_selection.json to filter exported COLMAP/3DGS images')
     clean = sub.add_parser('clean', help='Audit or prune intermediate processing caches from a workflow output folder while keeping core .lc360 assets')
     clean.add_argument('--project', type=Path, required=True, help='Output folder of a workflow run')
     clean.add_argument('--dry-run', action='store_true', help='Report what would be removed and disk space freed without deleting anything')
     clean.add_argument('--keep-old-slam', action='store_true', help='Keep superseded SLAM folders alongside the active SLAM')
     dense = sub.add_parser('dense', help='Dense photogrammetry (OpenMVS, fisheye + pinhole photos, LiDAR-guided) of a 3DGS/COLMAP export')
     dense.add_argument('--colmap', type=Path, required=True, help='The colmap_3dgs folder of a run')
+    dense.add_argument('--camera-selection', type=Path, default=None,
+                       help='Optional camera_selection.json to limit photos used for OpenMVS densification and meshing')
+    dense.add_argument('--coverage-mode', choices=('off', 'auto', 'distinct', 'every_n', 'random'), default='off',
+                       help='Optionally select a subset of photos by coverage before OpenMVS densification (default: off)')
+    dense.add_argument('--coverage-overlap', type=percentage_0_100, default=65.0)
+    dense.add_argument('--coverage-views', type=positive_int, default=3)
+    dense.add_argument('--coverage-every-n', type=positive_int, default=2)
+    dense.add_argument('--coverage-percent', type=percentage_pos_100, default=50.0)
+    sel = sub.add_parser('select-cameras',
+                         help='Select an optimal post-SfM image subset by coverage, overlap, stride, random %, or 3D cropbox')
+    sel.add_argument('--dataset', type=Path, required=True,
+                     help='Run output folder, colmap_3dgs folder, or .lc360 project folder')
+    sel.add_argument('--mode', choices=('auto', 'distinct', 'every_n', 'random', 'cropbox'), default='auto')
+    sel.add_argument('--overlap', type=percentage_0_100, default=65.0,
+                     help='Max overlap score %% for auto/distinct modes (default: 65)')
+    sel.add_argument('--views-per-point', type=positive_int, default=3,
+                     help='Target multi-view redundancy per surface voxel in auto mode (default: 3)')
+    sel.add_argument('--target-coverage', type=percentage_pos_100, default=95.0,
+                     help='Target weighted surface coverage %% in auto mode (default: 95)')
+    sel.add_argument('--every-n', type=positive_int, default=2, help='Stride N for every_n mode (default: 2)')
+    sel.add_argument('--percent', type=percentage_pos_100, default=50.0, help='Percentage for random mode (default: 50)')
+    sel.add_argument('--seed', type=int, default=42, help='Random seed for random mode (default: 42)')
+    sel.add_argument('--max-images', type=positive_int, default=None, help='Optional cap on selected images')
+    sel.add_argument('--min-distance', type=nonnegative, default=None, help='Optional minimum distance in meters between selected cameras')
+    sel.add_argument('--cropbox', type=finite, nargs=6, default=None,
+                     metavar=('XMIN', 'YMIN', 'ZMIN', 'XMAX', 'YMAX', 'ZMAX'),
+                     help='Optional 3D bounding box filter in world coordinates')
+    sel.add_argument('--cropbox-coverage', type=percentage_0_100, default=25.0,
+                     help='Minimum projected cropbox coverage %% (default: 25)')
+    sel.add_argument('--cameras', nargs='+', default=None,
+                     help='Optional camera stream names to include (e.g. cam0 cam1)')
+    sel.add_argument('--no-prefer-sharp', action='store_true',
+                     help='Do not prioritize locally sharper frames when breaking overlap ties')
+    sel.add_argument('--keep-rig-pairs', action='store_true',
+                     help='Keep cam0/cam1 front+rear lens pairs together')
+    sel.add_argument('--output', type=Path, default=None,
+                     help='Output JSON path (default: <dataset>/camera_selection.json)')
+    sel.add_argument('--export-colmap', type=Path, default=None,
+                     help='Optional destination folder to write a filtered COLMAP/3DGS dataset')
+    sel.add_argument('--dry-run', action='store_true', help='Print metrics without writing camera_selection.json')
     dense.add_argument('--output', type=Path, default=None, help='Default: <colmap>/dense_openmvs')
     dense.add_argument('--openmvs', type=Path, default=None, help='DensifyPointCloud of the fisheye build (default: Settings)')
     dense.add_argument('--quality', choices=('draft', 'balanced', 'high', 'full'), default='balanced')
@@ -405,6 +492,8 @@ def parse(argv=None):
                        help='fused: photo points plus LiDAR points where the photos have gaps; photo: photo points only')
     dense.add_argument('--mesh', choices=('glb', 'obj', 'ply'), default=None,
                        help='Also build a surface mesh. glb/obj: textured from the photos; ply: without texture')
+    dense.add_argument('--optimize-glb', action='store_true', default=False,
+                       help='With --mesh glb: compress geometry with Draco and textures with high-quality WebP (keeps resolution)')
     dense.add_argument('--normals', type=Path, default=None,
                        help='Normal maps of the photos (as Spirula Studio writes them) that smooth the mesh; default: <colmap>/normals, if any')
     dense.add_argument('--no-normals', action='store_true', help='Do not smooth the mesh with normal maps')
@@ -425,6 +514,14 @@ def parse(argv=None):
     photo.add_argument('--colmap', type=Path, required=True, help='The colmap_3dgs folder of a run')
     photo.add_argument('--output', type=Path, default=None, help='Default: <colmap>/<program>')
     photo.add_argument('--open', action='store_true', help='Open the result in the installed program')
+
+    opt_glb = sub.add_parser('optimize-glb', help='Compress a .glb mesh with Draco geometry and WebP textures')
+    opt_glb.add_argument('input', type=Path, help='Input .glb file')
+    opt_glb.add_argument('-o', '--output', type=Path, default=None, help='Output .glb path (default: overwrite input)')
+    opt_glb.add_argument('--quality', type=int, default=92, help='WebP texture quality 1-100 (default: 92)')
+    opt_glb.add_argument('--max-texture-size', type=int, default=None,
+                         help='Optional max texture dimension in px (default: keep original resolution)')
+    opt_glb.add_argument('--no-draco', action='store_true', help='Skip Draco geometry compression')
     trim = sub.add_parser('trim', help='Trim synchronized ROS bag and 360 video from start and end')
     trim.add_argument('--bag', type=Path, required=True, help='Path to input ROS bag (.bag)')
     trim.add_argument('--insv', '--video', dest='insv', type=Path, required=True, help='Path to input 360 video (.insv / .mp4)')
@@ -591,8 +688,68 @@ def run(a):
         return 0
     if a.command=='export':
         from raven_app.project import export_from_project
-        made = export_from_project(a.project, a.formats, a.dest)
+        include_images = None
+        if getattr(a, 'camera_selection', None) is not None:
+            from raven_app.camera_selector import load_camera_selection
+            include_images = load_camera_selection(a.camera_selection)['selected_images']
+        made = export_from_project(a.project, a.formats, a.dest, include_images=include_images)
         print(json.dumps(made, indent=2))
+        return 0
+    if a.command=='select-cameras':
+        from raven_app.camera_selector import (
+            SELECTION_FILE,
+            export_filtered_colmap,
+            load_dataset_cameras,
+            save_camera_selection,
+            select_cameras,
+        )
+        dataset = a.dataset.resolve()
+        views, cloud_xyz, meta = load_dataset_cameras(dataset)
+        if getattr(a, 'cameras', None):
+            cam_filter = set(a.cameras)
+            views = [v for v in views if v.cam in cam_filter]
+        if not views:
+            raise ValueError(f'No posed camera views found in {dataset}')
+        cropbox = (a.cropbox[:3], a.cropbox[3:]) if a.cropbox is not None else None
+        result = select_cameras(
+            views,
+            mode=a.mode,
+            points_xyz=cloud_xyz,
+            cropbox=cropbox,
+            cropbox_coverage=a.cropbox_coverage,
+            overlap_threshold=a.overlap,
+            views_per_point=a.views_per_point,
+            target_coverage_pct=a.target_coverage,
+            every_n=a.every_n,
+            percentage=a.percent,
+            seed=a.seed,
+            max_images=a.max_images,
+            min_distance_m=a.min_distance,
+            prefer_sharp=not a.no_prefer_sharp,
+            keep_rig_pairs=a.keep_rig_pairs,
+        )
+        out_json = (a.output or (dataset / SELECTION_FILE)).resolve()
+        if not a.dry_run:
+            save_camera_selection(out_json, result)
+        exported_colmap = None
+        if a.export_colmap is not None:
+            colmap_src = Path(meta['colmap_dir']) if meta.get('colmap_dir') else (
+                dataset / 'colmap_3dgs' if (dataset / 'colmap_3dgs').is_dir() else dataset
+            )
+            exported_colmap = str(export_filtered_colmap(
+                colmap_src, a.export_colmap.resolve(), result.selected_names,
+                selection_report=result.to_dict(),
+            ))
+        summary = {
+            'mode': result.mode,
+            'pose_source': meta.get('pose_source'),
+            'total_count': result.total_count,
+            'selected_count': result.selected_count,
+            'metrics': result.metrics,
+            'selection_file': None if a.dry_run else str(out_json),
+            'exported_colmap': exported_colmap,
+        }
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0
     if a.command=='clean':
         from raven_app.project import audit_workspace, cleanup_workspace
@@ -818,12 +975,14 @@ def run(a):
         if a.remove_dynamic:
             from raven_app.dynamic_filter import run_dynamic_filter
             run_dynamic_filter(dataset)
+        include_images = _resolve_cli_coverage_images(a, dataset, fps=a.fps, calib=a.calib)
         if a.method in ('sfm','all'):
             pipeline.colorize_via_spirula_sfm(
                 dataset, fps=a.fps, use_vulkan=not a.no_vulkan,
                 masks_dir=masks_dir, operator_radius=a.operator_radius,
                 photometric=a.photometric, photometric_params=a.photometric_params,
-                time_window=a.time_window, remove_dynamic=a.remove_dynamic
+                time_window=a.time_window, remove_dynamic=a.remove_dynamic,
+                include_images=include_images
             )
         third_cfgs = None
         if getattr(a, 'third_camera', None):
@@ -862,7 +1021,8 @@ def run(a):
                 operator_radius=a.operator_radius,
                 photometric=a.photometric, photometric_params=a.photometric_params,
                 third_camera=third_cfgs, time_window=a.time_window,
-                remove_dynamic=a.remove_dynamic, aligned=aligned
+                remove_dynamic=a.remove_dynamic, aligned=aligned,
+                include_images=include_images
             )
         return 0
     if a.command=='workflow':
@@ -928,6 +1088,7 @@ def run(a):
             densify_preset=getattr(a, 'densify_preset', 'balanced'),
             dense_quality=getattr(a, 'dense_quality', 'balanced'),
             dense_mesh=getattr(a, 'dense_mesh', None),
+            optimize_glb=getattr(a, 'optimize_glb', False),
             keep_dense_work=getattr(a, 'keep_dense_work', False),
             photo_alignment=getattr(a, 'photo_alignment', True),
             slam_profile=getattr(a, 'slam_profile', 'timelapse'),
@@ -937,16 +1098,48 @@ def run(a):
             time_window=a.time_window,
             remove_dynamic=a.remove_dynamic,
             rig_refine=a.rig_refine,
+            coverage_mode=getattr(a, 'coverage_mode', 'off'),
+            coverage_scope=getattr(a, 'coverage_scope', 'all'),
+            coverage_overlap=getattr(a, 'coverage_overlap', 65.0),
+            coverage_views=getattr(a, 'coverage_views', 3),
+            coverage_target=getattr(a, 'coverage_target', 95.0),
+            coverage_every_n=getattr(a, 'coverage_every_n', 2),
+            coverage_percent=getattr(a, 'coverage_percent', 50.0),
+            coverage_max_images=getattr(a, 'coverage_max_images', None),
+            coverage_min_distance=getattr(a, 'coverage_min_distance', None),
+            coverage_selection=getattr(a, 'coverage_selection', None),
         )
     if a.command == 'dense':
         from raven_app.config import get_openmvs_bin
         from raven_app.openmvs_dense import densify_openmvs
-        report = densify_openmvs(a.colmap.resolve(), a.openmvs or get_openmvs_bin(), out_dir=a.output, quality=a.quality,
-                                 mode=a.mode, use_lidar=not a.no_lidar, mesh=a.mesh, refine=not a.no_refine,
+        colmap_dir = a.colmap.resolve()
+        include_images = None
+        if getattr(a, 'camera_selection', None) is not None:
+            from raven_app.camera_selector import load_camera_selection
+            include_images = load_camera_selection(a.camera_selection)['selected_images']
+        elif getattr(a, 'coverage_mode', 'off') != 'off':
+            from raven_app.camera_selector import load_dataset_cameras, select_cameras
+            views, cloud_xyz, _ = load_dataset_cameras(colmap_dir)
+            if views:
+                sel = select_cameras(
+                    views,
+                    mode=a.coverage_mode,
+                    points_xyz=cloud_xyz,
+                    overlap_threshold=a.coverage_overlap,
+                    views_per_point=a.coverage_views,
+                    every_n=a.coverage_every_n,
+                    percentage=a.coverage_percent,
+                )
+                include_images = sel.selected_names
+        report = densify_openmvs(colmap_dir, a.openmvs or get_openmvs_bin(), out_dir=a.output, quality=a.quality,
+                                 mode=a.mode, use_lidar=not a.no_lidar, mesh=a.mesh,
+                                 optimize_glb=getattr(a, 'optimize_glb', False),
+                                 refine=not a.no_refine,
                                  run_dir=a.run, normals=False if a.no_normals else a.normals, keep_work=a.keep_work,
                                  reuse_dmaps=not a.no_reuse_dmaps, export_sky_masks=a.export_sky_masks,
                                  combine_sky_into_masks=a.combine_sky_masks,
-                                 export_depths=a.export_depths, export_normals=a.export_normals)
+                                 export_depths=a.export_depths, export_normals=a.export_normals,
+                                 include_images=include_images)
         print(json.dumps(report, indent=2))
         return 0
     if a.command == 'photogrammetry-export':
@@ -955,6 +1148,17 @@ def run(a):
         folder = export_for(a.program, a.colmap.resolve(), out_dir=a.output)
         if a.open:
             open_in(a.program, folder, str(load_config().get(f'{a.program}_path', '') or ''))
+        return 0
+    if a.command == 'optimize-glb':
+        from raven_app.glb_optimize import optimize_glb
+        stats = optimize_glb(
+            a.input.resolve(),
+            a.output.resolve() if a.output else None,
+            texture_quality=a.quality,
+            max_texture_size=a.max_texture_size,
+            draco=not a.no_draco,
+        )
+        print(json.dumps(stats, indent=2))
         return 0
     if a.command == 'mcp':
         from raven_app.mcp_server import LidarCameraMcpServer
@@ -1065,6 +1269,44 @@ def run(a):
             print(f"  [{c['name']}] Bag: {c['bag_duration']:.1f}s | Video: {c['video_duration']:.1f}s | Overlap: {c['overlap_sec']:.1f}s")
         return 0
     raise ValueError('Unknown command')
+
+
+def _resolve_cli_coverage_images(a, dataset: Path, *, fps: float = 2.0, calib=None):
+    """Resolve selected image subset for `colorize` when --coverage-mode is active."""
+    mode = getattr(a, 'coverage_mode', 'off')
+    if mode == 'off':
+        return None
+    from raven_app.camera_selector import (
+        SELECTION_FILE,
+        load_camera_selection,
+        load_dataset_cameras,
+        save_camera_selection,
+        select_cameras,
+    )
+    if mode == 'manual':
+        sel_path = a.coverage_selection or (dataset / SELECTION_FILE)
+        return load_camera_selection(sel_path)['selected_images']
+    views, cloud_xyz, _ = load_dataset_cameras(
+        dataset, fps=fps, dt_sync=getattr(a, 'dt', None), calib_path=calib,
+        prefer_sfm=(getattr(a, 'method', 'direct') in ('sfm', 'all')),
+    )
+    if not views:
+        raise ValueError(f'No posed camera views found in {dataset} for coverage selection')
+    res = select_cameras(
+        views,
+        mode=mode,
+        points_xyz=cloud_xyz,
+        overlap_threshold=a.coverage_overlap,
+        views_per_point=a.coverage_views,
+        target_coverage_pct=a.coverage_target,
+        every_n=a.coverage_every_n,
+        percentage=a.coverage_percent,
+        max_images=a.coverage_max_images,
+        min_distance_m=a.coverage_min_distance,
+        time_window=(a.time_window if getattr(a, 'time_window', None) and a.time_window > 0 else None),
+    )
+    save_camera_selection(dataset / SELECTION_FILE, res)
+    return res.selected_names
 
 
 def _cut_aux_cameras(path):

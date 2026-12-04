@@ -57,6 +57,7 @@ class UnifiedWorkflowView(QWidget):
         self.runner = runner
         self._mask_downloader = None
         self.mask_config = None
+        self._camera_selection_path = None
         self.third_camera_configs = []
         self._next_aux_camera_index = 2
         self._current_log_path = None
@@ -491,6 +492,71 @@ class UnifiedWorkflowView(QWidget):
         self._update_rig_tooltips()
         config_layout.addWidget(self.remove_dynamic_chk)
 
+        coverage_row = FlowLayout()
+        self.coverage_mode_label = CaptionLabel(tr("Image coverage (Post-SfM):"))
+        self.coverage_mode_combo = ComboBox()
+        self.coverage_mode_combo.setMinimumWidth(250)
+        self.coverage_mode_combo.addItem(tr("Off (use all images)"), userData="off")
+        self.coverage_mode_combo.addItem(tr("Auto — Smart Coverage (LiDAR + Overlap)"), userData="auto")
+        self.coverage_mode_combo.addItem(tr("Auto — Distinct Cameras (Overlap)"), userData="distinct")
+        self.coverage_mode_combo.addItem(tr("Auto — Every N-th image"), userData="every_n")
+        self.coverage_mode_combo.addItem(tr("Auto — Random %"), userData="random")
+        self.coverage_mode_combo.addItem(tr("Manual selection"), userData="manual")
+        self.coverage_mode_combo.setToolTip(
+            tr("SfM always uses 100% of frames. Select fewer redundant frames after SfM to speed up Colorization, 3DGS training, and OpenMVS densification/meshing.")
+        )
+        self.coverage_mode_combo.currentIndexChanged.connect(self._update_coverage_controls)
+
+        self.coverage_overlap_label = CaptionLabel(tr("Max overlap:"))
+        self.coverage_overlap_spin = SpinBox()
+        self.coverage_overlap_spin.setRange(5, 95)
+        self.coverage_overlap_spin.setValue(65)
+        self.coverage_overlap_spin.setSuffix("%")
+
+        self.coverage_views_label = CaptionLabel(tr("Views/point:"))
+        self.coverage_views_spin = SpinBox()
+        self.coverage_views_spin.setRange(1, 8)
+        self.coverage_views_spin.setValue(3)
+
+        self.coverage_every_n_label = CaptionLabel(tr("Every N:"))
+        self.coverage_every_n_spin = SpinBox()
+        self.coverage_every_n_spin.setRange(1, 50)
+        self.coverage_every_n_spin.setValue(2)
+
+        self.coverage_percent_label = CaptionLabel(tr("Keep:"))
+        self.coverage_percent_spin = SpinBox()
+        self.coverage_percent_spin.setRange(1, 100)
+        self.coverage_percent_spin.setValue(50)
+        self.coverage_percent_spin.setSuffix("%")
+
+        self.coverage_scope_label = CaptionLabel(tr("Apply to:"))
+        self.coverage_scope_combo = ComboBox()
+        self.coverage_scope_combo.addItem(tr("Colorization + 3DGS + Dense/Mesh"), userData="all")
+        self.coverage_scope_combo.addItem(tr("3DGS + Dense/Mesh only"), userData="export_only")
+
+        self.btn_camera_selector = PushButton(tr("Select Images..."), icon=FluentIcon.CAMERA)
+        self.btn_camera_selector.setToolTip(tr("Open interactive 2D map and image coverage selector"))
+        self.btn_camera_selector.clicked.connect(self._open_camera_selector)
+
+        coverage_row.addWidget(self.coverage_mode_label)
+        coverage_row.addWidget(self.coverage_mode_combo)
+        coverage_row.addWidget(self.coverage_overlap_label)
+        coverage_row.addWidget(self.coverage_overlap_spin)
+        coverage_row.addWidget(self.coverage_views_label)
+        coverage_row.addWidget(self.coverage_views_spin)
+        coverage_row.addWidget(self.coverage_every_n_label)
+        coverage_row.addWidget(self.coverage_every_n_spin)
+        coverage_row.addWidget(self.coverage_percent_label)
+        coverage_row.addWidget(self.coverage_percent_spin)
+        coverage_row.addWidget(self.coverage_scope_label)
+        coverage_row.addWidget(self.coverage_scope_combo)
+        coverage_row.addWidget(self.btn_camera_selector)
+        config_layout.addLayout(coverage_row)
+        self.coverage_status_label = CaptionLabel("")
+        self.coverage_status_label.setVisible(False)
+        config_layout.addWidget(self.coverage_status_label)
+        self._update_coverage_controls()
+
         mask_row = FlowLayout()
         self.mask_persons_chk = CheckBox(tr("Generate masks"))
         self.mask_persons_chk.setToolTip(tr("RF-DETR masks people; use Mask settings to mark your scanner or mount."))
@@ -579,6 +645,9 @@ class UnifiedWorkflowView(QWidget):
         self.chk_dense_mesh = CheckBox(tr("Textured mesh (GLB)"))
         self.chk_dense_mesh.setChecked(False)
         dense_layout.addWidget(self.chk_dense_mesh)
+        self.chk_dense_mesh_opt = CheckBox(tr("Optimize GLB (Web/Draco)"))
+        self.chk_dense_mesh_opt.setChecked(True)
+        dense_layout.addWidget(self.chk_dense_mesh_opt)
         dense_layout.addStretch()
         output_layout.addLayout(dense_layout)
 
@@ -781,6 +850,7 @@ class UnifiedWorkflowView(QWidget):
         self.out_input.textChanged.connect(self._refresh_seed_point_estimate)
         self.chk_colmap.stateChanged.connect(self._toggle_seed_export_controls)
         self.chk_dense.stateChanged.connect(self._toggle_seed_export_controls)
+        self.chk_dense_mesh.stateChanged.connect(self._toggle_seed_export_controls)
         self._toggle_seed_export_controls()
         self._refresh_seed_point_estimate()
 
@@ -798,6 +868,12 @@ class UnifiedWorkflowView(QWidget):
         self.chk_dense_mesh.setToolTip(
             tr("Also turns the dense cloud into a surface, with its texture copied from the fisheye photos. Passers-by masked out of the photos leave no texture.")
             if can_mesh else tr("Needs ReconstructMesh and TextureMesh of the OpenMVS fisheye build, beside DensifyPointCloud."))
+        self.chk_dense_mesh_opt.setEnabled(
+            enabled and can_mesh and self.chk_dense.isChecked() and self.chk_dense_mesh.isChecked()
+        )
+        self.chk_dense_mesh_opt.setToolTip(
+            tr("Compresses GLB geometry with Draco and textures with high-quality WebP while keeping full resolution.")
+        )
         self.chk_dense.setToolTip(
             tr("Builds a dense cloud from each fisheye photo as a whole and fills its gaps with the LiDAR. Written to colmap_3dgs/dense_openmvs.")
             if found else tr("OpenMVS (fisheye build) was not found. Set its folder in Settings > Deliverables."))
@@ -1561,6 +1637,45 @@ class UnifiedWorkflowView(QWidget):
             self.mask_model_btn.setToolTip(tr('This build has no executor for the selected mask backend. '
                                               'Choose the other backend, or install a release that bundles it.'))
 
+    def _update_coverage_controls(self, *_args):
+        mode = str(self.coverage_mode_combo.currentData() or "off")
+        show_overlap = mode in ("auto", "distinct")
+        show_views = mode == "auto"
+        show_every_n = mode == "every_n"
+        show_percent = mode == "random"
+        show_scope = mode != "off"
+        self.coverage_overlap_label.setVisible(show_overlap)
+        self.coverage_overlap_spin.setVisible(show_overlap)
+        self.coverage_views_label.setVisible(show_views)
+        self.coverage_views_spin.setVisible(show_views)
+        self.coverage_every_n_label.setVisible(show_every_n)
+        self.coverage_every_n_spin.setVisible(show_every_n)
+        self.coverage_percent_label.setVisible(show_percent)
+        self.coverage_percent_spin.setVisible(show_percent)
+        self.coverage_scope_label.setVisible(show_scope)
+        self.coverage_scope_combo.setVisible(show_scope)
+        self.coverage_status_label.setVisible(mode == "manual" and bool(self.coverage_status_label.text()))
+
+    def _open_camera_selector(self):
+        from raven_app.camera_selection_dialog import CameraSelectionDialog
+        out = self.out_input.text().strip()
+        dlg = CameraSelectionDialog(out if out and Path(out).is_dir() else None, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            sel_path = dlg.selection_path()
+            if sel_path is not None:
+                self._camera_selection_path = str(sel_path)
+            summary = dlg.selection_summary()
+            idx_manual = self.coverage_mode_combo.findData("manual")
+            if idx_manual >= 0:
+                self.coverage_mode_combo.setCurrentIndex(idx_manual)
+            self.coverage_status_label.setText(
+                tr("Manual selection: {sel} / {total} images").format(
+                    sel=summary.get("selected_count", 0),
+                    total=summary.get("total_count", 0),
+                )
+            )
+            self._update_coverage_controls()
+
     def _open_mask_settings(self):
         from raven_app.mask_settings_dialog import MaskSettingsDialog
         from raven_app.person_masks import read_mask_config
@@ -1765,6 +1880,19 @@ class UnifiedWorkflowView(QWidget):
             args.append("--no-recalibrate")
         args.extend(self._rig_args())
 
+        cov_mode = str(self.coverage_mode_combo.currentData() or "off")
+        if cov_mode != "off":
+            args.extend([
+                "--coverage-mode", cov_mode,
+                "--coverage-scope", str(self.coverage_scope_combo.currentData() or "all"),
+                "--coverage-overlap", str(self.coverage_overlap_spin.value()),
+                "--coverage-views", str(self.coverage_views_spin.value()),
+                "--coverage-every-n", str(self.coverage_every_n_spin.value()),
+                "--coverage-percent", str(self.coverage_percent_spin.value()),
+            ])
+            if cov_mode == "manual" and self._camera_selection_path:
+                args.extend(["--coverage-selection", self._camera_selection_path])
+
         if self.trim_chk.isChecked():
             if self.trim_start_spin.value() > 0:
                 args.extend(["--trim-start", str(float(self.trim_start_spin.value()))])
@@ -1821,6 +1949,8 @@ class UnifiedWorkflowView(QWidget):
                 args.extend(["--densify", "openmvs", "--dense-quality", self.dense_quality_combo.currentData()])
                 if self.chk_dense_mesh.isChecked() and self.chk_dense_mesh.isEnabled():
                     args.extend(["--dense-mesh", "glb"])
+                    if self.chk_dense_mesh_opt.isChecked() and self.chk_dense_mesh_opt.isEnabled():
+                        args.append("--optimize-glb")
 
         if self.process_gps_chk.isChecked():
             args.append("--process-gps")
@@ -2189,6 +2319,29 @@ class UnifiedWorkflowView(QWidget):
             self.rig_refine_combo.setItemText(index, tr(text))
         self.time_window_label.setText(tr("Time window (s):"))
         self.remove_dynamic_chk.setText(tr("Remove moving objects and people from the point cloud"))
+        self.coverage_mode_label.setText(tr("Image coverage (Post-SfM):"))
+        cov_labels = (
+            "Off (use all images)",
+            "Auto — Smart Coverage (LiDAR + Overlap)",
+            "Auto — Distinct Cameras (Overlap)",
+            "Auto — Every N-th image",
+            "Auto — Random %",
+            "Manual selection",
+        )
+        cov_idx = self.coverage_mode_combo.currentIndex()
+        self.coverage_mode_combo.blockSignals(True)
+        for i, text in enumerate(cov_labels):
+            self.coverage_mode_combo.setItemText(i, tr(text))
+        self.coverage_mode_combo.setCurrentIndex(cov_idx)
+        self.coverage_mode_combo.blockSignals(False)
+        self.coverage_overlap_label.setText(tr("Max overlap:"))
+        self.coverage_views_label.setText(tr("Views/point:"))
+        self.coverage_every_n_label.setText(tr("Every N:"))
+        self.coverage_percent_label.setText(tr("Keep:"))
+        self.coverage_scope_label.setText(tr("Apply to:"))
+        self.coverage_scope_combo.setItemText(0, tr("Colorization + 3DGS + Dense/Mesh"))
+        self.coverage_scope_combo.setItemText(1, tr("3DGS + Dense/Mesh only"))
+        self.btn_camera_selector.setText(tr("Select Images..."))
         self._update_rig_tooltips()
         self.mask_persons_chk.setText(tr("Generate masks"))
         self.mask_persons_chk.setToolTip(tr("RF-DETR masks people; use Mask settings to mark your scanner or mount."))
@@ -2215,6 +2368,7 @@ class UnifiedWorkflowView(QWidget):
         for index, (label, _) in enumerate(DENSE_QUALITY_CHOICES):
             self.dense_quality_combo.setItemText(index, tr(label))
         self.chk_dense_mesh.setText(tr("Textured mesh (GLB)"))
+        self.chk_dense_mesh_opt.setText(tr("Optimize GLB (Web/Draco)"))
         for program, name in (('realityscan', 'RealityScan'), ('metashape', 'Metashape')):
             self._photogrammetry_buttons[program].setText(tr("Open in {program}...", program=name))
         self._toggle_seed_export_controls()
