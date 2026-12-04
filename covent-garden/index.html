@@ -90,49 +90,45 @@
   .hud {
     position: fixed;
     z-index: 30;
-    background: var(--panel);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    border: 1px solid var(--panel-border);
-    border-radius: 10px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    background: rgba(13, 19, 27, 0.72);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 999px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.4);
+  }
+  .hud-card {
+    border-radius: 12px;
   }
 
-  #topbar {
+  .corner-pill {
     top: 12px;
-    left: 12px;
-    right: 12px;
-    padding: 9px 13px;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px 12px;
-  }
-  .brand {
+    padding: 5px 8px;
     display: flex;
     align-items: center;
-    gap: 10px;
-    margin-right: auto;
+    gap: 7px;
   }
-  .brand img { width: 26px; height: 26px; border-radius: 5px; }
-  .brand-title {
-    font: 700 15px/1.1 var(--display);
+  #corner-left { left: 12px; }
+  #corner-right { right: 12px; }
+
+  .brand-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 2px 6px 2px 3px;
+    font: 700 13px/1.1 var(--display);
     letter-spacing: 0.01em;
+    white-space: nowrap;
   }
-  .brand-sub {
-    font-size: 11.5px;
-    color: var(--muted);
-  }
-  .brand-sub a { color: var(--accent); text-decoration: none; }
-  .brand-sub a:hover { text-decoration: underline; }
+  .brand-chip img { width: 20px; height: 20px; border-radius: 4px; }
 
   .seg {
     display: inline-flex;
-    background: rgba(0, 0, 0, 0.35);
-    border: 1px solid var(--panel-border);
-    border-radius: 7px;
-    padding: 3px;
-    gap: 3px;
+    background: rgba(0, 0, 0, 0.34);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 999px;
+    padding: 2px;
+    gap: 2px;
   }
   .seg button, .btn-sm {
     appearance: none;
@@ -140,10 +136,11 @@
     background: transparent;
     color: var(--muted);
     padding: 5px 10px;
-    border-radius: 5px;
+    border-radius: 999px;
     font: 600 12px/1.2 var(--display);
     cursor: pointer;
     transition: background 0.15s, color 0.15s;
+    white-space: nowrap;
   }
   .seg button.active {
     background: var(--accent);
@@ -161,125 +158,174 @@
     color: var(--accent-ink);
     border-color: var(--accent);
   }
+  .btn-icon {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+  }
 
   .side-pill {
-    position: fixed;
-    top: 74px;
-    z-index: 25;
-    padding: 7px 10px;
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    gap: 8px;
-    font-size: 12.5px;
+    gap: 6px;
   }
-  #pill-left { left: 12px; }
-  #pill-right { right: 12px; }
   .side-pill label {
     color: var(--muted);
-    font-weight: 600;
-    font-size: 11px;
+    font-weight: 700;
+    font-size: 10.5px;
     text-transform: uppercase;
     letter-spacing: 0.05em;
   }
   select {
-    background: rgba(10, 14, 20, 0.92);
+    background: rgba(10, 14, 20, 0.85);
     color: var(--ink);
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    border-radius: 6px;
-    padding: 4px 8px;
-    font: 600 12.5px/1.2 inherit;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font: 600 12px/1.2 inherit;
     cursor: pointer;
   }
 
-  #panel-controls {
-    top: 74px;
+  #info-popover {
+    top: 56px;
     left: 12px;
-    padding: 12px 14px;
-    width: 268px;
+    width: 310px;
+    padding: 13px 15px;
     display: none;
     flex-direction: column;
     gap: 10px;
+    font-size: 12.5px;
+  }
+  #info-popover.visible { display: flex; }
+  .info-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .info-links a { color: var(--accent); text-decoration: none; }
+  .info-links a:hover { text-decoration: underline; }
+  .info-keys {
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.5;
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+    padding-top: 8px;
+  }
+  .info-keys strong { color: var(--ink); }
+
+  #panel-controls {
+    top: 56px;
+    right: 12px;
+    padding: 13px 15px;
+    width: 280px;
+    display: none;
+    flex-direction: column;
+    gap: 11px;
   }
   #panel-controls.visible { display: flex; }
+  .pop-section-title {
+    font: 700 11px/1.2 var(--display);
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
   .chk-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    font-size: 13px;
+    font-size: 12.5px;
     cursor: pointer;
   }
   .chk-row input[type="checkbox"] {
     accent-color: var(--accent);
-    width: 16px;
-    height: 16px;
+    width: 15px;
+    height: 15px;
     cursor: pointer;
   }
   .chk-meta { font-size: 11px; color: var(--muted); }
+  .pop-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
 
   #bottom-bar {
-    bottom: 12px;
-    right: 12px;
-    padding: 8px 11px;
+    bottom: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 5px 8px;
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     max-width: calc(100vw - 24px);
+    overflow-x: auto;
   }
   .divider-v {
     width: 1px;
-    height: 20px;
+    height: 18px;
     background: rgba(255, 255, 255, 0.14);
+    flex-shrink: 0;
   }
   .range-wrap {
     display: flex;
     align-items: center;
-    gap: 6px;
+    justify-content: space-between;
+    gap: 8px;
     font-size: 12px;
     color: var(--muted);
   }
   .range-wrap input[type="range"] {
-    width: 78px;
+    width: 120px;
     accent-color: var(--accent);
   }
 
   #walk-hint {
-    bottom: 12px;
-    left: 12px;
-    padding: 11px 13px;
+    bottom: 62px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 5px 12px;
     display: flex;
     align-items: center;
-    gap: 13px;
+    gap: 10px;
+    font-size: 11.5px;
+    color: var(--muted);
+    white-space: nowrap;
+    transition: opacity 0.4s ease;
   }
+  #walk-hint.fading { opacity: 0; pointer-events: none; }
   #walk-hint.hidden { display: none; }
-  .wasd {
-    display: grid;
-    grid-template-columns: repeat(3, 27px);
-    gap: 4px;
-    text-align: center;
-    font: 700 11.5px/25px var(--display);
-  }
-  .keycap {
-    background: rgba(255, 255, 255, 0.1);
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    border-radius: 5px;
-    height: 27px;
-    color: var(--ink);
-  }
-  .keycap.empty { background: transparent; border-color: transparent; }
-  .hint-text { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
   .hint-text strong { color: var(--ink); }
   #hint-close {
-    align-self: flex-start;
     background: none;
     border: 0;
     color: var(--muted);
     cursor: pointer;
-    font-size: 16px;
+    font-size: 14px;
     line-height: 1;
     padding: 0 2px;
   }
+
+  #btn-restore-ui {
+    position: fixed;
+    top: 12px;
+    right: 12px;
+    z-index: 35;
+    display: none;
+    opacity: 0.55;
+    transition: opacity 0.15s;
+  }
+  #btn-restore-ui:hover { opacity: 1; }
+  body.ui-hidden .hud,
+  body.ui-hidden #walk-hint { display: none !important; }
+  body.ui-hidden #btn-restore-ui { display: inline-flex; }
 
   #loader {
     position: fixed;
@@ -335,22 +381,22 @@
   }
   #bg-status {
     position: fixed;
-    top: 122px;
+    top: 56px;
     left: 50%;
     transform: translateX(-50%);
     z-index: 26;
-    padding: 6px 12px;
-    font-size: 12px;
-    color: var(--ink);
+    padding: 4px 11px;
+    font-size: 11.5px;
+    color: var(--muted);
     display: none;
   }
   #bg-status.visible { display: block; }
   #bg-status.error { border-color: #ff6b6b; color: #ffd4d4; }
 
   #measure-panel {
-    top: 74px;
+    top: 56px;
     right: 12px;
-    width: 268px;
+    width: 260px;
     padding: 11px 13px;
     display: none;
     flex-direction: column;
@@ -407,13 +453,13 @@
   .measure-pill small { color: var(--muted); font-weight: 500; margin-left: 4px; }
 
   @media (max-width: 860px) {
-    .side-pill { top: auto; bottom: 68px; padding: 5px 8px; }
-    #pill-left { left: 8px; }
-    #pill-right { right: 8px; }
-    .side-pill label { display: none; }
+    .corner-pill { top: 8px; padding: 4px 6px; }
+    #corner-left { left: 8px; }
+    #corner-right { right: 8px; }
+    .brand-chip span, .side-pill label { display: none; }
     #walk-hint { display: none !important; }
-    #bottom-bar { left: 8px; right: 8px; bottom: 8px; justify-content: center; }
-    .brand-sub { display: none; }
+    #bottom-bar { bottom: 8px; padding: 4px 6px; }
+    select { max-width: 132px; font-size: 11.5px; padding: 4px 6px; }
   }
 </style>
 </head>
@@ -427,78 +473,95 @@
 <div id="measure-labels"></div>
 <div id="divider"><div id="divider-handle" title="Drag to compare">⇄</div></div>
 
-<header class="hud" id="topbar">
-  <div class="brand">
+<div class="hud corner-pill" id="corner-left">
+  <div class="brand-chip">
     <img src="../assets/icon.png" alt="LidarCamera360">
-    <div>
-      <div class="brand-title">Covent Garden, London — 3D Comparison</div>
-      <div class="brand-sub">
-        Dataset: <a href="../" target="_blank" rel="noopener">LidarCamera360</a> ·
-        SfM &amp; 3DGS: <a href="https://github.com/harry7557558/spirula-studio" target="_blank" rel="noopener">Spirula Studio</a> ·
-        Dense Cloud &amp; Mesh: <a href="https://github.com/cdcseacave/openMVS" target="_blank" rel="noopener">OpenMVS</a> ·
-        <a href="https://explore.arrival.space/space/58434958" target="_blank" rel="noopener">Arrival.Space</a> ·
-        <a href="https://huggingface.co/datasets/EvertonBraz/covent-garden-3d/tree/main" target="_blank" rel="noopener">Download (HF)</a> ·
-        Capture: Adrian Tsang
-      </div>
-    </div>
+    <span>Covent Garden</span>
   </div>
-
-  <div class="seg" role="group" aria-label="Comparison mode">
-    <button id="mode-compare" class="active" type="button">Split Slider</button>
-    <button id="mode-layers" type="button">Toggle Layers</button>
+  <button id="btn-info" class="btn-sm btn-icon" type="button" title="Dataset &amp; Controls">ⓘ</button>
+  <div class="side-pill" id="pill-left">
+    <label for="sel-left">Left</label>
+    <select id="sel-left">
+      <option value="splat" selected>3DGS (Spirula)</option>
+      <option value="mesh">Textured Mesh (OpenMVS)</option>
+      <option value="cloud">Point Cloud (OpenMVS)</option>
+    </select>
   </div>
-
-  <div class="seg" role="group" aria-label="Camera mode">
-    <button id="nav-third" class="active" type="button">3rd Person</button>
-    <button id="nav-first" type="button">1st Person</button>
-    <button id="nav-orbit" type="button">Orbit</button>
-  </div>
-
-  <div class="seg" role="group" aria-label="Streaming quality">
-    <button id="qual-fast" type="button" title="Lightweight LOD0 (fast 60 FPS on any device)">Fast LOD0</button>
-    <button id="qual-hd" class="active" type="button" title="8K Tiled Mesh + 16 Cloud Tiles + 2.0M 3DGS (recommended)">HD Tiled</button>
-    <button id="qual-ultra" type="button" title="Full 9.98M SH3 3DGS (high VRAM desktop GPUs)">Ultra 9.98M</button>
-  </div>
-
-  <button id="btn-measure" class="btn-sm" type="button" title="3D Measuring Ruler (M)">Measure</button>
-  <button id="btn-fps" class="btn-sm" type="button" title="Lock mouse pointer for FPS look (Esc to exit)">FPS Look</button>
-</header>
-
-<div class="hud side-pill" id="pill-left">
-  <label for="sel-left">Left</label>
-  <select id="sel-left">
-    <option value="splat" selected>3D Gaussian Splat (Spirula)</option>
-    <option value="mesh">Textured Mesh (OpenMVS 8K)</option>
-    <option value="cloud">Dense Point Cloud (OpenMVS)</option>
-  </select>
 </div>
 
-<div class="hud side-pill" id="pill-right">
-  <label for="sel-right">Right</label>
-  <select id="sel-right">
-    <option value="splat">3D Gaussian Splat (Spirula)</option>
-    <option value="mesh" selected>Textured Mesh (OpenMVS 8K)</option>
-    <option value="cloud">Dense Point Cloud (OpenMVS)</option>
-  </select>
+<div class="hud corner-pill" id="corner-right">
+  <div class="side-pill" id="pill-right">
+    <label for="sel-right">Right</label>
+    <select id="sel-right">
+      <option value="splat">3DGS (Spirula)</option>
+      <option value="mesh" selected>Textured Mesh (OpenMVS)</option>
+      <option value="cloud">Point Cloud (OpenMVS)</option>
+    </select>
+  </div>
+  <button id="btn-settings" class="btn-sm btn-icon" type="button" title="Layers &amp; Settings">⚙</button>
+  <button id="btn-hide-ui" class="btn-sm btn-icon" type="button" title="Hide UI (H)">👁</button>
 </div>
 
-<aside class="hud" id="panel-controls">
-  <div style="font:700 13px/1.2 var(--display);color:var(--accent)">Visible Layers</div>
+<button id="btn-restore-ui" class="btn-sm" type="button" title="Show UI (H)">Show UI (H)</button>
+
+<aside class="hud hud-card" id="info-popover">
+  <div style="font:700 13.5px/1.2 var(--display);color:var(--ink)">Covent Garden, London — 3D Comparison</div>
+  <div class="info-links">
+    <span>Pipeline: <a href="../" target="_blank" rel="noopener">LidarCamera360</a></span>
+    <span>SfM &amp; 3DGS: <a href="https://github.com/harry7557558/spirula-studio" target="_blank" rel="noopener">Spirula Studio</a></span>
+    <span>Dense &amp; Mesh: <a href="https://github.com/cdcseacave/openMVS" target="_blank" rel="noopener">OpenMVS</a></span>
+    <span><a href="https://explore.arrival.space/space/58434958" target="_blank" rel="noopener">Arrival.Space</a></span>
+    <span><a href="https://huggingface.co/datasets/EvertonBraz/covent-garden-3d/tree/main" target="_blank" rel="noopener">Download (HF)</a></span>
+    <span>Capture: Adrian Tsang</span>
+  </div>
+  <div class="info-keys">
+    <strong>Move:</strong> WASD / Arrows · <strong>Run:</strong> Shift · <strong>Jump:</strong> Space<br>
+    <strong>Look:</strong> Drag · <strong>Zoom:</strong> Scroll · <strong>Measure:</strong> M · <strong>Hide UI:</strong> H
+  </div>
+</aside>
+
+<aside class="hud hud-card" id="panel-controls">
+  <div class="pop-section-title">View Mode</div>
+  <div class="seg" role="group" aria-label="Comparison mode" style="width:100%;justify-content:space-between">
+    <button id="mode-compare" class="active" type="button" style="flex:1">Split Slider</button>
+    <button id="mode-layers" type="button" style="flex:1">Layers</button>
+  </div>
+
+  <div class="pop-section-title">Layers</div>
   <label class="chk-row">
     <span><input type="checkbox" id="chk-splat" checked> 3DGS (Spirula)</span>
     <span class="chk-meta" id="meta-splat">Loading…</span>
   </label>
   <label class="chk-row">
-    <span><input type="checkbox" id="chk-mesh" checked> Mesh (OpenMVS)</span>
+    <span><input type="checkbox" id="chk-mesh" checked> Textured Mesh (OpenMVS)</span>
     <span class="chk-meta" id="meta-mesh">Loading…</span>
   </label>
   <label class="chk-row">
-    <span><input type="checkbox" id="chk-cloud"> Dense Cloud (OpenMVS)</span>
+    <span><input type="checkbox" id="chk-cloud"> Point Cloud (OpenMVS)</span>
     <span class="chk-meta" id="meta-cloud">Loading…</span>
   </label>
+
+  <label class="range-wrap" title="Dense point cloud point size">
+    <span>Point size</span>
+    <input type="range" id="pt-size" min="0.015" max="0.11" step="0.002" value="0.062">
+  </label>
+
+  <div class="pop-section-title">Detail Level</div>
+  <div class="seg" role="group" aria-label="Detail level" style="width:100%;justify-content:space-between">
+    <button id="qual-fast" type="button" style="flex:1" title="Lightweight preview">Fast</button>
+    <button id="qual-hd" class="active" type="button" style="flex:1" title="8K Textured Mesh + Full Cloud + 3DGS (recommended)">HD</button>
+    <button id="qual-ultra" type="button" style="flex:1" title="Full 9.98M SH3 3DGS (high VRAM GPUs)">Ultra 9.98M</button>
+  </div>
+
+  <div class="pop-row" style="border-top:1px solid rgba(255,255,255,0.1);padding-top:8px">
+    <label class="chk-row" style="gap:6px">
+      <input type="checkbox" id="chk-avatar" checked> <span>3rd-person character</span>
+    </label>
+    <button id="btn-fps" class="btn-sm" type="button" title="Lock mouse pointer for FPS look (Esc to exit)">FPS Look</button>
+  </div>
 </aside>
 
-<aside class="hud" id="measure-panel">
+<aside class="hud hud-card" id="measure-panel">
   <div class="measure-head">
     <span>3D Ruler (Meters)</span>
     <button id="btn-measure-clear" class="btn-sm" type="button" style="padding:3px 8px;font-size:11px">Clear</button>
@@ -510,42 +573,41 @@
 <div class="hud" id="bg-status"></div>
 
 <div class="hud" id="walk-hint">
-  <div class="wasd" aria-hidden="true">
-    <div class="keycap empty"></div><div class="keycap">W</div><div class="keycap empty"></div>
-    <div class="keycap">A</div><div class="keycap">S</div><div class="keycap">D</div>
-  </div>
   <div class="hint-text">
-    <strong>Move:</strong> WASD / Arrows · <strong>Run:</strong> Shift · <strong>Jump:</strong> Space<br>
-    <strong>Look:</strong> Drag · <strong>Zoom:</strong> Scroll · <strong>Measure:</strong> M
+    <strong>WASD</strong> Move · <strong>Drag</strong> Look · <strong>M</strong> Measure · <strong>H</strong> Hide UI
   </div>
-  <button id="hint-close" type="button" title="Hide controls hint">&times;</button>
+  <button id="hint-close" type="button" title="Hide hint">&times;</button>
 </div>
 
 <footer class="hud" id="bottom-bar">
-  <button class="btn-sm preset-btn" data-preset="stanfords" type="button">Stanfords &amp; Guinness</button>
-  <button class="btn-sm preset-btn" data-preset="conduit" type="button">The Conduit &amp; Pineapple</button>
-  <button class="btn-sm preset-btn" data-preset="mercer" type="button">Mercer Walk</button>
+  <div class="seg" role="group" aria-label="Camera mode">
+    <button id="nav-third" class="active" type="button">3rd</button>
+    <button id="nav-first" type="button">1st</button>
+    <button id="nav-orbit" type="button">Orbit</button>
+  </div>
+  <div class="divider-v"></div>
+  <button class="btn-sm preset-btn" data-preset="stanfords" type="button">Stanfords</button>
+  <button class="btn-sm preset-btn" data-preset="conduit" type="button">Conduit</button>
+  <button class="btn-sm preset-btn" data-preset="mercer" type="button">Mercer</button>
   <button class="btn-sm preset-btn" data-preset="overview" type="button">Overview</button>
   <div class="divider-v"></div>
-  <label class="range-wrap" title="Dense point cloud point size">
-    Pts <input type="range" id="pt-size" min="0.015" max="0.11" step="0.002" value="0.062">
-  </label>
+  <button id="btn-measure" class="btn-sm" type="button" title="3D Measuring Ruler (M)">Measure</button>
 </footer>
 
 <div id="loader">
   <div class="loader-card">
-    <h2>Loading Covent Garden 3D</h2>
-    <p>Streaming fast LOD0 preview first (LidarCamera360 + Spirula Studio + OpenMVS), then upgrading spatial HD tiles seamlessly.</p>
+    <h2>Covent Garden — 3D Comparison</h2>
+    <p>Preparing 3DGS (Spirula Studio), Textured Mesh, and Dense Point Cloud (OpenMVS) from one LidarCamera360 capture.</p>
     <div class="prog-item">
-      <div class="prog-head"><span>Textured Mesh LOD0 (7.2 MB → 8K Tiled)</span><span id="pct-mesh">0%</span></div>
+      <div class="prog-head"><span>Textured Mesh (OpenMVS)</span><span id="pct-mesh">0%</span></div>
       <div class="prog-track"><div class="prog-fill" id="bar-mesh"></div></div>
     </div>
     <div class="prog-item">
-      <div class="prog-head"><span>3D Gaussian Splatting (2.0M · 27.4 MB)</span><span id="pct-splat">0%</span></div>
+      <div class="prog-head"><span>3D Gaussian Splatting (Spirula)</span><span id="pct-splat">0%</span></div>
       <div class="prog-track"><div class="prog-fill" id="bar-splat"></div></div>
     </div>
     <div class="prog-item">
-      <div class="prog-head"><span>Dense Point Cloud Root (3.55 MB → 16 Tiles)</span><span id="pct-cloud">0%</span></div>
+      <div class="prog-head"><span>Dense Point Cloud (OpenMVS)</span><span id="pct-cloud">0%</span></div>
       <div class="prog-track"><div class="prog-fill" id="bar-cloud"></div></div>
     </div>
   </div>
@@ -861,6 +923,55 @@ avatarWorld.add(rimLight);
 const avatarRoot = new THREE.Group();
 avatarWorld.add(avatarRoot);
 
+// Depth-only scene occluder so walls, bollards, and columns hide the 3rd-person character cleanly across all layers
+const occluderMaterial = new THREE.MeshBasicMaterial({
+  colorWrite: false,
+  depthWrite: true,
+  depthTest: true,
+  side: THREE.DoubleSide,
+  polygonOffset: true,
+  polygonOffsetFactor: 2,
+  polygonOffsetUnits: 2,
+});
+const occluderGroup = new THREE.Group();
+occluderGroup.renderOrder = -10;
+avatarWorld.add(occluderGroup);
+
+function buildOccluderFromScene(sourceRoot) {
+  const group = new THREE.Group();
+  if (!sourceRoot) return group;
+  sourceRoot.updateWorldMatrix(true, true);
+  sourceRoot.traverse((obj) => {
+    if (!obj.isMesh || !obj.geometry?.attributes?.position) return;
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute("position", obj.geometry.attributes.position);
+    if (obj.geometry.index) geom.setIndex(obj.geometry.index);
+    geom.computeBoundingSphere();
+    const m = new THREE.Mesh(geom, occluderMaterial);
+    m.matrixAutoUpdate = false;
+    m.matrix.copy(obj.matrixWorld);
+    m.matrixWorld.copy(obj.matrixWorld);
+    m.renderOrder = -10;
+    m.frustumCulled = true;
+    if (geom.boundingSphere) {
+      m.userData.worldSphere = geom.boundingSphere.clone().applyMatrix4(obj.matrixWorld);
+    }
+    group.add(m);
+  });
+  return group;
+}
+
+function replaceOccluder(newGroup) {
+  for (const child of occluderGroup.children) {
+    if (child.geometry) child.geometry.dispose();
+  }
+  occluderGroup.clear();
+  if (!newGroup) return;
+  while (newGroup.children.length) {
+    occluderGroup.add(newGroup.children[0]);
+  }
+}
+
 // Grounded contact shadow (stays on street floor when jumping)
 const shCanvas = document.createElement("canvas");
 shCanvas.width = 64; shCanvas.height = 64;
@@ -872,9 +983,10 @@ shCtx.fillStyle = shGrad;
 shCtx.fillRect(0, 0, 64, 64);
 const shadowMesh = new THREE.Mesh(
   new THREE.PlaneGeometry(0.95, 0.95),
-  new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(shCanvas), transparent: true, opacity: 0.85, depthWrite: false })
+  new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(shCanvas), transparent: true, opacity: 0.85, depthTest: true, depthWrite: false })
 );
 shadowMesh.rotation.x = -Math.PI / 2;
+shadowMesh.renderOrder = 0;
 avatarWorld.add(shadowMesh);
 
 let avatarMixer = null;
@@ -899,8 +1011,11 @@ function loadRealisticAvatar(loader) {
       model.traverse((obj) => {
         if (obj.isMesh || obj.isSkinnedMesh) {
           obj.frustumCulled = false;
+          obj.renderOrder = 1;
           const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
           for (const m of mats) {
+            m.depthTest = true;
+            m.depthWrite = true;
             m.roughnessMap = null;
             m.metalnessMap = null;
             m.metalness = 0.0;
@@ -1044,7 +1159,7 @@ function syncAvatarMesh() {
   avatarRoot.position.copy(charPos);
   avatarRoot.rotation.y = charYaw;
   const airH = Math.max(0, charPos.y - smoothGroundY);
-  shadowMesh.position.set(charPos.x, smoothGroundY + 0.02, charPos.z);
+  shadowMesh.position.set(charPos.x, smoothGroundY + 0.035, charPos.z);
   shadowMesh.scale.setScalar(Math.max(0.45, 1 - airH * 0.35));
   shadowMesh.material.opacity = Math.max(0.25, 0.85 - airH * 0.4);
 }
@@ -1132,6 +1247,11 @@ updateThirdPersonCamera(true);
 
 const keys = new Set();
 window.addEventListener("keydown", (e) => {
+  dismissHintToast();
+  if (e.code === "KeyH" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    setUiHidden(!uiHidden);
+    return;
+  }
   if (e.code === "KeyM" && !e.ctrlKey && !e.metaKey && !e.altKey) {
     setMeasureMode(!measureMode);
     return;
@@ -1162,6 +1282,7 @@ let ptrDownX = 0;
 let ptrDownY = 0;
 let ptrDownBtn = 0;
 stage.addEventListener("pointerdown", (e) => {
+  dismissHintToast();
   ptrDownX = e.clientX;
   ptrDownY = e.clientY;
   ptrDownBtn = e.button;
@@ -1260,23 +1381,26 @@ const raycaster = new THREE.Raycaster();
 const ndcTmp = new THREE.Vector2();
 const projTmp = new THREE.Vector3();
 const pinGeom = new THREE.SphereGeometry(0.055, 12, 10);
-const pinMat = new THREE.MeshBasicMaterial({ color: 0xf4c542 });
-const pinHoverMat = new THREE.MeshBasicMaterial({ color: 0x5eead4 });
-const lineMat = new THREE.LineBasicMaterial({ color: 0xf4c542 });
-const previewMat = new THREE.LineBasicMaterial({ color: 0x5eead4, transparent: true, opacity: 0.85 });
+const pinMat = new THREE.MeshBasicMaterial({ color: 0xf4c542, depthTest: false, depthWrite: false });
+const pinHoverMat = new THREE.MeshBasicMaterial({ color: 0x5eead4, depthTest: false, depthWrite: false });
+const lineMat = new THREE.LineBasicMaterial({ color: 0xf4c542, depthTest: false, depthWrite: false });
+const previewMat = new THREE.LineBasicMaterial({ color: 0x5eead4, transparent: true, opacity: 0.85, depthTest: false, depthWrite: false });
 
 const hoverDot = new THREE.Mesh(new THREE.SphereGeometry(0.042, 10, 8), pinHoverMat);
 hoverDot.visible = false;
+hoverDot.renderOrder = 20;
 rulerGroup.add(hoverDot);
 
 const startPin = new THREE.Mesh(pinGeom, pinMat);
 startPin.visible = false;
+startPin.renderOrder = 20;
 rulerGroup.add(startPin);
 
 const previewLineGeom = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
 const previewLine = new THREE.Line(previewLineGeom, previewMat);
 previewLine.visible = false;
 previewLine.frustumCulled = false;
+previewLine.renderOrder = 20;
 rulerGroup.add(previewLine);
 
 const previewPill = document.createElement("div");
@@ -1368,11 +1492,12 @@ function handleMeasureClick(clientX, clientY) {
     const d = a.distanceTo(b);
     const dy = b.y - a.y;
     const grp = new THREE.Group();
-    const pA = new THREE.Mesh(pinGeom, pinMat); pA.position.copy(a);
-    const pB = new THREE.Mesh(pinGeom, pinMat); pB.position.copy(b);
+    const pA = new THREE.Mesh(pinGeom, pinMat); pA.position.copy(a); pA.renderOrder = 20;
+    const pB = new THREE.Mesh(pinGeom, pinMat); pB.position.copy(b); pB.renderOrder = 20;
     const lineGeom = new THREE.BufferGeometry().setFromPoints([a, b]);
     const line = new THREE.Line(lineGeom, lineMat);
     line.frustumCulled = false;
+    line.renderOrder = 20;
     grp.add(pA, pB, line);
     rulerGroup.add(grp);
 
@@ -1406,24 +1531,65 @@ function projectMeasureLabel(pos3, el) {
   el.style.top = `${y.toFixed(1)}px`;
 }
 
-const topbarEl = document.getElementById("topbar");
+const cornerLeftEl = document.getElementById("corner-left");
+const cornerRightEl = document.getElementById("corner-right");
+const infoPopover = document.getElementById("info-popover");
+const btnInfo = document.getElementById("btn-info");
+const btnSettings = document.getElementById("btn-settings");
+const btnHideUi = document.getElementById("btn-hide-ui");
+const btnRestoreUi = document.getElementById("btn-restore-ui");
+const chkAvatar = document.getElementById("chk-avatar");
+const walkHintEl = document.getElementById("walk-hint");
+
+let settingsOpen = false;
+let infoOpen = false;
+let uiHidden = false;
+
+function dismissHintToast() {
+  if (!walkHintEl || walkHintEl.classList.contains("hidden")) return;
+  walkHintEl.classList.add("fading");
+  setTimeout(() => { walkHintEl.classList.add("hidden"); }, 420);
+}
+setTimeout(dismissHintToast, 4500);
+
 function updateHudOffsets() {
-  if (window.innerWidth <= 860) {
-    pillLeft.style.top = "";
-    pillRight.style.top = "";
-    panelControls.style.top = "";
-    measurePanel.style.top = "";
-    return;
-  }
-  const topPx = Math.round(topbarEl.getBoundingClientRect().bottom + 10);
-  pillLeft.style.top = `${topPx}px`;
-  pillRight.style.top = `${topPx}px`;
-  panelControls.style.top = `${topPx}px`;
-  const rightBottom = viewMode === "compare" ? Math.round(pillRight.getBoundingClientRect().bottom + 8) : topPx;
-  measurePanel.style.top = `${rightBottom}px`;
+  const leftBottom = Math.round(cornerLeftEl.getBoundingClientRect().bottom + 8);
+  const rightBottom = Math.round(cornerRightEl.getBoundingClientRect().bottom + 8);
+  infoPopover.style.top = `${leftBottom}px`;
+  panelControls.style.top = `${rightBottom}px`;
+  const panelBottom = settingsOpen ? Math.round(panelControls.getBoundingClientRect().bottom + 8) : rightBottom;
+  measurePanel.style.top = `${panelBottom}px`;
 }
 updateHudOffsets();
 window.addEventListener("resize", updateHudOffsets);
+
+function setInfoOpen(on) {
+  infoOpen = on;
+  infoPopover.classList.toggle("visible", on);
+  btnInfo.classList.toggle("active", on);
+}
+function setSettingsOpen(on) {
+  settingsOpen = on;
+  panelControls.classList.toggle("visible", on);
+  btnSettings.classList.toggle("active", on);
+  updateHudOffsets();
+}
+function setUiHidden(on) {
+  uiHidden = on;
+  document.body.classList.toggle("ui-hidden", on);
+  btnHideUi.classList.toggle("active", on);
+  if (on) {
+    setInfoOpen(false);
+    setSettingsOpen(false);
+  } else {
+    updateHudOffsets();
+  }
+}
+
+btnInfo.addEventListener("click", () => setInfoOpen(!infoOpen));
+btnSettings.addEventListener("click", () => setSettingsOpen(!settingsOpen));
+btnHideUi.addEventListener("click", () => setUiHidden(true));
+btnRestoreUi.addEventListener("click", () => setUiHidden(false));
 
 function setViewMode(m) {
   viewMode = m;
@@ -1431,21 +1597,22 @@ function setViewMode(m) {
   modeCompareBtn.classList.toggle("active", isCmp);
   modeLayersBtn.classList.toggle("active", !isCmp);
   divider.classList.toggle("hidden", !isCmp);
-  pillLeft.style.display = isCmp ? "flex" : "none";
-  pillRight.style.display = isCmp ? "flex" : "none";
-  panelControls.classList.toggle("visible", !isCmp);
+  pillLeft.style.display = isCmp ? "inline-flex" : "none";
+  pillRight.style.display = isCmp ? "inline-flex" : "none";
+  if (!isCmp && !settingsOpen) setSettingsOpen(true);
   updateHudOffsets();
 }
 modeCompareBtn.addEventListener("click", () => setViewMode("compare"));
 modeLayersBtn.addEventListener("click", () => setViewMode("layers"));
 
 document.getElementById("btn-fps").addEventListener("click", () => {
+  setSettingsOpen(false);
   setNavMode("first");
   stage.requestPointerLock?.();
 });
 
 document.getElementById("hint-close").addEventListener("click", () => {
-  document.getElementById("walk-hint").classList.add("hidden");
+  walkHintEl.classList.add("hidden");
 });
 
 document.querySelectorAll(".preset-btn").forEach((btn) => {
@@ -1523,6 +1690,8 @@ qualUltraBtn.addEventListener("click", () => {
 // Apply optional URL parameters (?preset=overview&left=splat&right=cloud&q=fast&clean=1&avatar=0)
 const qp = new URLSearchParams(window.location.search);
 let showAvatarOverride = qp.get("avatar") !== "0";
+chkAvatar.checked = showAvatarOverride;
+chkAvatar.addEventListener("change", () => { showAvatarOverride = chkAvatar.checked; });
 if (qp.get("left") && ["splat", "mesh", "cloud"].includes(qp.get("left"))) {
   leftLayer = qp.get("left");
   selLeft.value = leftLayer;
@@ -1553,9 +1722,16 @@ function setCleanMode(on) {
   document.querySelectorAll(".hud, #divider, #walk-hint").forEach((el) => {
     el.style.display = on ? "none" : "";
   });
-  if (!on) setViewMode(viewMode);
+  if (on) {
+    btnRestoreUi.style.display = "none";
+  } else {
+    btnRestoreUi.style.display = "";
+    setViewMode(viewMode);
+  }
 }
 if (qp.get("clean") === "1") setCleanMode(true);
+
+let manualRender = false;
 
 window.__viewerApi = {
   applyPreset(name, instant = true) {
@@ -1578,9 +1754,74 @@ window.__viewerApi = {
     setSplit(ratio);
     setViewMode("compare");
   },
+  setSplitRatio(r) { setSplit(Number(r)); },
+  setUiHidden(on) { setUiHidden(Boolean(on)); },
+  setQuality(mode) {
+    if (mode === "fast") qualFastBtn.click();
+    else if (mode === "hd") qualHdBtn.click();
+    else if (mode === "ultra") qualUltraBtn.click();
+  },
+  clearMeasures() {
+    document.getElementById("btn-measure-clear").click();
+  },
+  setManualRender(on) { manualRender = Boolean(on); },
+  stepAvatarMixer(dt) {
+    if (avatarMixer && Number.isFinite(dt) && dt > 0) avatarMixer.update(dt);
+  },
+  setThirdPersonPose({ x, z, charYaw: cy, camYaw: ky, camPitch: kp, camDist: kd, animName, stepAnimDt, smoothDt, fadeDur } = {}) {
+    if (navMode !== "third") setNavMode("third");
+    if (Number.isFinite(x)) charPos.x = x;
+    if (Number.isFinite(z)) charPos.z = z;
+    const targetGroundY = getSmoothGroundY(charPos.x, charPos.y, charPos.z);
+    if (Number.isFinite(smoothDt) && smoothDt > 0) {
+      const kG = 1 - Math.exp(-3.0 * smoothDt);
+      const kC = 1 - Math.exp(-5.0 * smoothDt);
+      smoothGroundY += (targetGroundY - smoothGroundY) * kG;
+      charPos.y += (smoothGroundY - charPos.y) * kC;
+    } else {
+      charPos.y = targetGroundY;
+      smoothGroundY = targetGroundY;
+    }
+    if (Number.isFinite(cy)) charYaw = cy;
+    if (Number.isFinite(ky)) camYaw = ky;
+    if (Number.isFinite(kp)) camPitch = kp;
+    if (Number.isFinite(kd)) camDist = kd;
+    if (animName) fadeToAction(animName, Number.isFinite(fadeDur) ? fadeDur : 0.14);
+    if (avatarMixer && Number.isFinite(stepAnimDt) && stepAnimDt > 0) {
+      avatarMixer.update(stepAnimDt);
+    }
+    syncAvatarMesh();
+    if (Number.isFinite(smoothDt) && smoothDt > 0) {
+      updateThirdPersonCamera(false, smoothDt);
+    } else {
+      updateThirdPersonCamera(true);
+    }
+    return {
+      x: charPos.x,
+      y: charPos.y,
+      z: charPos.z,
+      groundY: smoothGroundY,
+      camY: camera.position.y,
+      anim: activeAnimName,
+      animTime: activeAvatarAction ? activeAvatarAction.time : 0,
+      blocked: voxelGrid ? voxelGrid.isCapsuleBlocked(charPos.x, charPos.y, charPos.z) : false,
+    };
+  },
+  setOrbitPose(posArr, targetArr) {
+    if (navMode !== "orbit") setNavMode("orbit");
+    anim = null;
+    if (Array.isArray(posArr) && posArr.length >= 3) {
+      camera.position.set(posArr[0], posArr[1], posArr[2]);
+    }
+    if (Array.isArray(targetArr) && targetArr.length >= 3) {
+      camera.lookAt(targetArr[0], targetArr[1], targetArr[2]);
+      orbit.target.set(targetArr[0], targetArr[1], targetArr[2]);
+    }
+    orbit.update();
+  },
   setClean(on) { setCleanMode(Boolean(on)); },
-  setShowAvatar(on) { showAvatarOverride = Boolean(on); },
-  closeHint() { document.getElementById("walk-hint").classList.add("hidden"); },
+  setShowAvatar(on) { showAvatarOverride = Boolean(on); chkAvatar.checked = showAvatarOverride; },
+  closeHint() { walkHintEl.classList.add("hidden"); },
   setMeasureMode(on) { setMeasureMode(Boolean(on)); },
   clickMeasureScreen(x, y) { handleMeasureClick(x, y); },
   addMeasurePoints(ax, ay, az, bx, by, bz) {
@@ -1589,11 +1830,12 @@ window.__viewerApi = {
     const d = a.distanceTo(b);
     const dy = b.y - a.y;
     const grp = new THREE.Group();
-    const pA = new THREE.Mesh(pinGeom, pinMat); pA.position.copy(a);
-    const pB = new THREE.Mesh(pinGeom, pinMat); pB.position.copy(b);
+    const pA = new THREE.Mesh(pinGeom, pinMat); pA.position.copy(a); pA.renderOrder = 20;
+    const pB = new THREE.Mesh(pinGeom, pinMat); pB.position.copy(b); pB.renderOrder = 20;
     const lineGeom = new THREE.BufferGeometry().setFromPoints([a, b]);
     const line = new THREE.Line(lineGeom, lineMat);
     line.frustumCulled = false;
+    line.renderOrder = 20;
     grp.add(pA, pB, line);
     rulerGroup.add(grp);
     const pill = document.createElement("div");
@@ -1613,6 +1855,7 @@ window.__viewerApi = {
       meshLod0: ready.mesh,
       splatLod0: ready.splat,
       meshHd: Boolean(meshHdObj),
+      splatHd: Boolean(splatHdObj),
       voxel: Boolean(voxelGrid),
       cloudLoaded: cloudTilesLoaded,
       cloudTotal: cloudTilesTotal,
@@ -1681,7 +1924,7 @@ function updateBanner() {
     }
   }
   if (tasks.length) {
-    bgStatus.textContent = `Streaming HD in background: ${tasks.join(" · ")}…`;
+    bgStatus.textContent = `Loading full detail: ${tasks.join(" · ")}…`;
     bgStatus.className = "hud visible";
   } else {
     bgStatus.className = "hud";
@@ -1769,11 +2012,12 @@ async function loadMeshStage() {
   });
   meshLod0Obj = gltf0.scene;
   meshGroup.add(meshLod0Obj);
+  replaceOccluder(buildOccluderFromScene(meshLod0Obj));
   ready.mesh = true;
   document.getElementById("meta-mesh").textContent = "778K (LOD0)";
   applyQualityVisibility();
   dismissLoaderIfReady();
-  if (qualityMode === "hd") startMeshHdUpgrade();
+  if (qualityMode !== "fast") startMeshHdUpgrade();
 }
 
 function disposeObject3D(root) {
@@ -1805,13 +2049,14 @@ async function startMeshHdUpgrade() {
         if (obj.material) obj.material.side = THREE.DoubleSide;
       }
     });
+    meshHdObj = gltf.scene;
+    meshGroup.add(meshHdObj);
+    replaceOccluder(buildOccluderFromScene(meshHdObj));
     if (meshLod0Obj) {
       meshGroup.remove(meshLod0Obj);
       disposeObject3D(meshLod0Obj);
       meshLod0Obj = null;
     }
-    meshHdObj = gltf.scene;
-    meshGroup.add(meshHdObj);
     document.getElementById("meta-mesh").textContent = "6.48M (8K)";
     applyQualityVisibility();
     updateBanner();
@@ -1879,7 +2124,7 @@ async function loadCloudStage() {
   document.getElementById("meta-cloud").textContent = `${(loadedPts / 1e6).toFixed(2)}M (Root)`;
   dismissLoaderIfReady();
 
-  if (qualityMode === "hd") startCloudTilesUpgrade(loadedPts);
+  if (qualityMode !== "fast") startCloudTilesUpgrade(loadedPts);
 }
 
 async function startCloudTilesUpgrade(initialPts = 0) {
@@ -1977,56 +2222,58 @@ function animate(now) {
     orbit.target.lerpVectors(anim.startTarget, anim.endTarget, k);
     if (u >= 1) anim = null;
   } else if (navMode === "third") {
-    const isSprint = keys.has("ShiftLeft") || keys.has("ShiftRight");
-    const speed = isSprint ? 6.2 : 2.8;
-    tmpFwd.set(0, 0, -1).applyAxisAngle(yAxis, camYaw);
-    tmpRight.set(1, 0, 0).applyAxisAngle(yAxis, camYaw);
-    moveVec.set(0, 0, 0);
-    if (keys.has("KeyW") || keys.has("ArrowUp")) moveVec.add(tmpFwd);
-    if (keys.has("KeyS") || keys.has("ArrowDown")) moveVec.sub(tmpFwd);
-    if (keys.has("KeyD") || keys.has("ArrowRight")) moveVec.add(tmpRight);
-    if (keys.has("KeyA") || keys.has("ArrowLeft")) moveVec.sub(tmpRight);
+    if (!manualRender) {
+      const isSprint = keys.has("ShiftLeft") || keys.has("ShiftRight");
+      const speed = isSprint ? 6.2 : 2.8;
+      tmpFwd.set(0, 0, -1).applyAxisAngle(yAxis, camYaw);
+      tmpRight.set(1, 0, 0).applyAxisAngle(yAxis, camYaw);
+      moveVec.set(0, 0, 0);
+      if (keys.has("KeyW") || keys.has("ArrowUp")) moveVec.add(tmpFwd);
+      if (keys.has("KeyS") || keys.has("ArrowDown")) moveVec.sub(tmpFwd);
+      if (keys.has("KeyD") || keys.has("ArrowRight")) moveVec.add(tmpRight);
+      if (keys.has("KeyA") || keys.has("ArrowLeft")) moveVec.sub(tmpRight);
 
-    const moving = moveVec.lengthSq() > 0;
-    if (moving) {
-      moveVec.normalize();
-      const nx = charPos.x + moveVec.x * speed * dt;
-      const nz = charPos.z + moveVec.z * speed * dt;
-      if (!voxelGrid || !voxelGrid.isCapsuleBlocked(nx, charPos.y, nz)) {
-        charPos.x = nx;
-        charPos.z = nz;
-      } else if (!voxelGrid.isCapsuleBlocked(nx, charPos.y, charPos.z)) {
-        charPos.x = nx;
-      } else if (!voxelGrid.isCapsuleBlocked(charPos.x, charPos.y, nz)) {
-        charPos.z = nz;
+      const moving = moveVec.lengthSq() > 0;
+      if (moving) {
+        moveVec.normalize();
+        const nx = charPos.x + moveVec.x * speed * dt;
+        const nz = charPos.z + moveVec.z * speed * dt;
+        if (!voxelGrid || !voxelGrid.isCapsuleBlocked(nx, charPos.y, nz)) {
+          charPos.x = nx;
+          charPos.z = nz;
+        } else if (!voxelGrid.isCapsuleBlocked(nx, charPos.y, charPos.z)) {
+          charPos.x = nx;
+        } else if (!voxelGrid.isCapsuleBlocked(charPos.x, charPos.y, nz)) {
+          charPos.z = nz;
+        }
+        const targetYaw = Math.atan2(moveVec.x, moveVec.z);
+        charYaw += shortestAngleDiff(charYaw, targetYaw) * Math.min(1, dt * 12);
       }
-      const targetYaw = Math.atan2(moveVec.x, moveVec.z);
-      charYaw += shortestAngleDiff(charYaw, targetYaw) * Math.min(1, dt * 12);
+
+      const targetGroundY = getSmoothGroundY(charPos.x, charPos.y, charPos.z);
+      smoothGroundY += (targetGroundY - smoothGroundY) * (1 - Math.exp(-10 * dt));
+      if (!isGrounded) {
+        charVelY -= 16.5 * dt;
+        if (charVelY > 0 && voxelGrid?.hasCeiling(charPos.x, charPos.y + 1.72, charPos.z)) {
+          charVelY = 0;
+        }
+        charPos.y += charVelY * dt;
+        if (charPos.y <= targetGroundY) {
+          charPos.y = targetGroundY;
+          charVelY = 0;
+          isGrounded = true;
+        }
+      } else {
+        charPos.y += (smoothGroundY - charPos.y) * (1 - Math.exp(-12 * dt));
+      }
+
+      const nextAnim = !isGrounded ? "jump" : moving ? (isSprint ? "run" : "walk") : "idle";
+      fadeToAction(nextAnim, nextAnim === "jump" ? 0.07 : 0.18);
+      if (avatarMixer) avatarMixer.update(dt);
+
+      syncAvatarMesh();
+      updateThirdPersonCamera(false, dt);
     }
-
-    const targetGroundY = getSmoothGroundY(charPos.x, charPos.y, charPos.z);
-    smoothGroundY += (targetGroundY - smoothGroundY) * (1 - Math.exp(-10 * dt));
-    if (!isGrounded) {
-      charVelY -= 16.5 * dt;
-      if (charVelY > 0 && voxelGrid?.hasCeiling(charPos.x, charPos.y + 1.72, charPos.z)) {
-        charVelY = 0;
-      }
-      charPos.y += charVelY * dt;
-      if (charPos.y <= targetGroundY) {
-        charPos.y = targetGroundY;
-        charVelY = 0;
-        isGrounded = true;
-      }
-    } else {
-      charPos.y += (smoothGroundY - charPos.y) * (1 - Math.exp(-12 * dt));
-    }
-
-    const nextAnim = !isGrounded ? "jump" : moving ? (isSprint ? "run" : "walk") : "idle";
-    fadeToAction(nextAnim, nextAnim === "jump" ? 0.07 : 0.18);
-    if (avatarMixer) avatarMixer.update(dt);
-
-    syncAvatarMesh();
-    updateThirdPersonCamera(false, dt);
   } else if (navMode === "first") {
     const speed = (keys.has("ShiftLeft") || keys.has("ShiftRight") ? 8.5 : 3.6) * dt;
     tmpFwd.set(0, 0, -1).applyAxisAngle(yAxis, camYaw);
@@ -2154,6 +2401,16 @@ function animate(now) {
   const showAvatar = navMode === "third" && showAvatarOverride;
   avatarRoot.visible = showAvatar;
   shadowMesh.visible = showAvatar;
+  occluderGroup.visible = showAvatar;
+  if (showAvatar && occluderGroup.children.length > 0) {
+    const charCenter = projTmp.set(charPos.x, charPos.y + 0.9, charPos.z);
+    const corridorMid = moveVec.copy(camera.position).add(charCenter).multiplyScalar(0.5);
+    const corridorR = 0.5 * camera.position.distanceTo(charCenter) + 2.2;
+    for (const child of occluderGroup.children) {
+      const ws = child.userData.worldSphere;
+      child.visible = !ws || ws.center.distanceTo(corridorMid) <= ws.radius + corridorR;
+    }
+  }
   if (showAvatar || measureMode || rulerSegments.length > 0) {
     avatarCanvas.style.display = "block";
     avatarRenderer.render(avatarWorld, camera);
