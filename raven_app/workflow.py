@@ -3226,6 +3226,7 @@ def execute_unified_workflow(
     trim_start: float = 0.0,
     trim_end: float = 0.0,
     trim_end_at: float = 0.0,
+    trim_time_base: str = "lidar",
     recalibrate: bool = True,
     run_spirula: bool = False,
     use_vulkan: bool = True,
@@ -3338,7 +3339,8 @@ def execute_unified_workflow(
         trimmed = trim_dataset_synchronized(
             bag_path, insv_path, output_dir / 'trimmed_input', trim_start_sec=trim_start,
             trim_end_sec=trim_end, end_at_sec=trim_end_at, dt_sync=dt_override,
-            secondary_video_path=secondary_insv_path)
+            secondary_video_path=secondary_insv_path,
+            trim_time_base=trim_time_base)
         bag_path, insv_path = Path(trimmed['bag_path']), Path(trimmed['video_path'])
         if trimmed.get('secondary_video_path'):
             secondary_insv_path = Path(trimmed['secondary_video_path'])

@@ -385,6 +385,8 @@ def parse(argv=None):
     wf.add_argument('--trim-start', type=float, default=0.0, help='Seconds to trim from beginning of dataset')
     wf.add_argument('--trim-end-at', type=float, default=0.0, help='Keep the dataset only until this time (s from the start); overrides --trim-end')
     wf.add_argument('--trim-end', type=float, default=0.0, help='Seconds to trim from end of dataset')
+    wf.add_argument('--trim-time-base', choices=('lidar', 'video-playback'), default='lidar',
+                    help='Whether --trim-start/--trim-end-at/--trim-end are in LiDAR real seconds or video playback seconds (e.g. Insta360 Studio)')
     wf.add_argument('--image-bag',dest='image_bag_path',type=Path,default=None,help='Optional path to IMAGE_*.bag for camera frame extraction')
     wf.add_argument('--use-image-bag',action='store_true',default=False,help='Extract and include camera images from the ROS bag in colorization and 3DGS')
     wf.add_argument('--run-spirula',action='store_true',default=False,help='Run Spirula SfM if not already built')
@@ -544,6 +546,8 @@ def parse(argv=None):
     chunk.add_argument('--trim-end', type=float, default=0.0, help='Optional final seconds to cut before chunking')
     chunk.add_argument('--dt', dest='dt_sync', type=float, default=None, help='Manual time sync offset (seconds; auto-computed if omitted)')
     for cut_parser in (trim, chunk):
+        cut_parser.add_argument('--trim-time-base', choices=('lidar', 'video-playback'), default='lidar',
+                                help='Whether trim bounds are in LiDAR real seconds or video playback seconds (e.g. Insta360 Studio)')
         cut_parser.add_argument('--secondary-insv', type=Path, default=None,
                                 help='Rear-lens file of a dual-file camera (ONE RS / ONE R); a _10_ sibling of a _00_ file is found automatically')
         cut_parser.add_argument('--third-camera', type=Path, default=None,
@@ -1058,6 +1062,7 @@ def run(a):
             trim_start=getattr(a, 'trim_start', 0.0),
             trim_end=getattr(a, 'trim_end', 0.0),
             trim_end_at=getattr(a, 'trim_end_at', 0.0),
+            trim_time_base=getattr(a, 'trim_time_base', 'lidar').replace('-', '_'),
             recalibrate=a.recalibrate,
             run_spirula=a.run_spirula,
             use_vulkan=not a.no_vulkan,
@@ -1240,6 +1245,7 @@ def run(a):
             progress_callback=lambda stage, p: print(f"[{int(p*100):3d}%] {stage}"),
             secondary_video_path=a.secondary_insv,
             auxiliary_cameras=_cut_aux_cameras(a.third_camera),
+            trim_time_base=getattr(a, 'trim_time_base', 'lidar').replace('-', '_'),
         )
         print(f"\nDataset trimmed successfully:")
         print(f"  Bag:   {res['bag_path']} ({res['bag_duration']:.2f}s, {res['bag_messages']} msgs)")
@@ -1263,6 +1269,7 @@ def run(a):
             progress_callback=lambda stage, p: print(f"[{int(p*100):3d}%] {stage}"),
             secondary_video_path=a.secondary_insv,
             auxiliary_cameras=_cut_aux_cameras(a.third_camera),
+            trim_time_base=getattr(a, 'trim_time_base', 'lidar').replace('-', '_'),
         )
         print(f"\nDivided dataset into {len(chunks)} overlapping chunks in {a.output}:")
         for c in chunks:

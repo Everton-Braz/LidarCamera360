@@ -640,5 +640,14 @@
   "Draw a Crop Box first": "Desenhe uma Caixa ROI primeiro",
   "Switch map drag tool to 'Drag: Crop Box ROI' and draw a box on the 2D map.": "Altere a ferramenta do mapa para 'Arrastar: Caixa ROI (Crop Box)' e desenhe uma caixa no mapa 2D.",
   "Applied {mode}: {sel} / {tot} images{cov}": "Aplicado {mode}: {sel} / {tot} imagens{cov}",
-  "Preview ({mode}): would keep {sel} / {tot} images{cov}": "Prévia ({mode}): manteria {sel} / {tot} imagens{cov}"
+  "Preview ({mode}): would keep {sel} / {tot} images{cov}": "Prévia ({mode}): manteria {sel} / {tot} imagens{cov}",
+  "Time reference:": "Referência de tempo:",
+  "LiDAR / Real time (s)": "LiDAR / Tempo real (s)",
+  "Video playback (Insta360 Studio)": "Reprodução do vídeo (Insta360 Studio)",
+  "Choose whether Start/Keep until values are real-world LiDAR seconds or player timeline seconds (e.g. Insta360 Studio for timelapses).": "Escolha se Início/Manter até estão em segundos reais do LiDAR ou na linha do tempo do player (ex.: Insta360 Studio para timelapse).",
+  "Timelapse detected ({cap_fps:.2g} fps): {play_dur} playback in Insta360 Studio = {cap_dur} real time ({speedup:.1f}×).": "Timelapse detectado ({cap_fps:.2g} fps): {play_dur} de reprodução no Insta360 Studio = {cap_dur} em tempo real ({speedup:.1f}×).",
+  "Playback {s_mmss}–{e_mmss} → ~{real_s:.1f}s–{real_e:.1f}s real time (~{frames} frames).": "Reprodução {s_mmss}–{e_mmss} → ~{real_s:.1f}s–{real_e:.1f}s em tempo real (~{frames} frames).",
+  "Real time {s:.1f}s–{e:.1f}s → ~{play_s_mmss}–{play_e_mmss} in Insta360 Studio (~{frames} frames).": "Tempo real {s:.1f}s–{e:.1f}s → ~{play_s_mmss}–{play_e_mmss} no Insta360 Studio (~{frames} frames).",
+  "Video playback times will be aligned to the LiDAR bag using Δt.": "Os tempos de reprodução do vídeo serão alinhados ao bag LiDAR usando Δt.",
+  "Trimmed bag ({b_dur:.1f}s) and timelapse video ({v_dur:.1f}s real / {p_dur:.1f}s playback, {frames} frames) saved to {path}": "Bag ({b_dur:.1f}s) e vídeo timelapse ({v_dur:.1f}s reais / {p_dur:.1f}s reprodução, {frames} frames) cortados e salvos em {path}"
 }

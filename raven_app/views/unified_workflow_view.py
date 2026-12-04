@@ -80,6 +80,8 @@ class UnifiedWorkflowView(QWidget):
         self._recorded_stages = set()
         self._log_fraction = 0.0
         self._log_fraction_start = None
+        self._timelapse_info = None
+        self._timelapse_auto_selected_path = None
         self._progress_timer = QTimer(self)
         self._progress_timer.setInterval(1000)
         self._progress_timer.timeout.connect(self._refresh_workflow_progress)
@@ -381,6 +383,16 @@ class UnifiedWorkflowView(QWidget):
         trim_row.addWidget(self.trim_end_label)
         trim_row.addWidget(self.trim_end_spin)
 
+        self.trim_timebase_label = CaptionLabel(tr("Time reference:"))
+        self.trim_timebase_combo = ComboBox()
+        self.trim_timebase_combo.addItem(tr("LiDAR / Real time (s)"), userData="lidar")
+        self.trim_timebase_combo.addItem(tr("Video playback (Insta360 Studio)"), userData="video_playback")
+        self.trim_timebase_combo.setMinimumWidth(220)
+        self.trim_timebase_combo.setEnabled(False)
+        self.trim_timebase_combo.setToolTip(tr("Choose whether Start/Keep until values are real-world LiDAR seconds or player timeline seconds (e.g. Insta360 Studio for timelapses)."))
+        trim_row.addWidget(self.trim_timebase_label)
+        trim_row.addWidget(self.trim_timebase_combo)
+
         self.btn_export_trim = PushButton(tr("Save Trimmed..."), icon=FluentIcon.CUT)
         self.btn_export_trim.setToolTip(tr("Export the trimmed Bag and Video to a standalone folder."))
         self.btn_export_trim.clicked.connect(self._action_export_trimmed_dataset)
@@ -390,6 +402,15 @@ class UnifiedWorkflowView(QWidget):
         self.btn_chunk_dataset.setToolTip(tr("Divide dataset into overlapping chunks with temporal interpolation."))
         self.btn_chunk_dataset.clicked.connect(self._action_open_chunk_dialog)
         config_layout.addLayout(trim_row)
+
+        self.trim_info_label = CaptionLabel("")
+        self.trim_info_label.setWordWrap(True)
+        self.trim_info_label.setVisible(False)
+        config_layout.addWidget(self.trim_info_label)
+
+        self.trim_start_spin.valueChanged.connect(self._update_trim_preview)
+        self.trim_end_spin.valueChanged.connect(self._update_trim_preview)
+        self.trim_timebase_combo.currentIndexChanged.connect(self._update_trim_preview)
 
         chunk_row = FlowLayout()
         chunk_row.addWidget(self.btn_chunk_dataset)
@@ -946,6 +967,106 @@ class UnifiedWorkflowView(QWidget):
         enabled = bool(state)
         self.trim_start_spin.setEnabled(enabled)
         self.trim_end_spin.setEnabled(enabled)
+        self.trim_timebase_combo.setEnabled(enabled)
+        self._update_trim_preview()
+
+    @staticmethod
+    def _format_mmss(sec: float) -> str:
+        total_tenths = max(0, int(round(float(sec) * 10.0)))
+        mm, tenths = divmod(total_tenths, 600)
+        ss = tenths / 10.0
+        if tenths % 10 == 0:
+            return f"{mm:02d}:{int(ss):02d}"
+        return f"{mm:02d}:{ss:04.1f}"
+
+    def _refresh_timelapse_info(self, path_str: str):
+        p_str = (path_str or "").strip()
+        if not p_str or not Path(p_str).is_file():
+            self._timelapse_info = None
+            if self._timelapse_auto_selected_path is not None:
+                self.trim_timebase_combo.setCurrentIndex(0)
+                self._timelapse_auto_selected_path = None
+            self._update_trim_preview()
+            return
+        try:
+            from raven_app.dataset_trim import inspect_timelapse_timing
+            info = inspect_timelapse_timing(p_str)
+        except Exception:
+            info = None
+        self._timelapse_info = info
+        if info is not None:
+            if p_str != self._timelapse_auto_selected_path:
+                self.trim_timebase_combo.setCurrentIndex(1)
+                self._timelapse_auto_selected_path = p_str
+        elif self._timelapse_auto_selected_path is not None:
+            self.trim_timebase_combo.setCurrentIndex(0)
+            self._timelapse_auto_selected_path = None
+        self._update_trim_preview()
+
+    def _update_trim_preview(self, *args):
+        info = self._timelapse_info
+        mode = self.trim_timebase_combo.currentData() or "lidar"
+        if info is not None:
+            cap_dur = float(info["capture_duration_sec"])
+            play_dur = float(info["playback_duration_sec"])
+            cap_fps = float(info["capture_fps"])
+            speedup = float(info["speedup"])
+            base = tr("Timelapse detected ({cap_fps:.2g} fps): {play_dur} playback in Insta360 Studio = {cap_dur} real time ({speedup:.1f}×).").format(
+                cap_fps=cap_fps,
+                play_dur=self._format_mmss(play_dur),
+                cap_dur=f"{cap_dur:.1f}s ({self._format_mmss(cap_dur)})",
+                speedup=speedup,
+            )
+            if self.trim_chk.isChecked():
+                import numpy as np
+                from raven_app.dataset_trim import estimate_timelapse_conversion
+                start_v = float(self.trim_start_spin.value())
+                end_v = float(self.trim_end_spin.value())
+                times = np.asarray(info.get("capture_times", ()), dtype=np.float64)
+                if mode == "video_playback":
+                    eff_end_play = end_v if end_v > 0 else play_dur
+                    real_s = estimate_timelapse_conversion(info, start_v, from_playback=True)
+                    real_e = estimate_timelapse_conversion(info, eff_end_play, from_playback=True)
+                    if real_e < real_s:
+                        frames = 0
+                    elif len(times):
+                        frames = int(np.searchsorted(times, real_e, side="right") - np.searchsorted(times, real_s, side="left"))
+                    else:
+                        frames = max(0, int(round((real_e - real_s) * cap_fps)) + 1)
+                    conv = tr("Playback {s_mmss}–{e_mmss} → ~{real_s:.1f}s–{real_e:.1f}s real time (~{frames} frames).").format(
+                        s_mmss=self._format_mmss(start_v),
+                        e_mmss=self._format_mmss(eff_end_play),
+                        real_s=real_s,
+                        real_e=real_e,
+                        frames=frames,
+                    )
+                else:
+                    eff_end_real = end_v if end_v > 0 else cap_dur
+                    play_s = estimate_timelapse_conversion(info, start_v, from_playback=False)
+                    play_e = estimate_timelapse_conversion(info, eff_end_real, from_playback=False)
+                    if eff_end_real < start_v:
+                        frames = 0
+                    elif len(times):
+                        frames = int(np.searchsorted(times, eff_end_real, side="right") - np.searchsorted(times, start_v, side="left"))
+                    else:
+                        frames = max(0, int(round((eff_end_real - start_v) * cap_fps)) + 1)
+                    conv = tr("Real time {s:.1f}s–{e:.1f}s → ~{play_s_mmss}–{play_e_mmss} in Insta360 Studio (~{frames} frames).").format(
+                        s=start_v,
+                        e=eff_end_real,
+                        play_s_mmss=self._format_mmss(play_s),
+                        play_e_mmss=self._format_mmss(play_e),
+                        frames=frames,
+                    )
+                self.trim_info_label.setText(f"{base} {conv}")
+            else:
+                self.trim_info_label.setText(base)
+            self.trim_info_label.setVisible(True)
+        elif self.trim_chk.isChecked() and mode == "video_playback":
+            self.trim_info_label.setText(tr("Video playback times will be aligned to the LiDAR bag using Δt."))
+            self.trim_info_label.setVisible(True)
+        else:
+            self.trim_info_label.setText("")
+            self.trim_info_label.setVisible(False)
 
     def _secondary_video_for_cut(self):
         """The second lens file when dual-file INSV is on; None lets the cut find a _10_ partner itself."""
@@ -1022,6 +1143,7 @@ class UnifiedWorkflowView(QWidget):
             return
         trim_start = float(self.trim_start_spin.value()) if self.trim_chk.isChecked() else 0.0
         trim_end = float(self.trim_end_spin.value()) if self.trim_chk.isChecked() else 0.0
+        trim_time_base = self.trim_timebase_combo.currentData() or "lidar"
         dt_val = None
         if self.dt_input.text().strip():
             try: dt_val = float(self.dt_input.text().strip())
@@ -1033,12 +1155,24 @@ class UnifiedWorkflowView(QWidget):
                 trim_start_sec=trim_start, trim_end_sec=0.0, end_at_sec=trim_end, dt_sync=dt_val,
                 secondary_video_path=self._secondary_video_for_cut(),
                 auxiliary_cameras=self._active_aux_camera_configs(),
+                trim_time_base=trim_time_base,
             )
+            if res.get("video_frames") and res.get("video_playback_duration") is not None:
+                msg = tr("Trimmed bag ({b_dur:.1f}s) and timelapse video ({v_dur:.1f}s real / {p_dur:.1f}s playback, {frames} frames) saved to {path}").format(
+                    b_dur=res['bag_duration'],
+                    v_dur=res['video_duration'],
+                    p_dur=res['video_playback_duration'],
+                    frames=res['video_frames'],
+                    path=out_dir,
+                )
+            else:
+                msg = tr("Trimmed bag ({b_dur:.1f}s) and video ({v_dur:.1f}s) saved to {path}").format(
+                    b_dur=res['bag_duration'], v_dur=res['video_duration'], path=out_dir
+                )
             InfoBar.success(
                 title=tr("Dataset Trimmed Successfully"),
-                content=tr("Trimmed bag ({b_dur:.1f}s) and video ({v_dur:.1f}s) saved to {path}").format(
-                    b_dur=res['bag_duration'], v_dur=res['video_duration'], path=out_dir
-                ), parent=self, duration=6000
+                content=msg,
+                parent=self, duration=6000
             )
         except Exception as e:
             InfoBar.error(title=tr("Trimming Failed"), content=str(e), parent=self, duration=6000)
@@ -1055,6 +1189,7 @@ class UnifiedWorkflowView(QWidget):
             return
         trim_start = float(self.trim_start_spin.value()) if self.trim_chk.isChecked() else 0.0
         trim_end = float(self.trim_end_spin.value()) if self.trim_chk.isChecked() else 0.0
+        trim_time_base = self.trim_timebase_combo.currentData() or "lidar"
         dt_val = None
         if self.dt_input.text().strip():
             try: dt_val = float(self.dt_input.text().strip())
@@ -1068,6 +1203,7 @@ class UnifiedWorkflowView(QWidget):
                 trim_start_sec=trim_start, trim_end_sec=0.0, end_at_sec=trim_end, dt_sync=dt_val,
                 secondary_video_path=self._secondary_video_for_cut(),
                 auxiliary_cameras=self._active_aux_camera_configs(),
+                trim_time_base=trim_time_base,
             )
             InfoBar.success(
                 title=tr("Chunks Created Successfully"),
@@ -1308,9 +1444,11 @@ class UnifiedWorkflowView(QWidget):
         p_str = text.strip()
         if not p_str:
             self.secondary_insv_info_label.setText("")
+            self._refresh_timelapse_info("")
             return
         p = Path(p_str)
         if not p.is_file():
+            self._refresh_timelapse_info("")
             return
         name = p.name
         if '_00_' in name or '_10_' in name:
@@ -1337,6 +1475,7 @@ class UnifiedWorkflowView(QWidget):
                 self.secondary_insv_info_label.setText(
                     tr(f"[!] Warning: Partner lens file '{missing}' not found in folder. Please browse manually.")
                 )
+        self._refresh_timelapse_info(self.insv_input.text().strip())
 
     def _on_secondary_insv_changed(self, text):
         sec_str = text.strip()
@@ -1898,6 +2037,8 @@ class UnifiedWorkflowView(QWidget):
                 args.extend(["--trim-start", str(float(self.trim_start_spin.value()))])
             if self.trim_end_spin.value() > 0:
                 args.extend(["--trim-end-at", str(float(self.trim_end_spin.value()))])
+            if (self.trim_timebase_combo.currentData() or "lidar") == "video_playback":
+                args.extend(["--trim-time-base", "video-playback"])
 
         if method_key in ("sfm", "all"):
             args.append("--run-spirula")
@@ -1996,6 +2137,8 @@ class UnifiedWorkflowView(QWidget):
         self._stage_fraction_from_log = False
         self._log_fraction = 0.0
         self._log_fraction_start = None
+        self._timelapse_info = None
+        self._timelapse_auto_selected_path = None
         self._recorded_stages = set()
         for bar in self.step_progress_bars:
             bar.setValue(0)
@@ -2284,6 +2427,16 @@ class UnifiedWorkflowView(QWidget):
         self.dt_caption.setText(tr("Manual Δt (s):"))
         self.fps_caption.setText(tr("Extraction FPS:"))
         self.fps_spin.setToolTip(tr("Extraction rate is capped by the source video. For a 2 fps timelapse, use 2; a higher value does not create extra frames."))
+        self.trim_chk.setText(tr("Trim dataset"))
+        self.trim_start_label.setText(tr("Start at (s):"))
+        self.trim_end_label.setText(tr("Keep until (s, 0 = end):"))
+        self.trim_timebase_label.setText(tr("Time reference:"))
+        self.trim_timebase_combo.setItemText(0, tr("LiDAR / Real time (s)"))
+        self.trim_timebase_combo.setItemText(1, tr("Video playback (Insta360 Studio)"))
+        self.trim_timebase_combo.setToolTip(tr("Choose whether Start/Keep until values are real-world LiDAR seconds or player timeline seconds (e.g. Insta360 Studio for timelapses)."))
+        self.btn_export_trim.setText(tr("Save Trimmed..."))
+        self.btn_chunk_dataset.setText(tr("Divide in Chunks..."))
+        self._update_trim_preview()
         self.method_label.setText(tr("Colorization & Recalibration:"))
 
         cur_idx = self.method_combo.currentIndex()

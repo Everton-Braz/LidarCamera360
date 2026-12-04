@@ -105,6 +105,15 @@ def get_video_duration(video_path: Path | str) -> float:
 
 
 SIDECAR_SUFFIX = ".timelapse.json"
+TRIM_TIME_BASES = ("lidar", "video_playback")
+
+
+def _normalize_trim_time_base(value: str | None) -> str:
+    """Normalize trim time base names from UI, CLI, or Python callers."""
+    raw = str(value or "lidar").strip().lower().replace("-", "_")
+    if raw not in TRIM_TIME_BASES:
+        raise ValueError(f"Unsupported trim_time_base '{value}'. Expected one of {TRIM_TIME_BASES}.")
+    return raw
 
 
 def _ffmpeg_error(stderr: str, lines: int = 6) -> str:
@@ -278,6 +287,102 @@ def _video_packets(video_path: Path | str):
     return np.asarray(pts)[order], np.asarray(key)[order]
 
 
+def inspect_timelapse_timing(video_path: Path | str) -> dict | None:
+    """Return timelapse capture vs. playback timing metadata, or None for normal videos."""
+    cap_times = capture_times(video_path)
+    if cap_times is None or len(cap_times) == 0:
+        return None
+    import av
+    playback_dur = get_video_duration(video_path)
+    avg_rate = 0.0
+    stream_frames = 0
+    try:
+        with av.open(str(video_path)) as container:
+            if container.streams.video:
+                stream = container.streams.video[0]
+                avg_rate = float(stream.average_rate or 0.0)
+                stream_frames = int(stream.frames or 0)
+    except Exception:
+        pass
+    frame_count = min(stream_frames, len(cap_times)) if stream_frames > 0 else len(cap_times)
+    times = np.asarray(cap_times[:frame_count], dtype=np.float64)
+    if len(times) == 0:
+        return None
+    capture_dur = float(times[-1])
+    capture_fps = (1.0 / float(np.median(np.diff(times)))) if len(times) > 1 else 0.0
+    if playback_dur <= 0.0:
+        playback_fps = avg_rate if avg_rate > 0.0 else 30.0
+        playback_dur = float(len(times)) / playback_fps
+    else:
+        playback_fps = avg_rate if avg_rate > 0.0 else (float(len(times)) / playback_dur)
+    speedup = (capture_dur / playback_dur) if playback_dur > 0.0 else 1.0
+    return {
+        "is_timelapse": True,
+        "frame_count": int(len(times)),
+        "capture_duration_sec": capture_dur,
+        "playback_duration_sec": float(playback_dur),
+        "capture_fps": float(capture_fps),
+        "playback_fps": float(playback_fps),
+        "speedup": float(speedup),
+        "capture_times": times,
+    }
+
+
+def playback_to_capture_sec(video_path: Path | str, playback_sec: float, cap_times=None, pts=None) -> float:
+    """Convert container playback seconds (e.g. Insta360 Studio timeline) to real capture seconds."""
+    val = float(playback_sec)
+    if cap_times is None:
+        cap_times = capture_times(video_path)
+    if cap_times is None or len(cap_times) == 0:
+        return val
+    if pts is None:
+        pts, _ = _video_packets(video_path)
+    if len(pts) == 0:
+        play_dur = get_video_duration(video_path)
+        if play_dur > 0.0:
+            return max(0.0, min(float(cap_times[-1]), val * (float(cap_times[-1]) / play_dur)))
+        return val
+    times = np.asarray(cap_times[:len(pts)], dtype=np.float64)
+    return float(np.interp(val, pts[:len(times)], times))
+
+
+def capture_to_playback_sec(video_path: Path | str, capture_sec: float, cap_times=None, pts=None) -> float:
+    """Convert real capture seconds to container playback seconds."""
+    val = float(capture_sec)
+    if cap_times is None:
+        cap_times = capture_times(video_path)
+    if cap_times is None or len(cap_times) == 0:
+        return val
+    if pts is None:
+        pts, _ = _video_packets(video_path)
+    if len(pts) == 0:
+        play_dur = get_video_duration(video_path)
+        cap_dur = float(cap_times[-1])
+        if cap_dur > 0.0 and play_dur > 0.0:
+            return max(0.0, min(play_dur, val * (play_dur / cap_dur)))
+        return val
+    times = np.asarray(cap_times[:len(pts)], dtype=np.float64)
+    return float(np.interp(val, times, pts[:len(times)]))
+
+
+def estimate_timelapse_conversion(info: dict, value_sec: float, *, from_playback: bool) -> float:
+    """Fast UI conversion between playback seconds and capture seconds without packet demuxing."""
+    times = np.asarray(info["capture_times"], dtype=np.float64)
+    n = len(times)
+    if n == 0:
+        return float(value_sec)
+    playback_fps = float(info.get("playback_fps") or 0.0)
+    if playback_fps <= 0.0:
+        play_dur = float(info.get("playback_duration_sec") or 0.0)
+        playback_fps = (n / play_dur) if play_dur > 0.0 else 30.0
+    indices = np.arange(n, dtype=np.float64)
+    if from_playback:
+        idx = float(value_sec) * playback_fps
+        return float(np.interp(idx, indices, times))
+    idx = float(np.interp(float(value_sec), times, indices))
+    return idx / playback_fps
+
+
 def slice_timelapse_video(src_video, dst_video, times, t_start, t_end, ffmpeg_bin="ffmpeg") -> dict:
     """Cut a timelapse video by CAPTURE time. The cut starts on a keyframe so no frame is left without a timestamp,
     and the capture times of the kept frames are written beside the output (rebased to its first frame)."""
@@ -291,7 +396,8 @@ def slice_timelapse_video(src_video, dst_video, times, t_start, t_end, ffmpeg_bi
                          f"(the video covers 0 - {times[-1]:.1f}s)")
     first = int(wanted[0])
     last = int(wanted[-1])
-    first = int(np.nonzero(key[:first + 1])[0][-1])
+    kf_before = np.nonzero(key[:first + 1])[0]
+    first = int(kf_before[-1]) if len(kf_before) else 0
     step = float(np.median(np.diff(pts))) if len(pts) > 1 else 0.0
     dur = (pts[last] - pts[first]) + step
     out = Path(dst_video)
@@ -306,13 +412,19 @@ def slice_timelapse_video(src_video, dst_video, times, t_start, t_end, ffmpeg_bi
         if res.returncode != 0:
             raise RuntimeError(f"FFmpeg slicing failed for {Path(src_video).name}: {_ffmpeg_error(res.stderr)}")
     n_out = len(_video_packets(out)[0])
-    if n_out < last - first + 1:
-        last = first + n_out - 1
+    if n_out != last - first + 1:
+        last = min(len(times) - 1, first + n_out - 1)
     kept = times[first:last + 1]
     Path(str(out) + SIDECAR_SUFFIX).write_text(
         json.dumps({"times": (kept - kept[0]).tolist(), "origin_capture_sec": float(kept[0])}))
-    return {"duration_seconds": float(kept[-1] - kept[0]), "output_path": str(out), "start_sec": float(kept[0]),
-            "frames": int(len(kept)), "timelapse": True}
+    return {
+        "duration_seconds": float(kept[-1] - kept[0]),
+        "playback_duration_seconds": get_video_duration(out),
+        "output_path": str(out),
+        "start_sec": float(kept[0]),
+        "frames": int(len(kept)),
+        "timelapse": True,
+    }
 
 
 def slice_bag(
@@ -435,6 +547,74 @@ def slice_video(
     }
 
 
+def _resolve_bag_trim_bounds(
+    bag_dur: float,
+    video_path: Path | str,
+    cap_times,
+    dt_sync: float,
+    trim_start_sec: float = 0.0,
+    trim_end_sec: float = 0.0,
+    end_at_sec: float | None = None,
+    trim_time_base: str = "lidar",
+) -> tuple[float, float, float]:
+    """Resolve (bag_slice_start, bag_slice_end, effective_trim_end_sec) from LiDAR or video-playback bounds."""
+    time_base = _normalize_trim_time_base(trim_time_base)
+    start_val = max(0.0, float(trim_start_sec))
+    trim_end_val = max(0.0, float(trim_end_sec))
+    end_at_val = float(end_at_sec) if (end_at_sec is not None and float(end_at_sec) > 0) else 0.0
+
+    if time_base == "lidar":
+        bag_start = start_val
+        bag_end = min(bag_dur, end_at_val) if end_at_val > 0 else max(0.0, bag_dur - trim_end_val)
+    else:
+        pts = _video_packets(video_path)[0] if cap_times is not None else None
+        if start_val <= 0.0:
+            bag_start = 0.0
+            t_cap_start = 0.0
+        else:
+            t_cap_start = playback_to_capture_sec(video_path, start_val, cap_times=cap_times, pts=pts)
+            bag_start = max(0.0, t_cap_start - dt_sync)
+
+        if end_at_val > 0.0:
+            t_cap_end = playback_to_capture_sec(video_path, end_at_val, cap_times=cap_times, pts=pts)
+            target_bag_end = t_cap_end - dt_sync
+            if target_bag_end <= 0.0:
+                raise ValueError(
+                    f"Video playback end time {end_at_val:.2f}s (~{t_cap_end:.2f}s real) occurs before "
+                    f"the LiDAR bag starts (dt_sync={dt_sync:+.3f}s)."
+                )
+            bag_end = min(bag_dur, target_bag_end)
+        elif trim_end_val > 0.0:
+            play_dur = float(pts[-1]) if (pts is not None and len(pts)) else get_video_duration(video_path)
+            if trim_end_val >= play_dur:
+                raise ValueError(
+                    f"Video playback trim_end ({trim_end_val:.2f}s) exceeds playback duration ({play_dur:.2f}s)."
+                )
+            t_cap_end = playback_to_capture_sec(video_path, play_dur - trim_end_val, cap_times=cap_times, pts=pts)
+            target_bag_end = t_cap_end - dt_sync
+            if target_bag_end <= 0.0:
+                raise ValueError(
+                    f"Remaining video playback interval ends before the LiDAR bag starts (dt_sync={dt_sync:+.3f}s)."
+                )
+            bag_end = min(bag_dur, target_bag_end)
+        else:
+            t_cap_end = float(cap_times[-1]) if (cap_times is not None and len(cap_times)) else get_video_duration(video_path)
+            bag_end = bag_dur
+
+        if start_val > 0.0 or end_at_val > 0.0 or trim_end_val > 0.0:
+            print(
+                f"[trim] Video playback bounds ({start_val:.2f}s..{end_at_val if end_at_val > 0 else 'end'}) "
+                f"mapped to capture {t_cap_start:.2f}s..{t_cap_end:.2f}s -> LiDAR bag {bag_start:.2f}s..{bag_end:.2f}s "
+                f"(dt_sync={dt_sync:+.3f}s)."
+            )
+
+    if bag_start >= bag_end:
+        raise ValueError(
+            f"Trim settings exceed dataset duration: start={bag_start:.2f}s, end={bag_end:.2f}s, bag={bag_dur:.2f}s"
+        )
+    return bag_start, bag_end, bag_dur - bag_end
+
+
 def trim_dataset_synchronized(
     bag_path: Path | str,
     video_path: Path | str,
@@ -447,6 +627,7 @@ def trim_dataset_synchronized(
     end_at_sec: float | None = None,
     secondary_video_path: Path | str | None = None,
     auxiliary_cameras=None,
+    trim_time_base: str = "lidar",
 ) -> dict:
     """Trim synchronized ROS bag and video from beginning and end.
 
@@ -460,14 +641,16 @@ def trim_dataset_synchronized(
         output_dir: Target directory for trimmed files
         trim_start_sec: Seconds to cut from the beginning
         trim_end_sec: Seconds to cut from the end
-        end_at_sec: Absolute end time (seconds from the bag start) to keep; overrides trim_end_sec when > 0
+        end_at_sec: Absolute end time (seconds from start) to keep; overrides trim_end_sec when > 0
         dt_sync: Time sync offset (t_video = t_lidar + dt_sync). If None, auto-calculated.
         ffmpeg_bin: ffmpeg executable path
         progress_callback: Optional callback(stage, progress_float)
+        trim_time_base: ``"lidar"`` (real-world LiDAR seconds) or ``"video_playback"`` (player/Insta360 Studio seconds)
 
     Returns:
         dict with details of trimmed bag and video, effective times and dt_sync.
     """
+    norm_time_base = _normalize_trim_time_base(trim_time_base)
     bag_path = Path(bag_path)
     video_path = Path(video_path)
     output_dir = Path(output_dir)
@@ -495,26 +678,21 @@ def trim_dataset_synchronized(
     if cap_times is not None:
         print(f"[trim] Timelapse video: {len(cap_times)} frames spanning {video_dur:.1f}s of capture time.")
 
-    trim_start_sec = max(0.0, float(trim_start_sec))
-    trim_end_sec = max(0.0, float(trim_end_sec))
-
-    # Bag target interval
-    bag_slice_start = trim_start_sec
-    bag_slice_end = max(0.0, bag_dur - trim_end_sec)
-    if end_at_sec is not None and float(end_at_sec) > 0:
-        bag_slice_end = min(bag_dur, float(end_at_sec))
-        trim_end_sec = bag_dur - bag_slice_end
-    if bag_slice_start >= bag_slice_end:
-        raise ValueError(
-            f"Trim settings exceed bag duration: start={trim_start_sec}s, end={trim_end_sec}s, bag={bag_dur:.2f}s"
-        )
+    bag_slice_start, bag_slice_end, eff_trim_end = _resolve_bag_trim_bounds(
+        bag_dur, video_path, cap_times, dt_sync,
+        trim_start_sec=trim_start_sec, trim_end_sec=trim_end_sec,
+        end_at_sec=end_at_sec, trim_time_base=norm_time_base,
+    )
+    trim_start_sec = bag_slice_start
+    trim_end_sec = eff_trim_end
     mission_dur = bag_slice_end - bag_slice_start
 
     # Synchronized video interval:
     # t_video = t_lidar + dt_sync
     video_slice_start = max(0.0, bag_slice_start + dt_sync)
     # The video can be shorter than the bag: colour only exists where both overlap.
-    video_slice_dur = min(mission_dur, max(0.0, video_dur - video_slice_start))
+    video_slice_end = min(video_dur, bag_slice_end + dt_sync)
+    video_slice_dur = max(0.0, video_slice_end - video_slice_start)
     if video_slice_dur <= 0:
         raise ValueError(f"The video ({video_dur:.1f}s) ends before the selected LiDAR interval starts "
                          f"(video starts at {video_slice_start:.1f}s).")
@@ -566,6 +744,9 @@ def trim_dataset_synchronized(
     if progress_callback:
         progress_callback("Trim complete", 1.0)
 
+    playback_dur = video_res.get("playback_duration_seconds")
+    if playback_dur is None:
+        playback_dur = video_res["duration_seconds"]
     manifest = {
         "bag_path": str(out_bag),
         "video_path": str(out_video),
@@ -579,8 +760,11 @@ def trim_dataset_synchronized(
         "video_covered_seconds": video_slice_dur,
         "trim_start_sec": trim_start_sec,
         "trim_end_sec": trim_end_sec,
+        "trim_time_base": norm_time_base,
         "bag_duration": bag_res["duration_seconds"],
         "video_duration": video_res["duration_seconds"],
+        "video_playback_duration": playback_dur,
+        "video_frames": video_res.get("frames"),
         "bag_messages": bag_res["messages"],
     }
 
@@ -646,6 +830,7 @@ def split_dataset_into_chunks(
     num_chunks: int = 0,
     secondary_video_path: Path | str | None = None,
     auxiliary_cameras=None,
+    trim_time_base: str = "lidar",
 ) -> list[dict]:
     """Divide a dataset into overlapping chunks with synchronized bag and video.
 
@@ -667,10 +852,12 @@ def split_dataset_into_chunks(
         dt_sync: Time sync offset (auto-computed if None)
         ffmpeg_bin: ffmpeg binary
         progress_callback: Optional progress reporter
+        trim_time_base: ``"lidar"`` or ``"video_playback"`` for the initial trim bounds
 
     Returns:
         List of chunk manifests containing paths and time boundaries
     """
+    norm_time_base = _normalize_trim_time_base(trim_time_base)
     bag_path = Path(bag_path)
     video_path = Path(video_path)
     output_dir = Path(output_dir)
@@ -686,17 +873,16 @@ def split_dataset_into_chunks(
     dt_sync = float(dt_sync or 0.0)
 
     _, _, total_bag_dur = get_bag_time_bounds(bag_path)
-    valid_start = max(0.0, float(trim_start_sec))
-    valid_end = max(0.0, total_bag_dur - float(trim_end_sec))
-    if end_at_sec is not None and float(end_at_sec) > 0:
-        valid_end = min(total_bag_dur, float(end_at_sec))
-    if valid_start >= valid_end:
-        raise ValueError(f"Trim bounds exceed dataset duration: {valid_start}s -> {valid_end}s")
-
-    mission_dur = valid_end - valid_start
     cap_times = capture_times(video_path)
     partner_times = capture_times(partner) if partner is not None and cap_times is not None else None
     video_dur = float(cap_times[-1]) if cap_times is not None else get_video_duration(video_path)
+    valid_start, valid_end, _ = _resolve_bag_trim_bounds(
+        total_bag_dur, video_path, cap_times, dt_sync,
+        trim_start_sec=trim_start_sec, trim_end_sec=trim_end_sec,
+        end_at_sec=end_at_sec, trim_time_base=norm_time_base,
+    )
+
+    mission_dur = valid_end - valid_start
     if num_chunks:
         n = max(1, int(num_chunks))
         chunk_duration_sec = (mission_dur + (n - 1) * overlap_sec) / n
@@ -711,7 +897,8 @@ def split_dataset_into_chunks(
         c_dur = c_end_bag - c_start_bag
 
         c_start_video = max(0.0, c_start_bag + dt_sync)
-        c_video_dur = min(c_dur, max(0.0, video_dur - c_start_video))
+        c_end_video = min(video_dur, c_end_bag + dt_sync)
+        c_video_dur = max(0.0, c_end_video - c_start_video)
         if c_video_dur <= 0:
             print(f"[chunks] {cname}: the video ends before this chunk, skipped (no colour available).")
             continue
@@ -742,6 +929,9 @@ def split_dataset_into_chunks(
         aux_out = (cut_auxiliary_cameras(aux_cameras, chunk_dir, cname, c_start_bag, c_dur, dt_sync,
                                          c_start_video, ffmpeg_bin, primary_video=video_path) if aux_cameras else [])
 
+        playback_dur = video_res.get("playback_duration_seconds")
+        if playback_dur is None:
+            playback_dur = video_res["duration_seconds"]
         item = {
             "name": cname,
             "index": i + 1,
@@ -756,6 +946,8 @@ def split_dataset_into_chunks(
             "bag_duration": bag_res["duration_seconds"],
             "video_start_sec": c_start_video,
             "video_duration": video_res["duration_seconds"],
+            "video_playback_duration": playback_dur,
+            "video_frames": video_res.get("frames"),
             "overlap_sec": overlap_sec if i > 0 else 0.0,
             "dt_sync": dt_sync,
             "dt_sync_trimmed": dt_sync - c_start_video + c_start_bag,
@@ -767,6 +959,7 @@ def split_dataset_into_chunks(
         "dataset_video": str(video_path),
         "dataset_secondary_video": str(partner) if partner else None,
         "dt_sync": dt_sync,
+        "trim_time_base": norm_time_base,
         "chunk_duration_sec": chunk_duration_sec,
         "overlap_sec": overlap_sec,
         "total_chunks": len(chunk_results),
