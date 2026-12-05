@@ -29,7 +29,8 @@ def get_config_path() -> Path:
 def load_config() -> dict:
     """Loads persistent settings or returns default configuration."""
     defaults = {"spirula_path": "", "theme": "dark", "show_extra_formats": False,
-                "show_photogrammetry_export": False, "openmvs_path": "", "realityscan_path": "", "metashape_path": ""}
+                "show_photogrammetry_export": False, "openmvs_path": "", "realityscan_path": "",
+                "metashape_path": "", "recent_projects": []}
     try:
         cfg_path = get_config_path()
         if cfg_path.is_file():
@@ -157,6 +158,47 @@ def validate_tool(tool_type: str, path_str: str) -> tuple[bool, str]:
             return False, f"Process exited with code {res.returncode}"
     except Exception as e:
         return False, str(e)
+
+
+def get_recent_projects(limit: int = 10) -> list[str]:
+    """Return existing recent project folders in MRU order."""
+    raw = load_config().get("recent_projects") or []
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not item:
+            continue
+        p = Path(str(item))
+        if not p.is_dir():
+            continue
+        key = os.path.normcase(str(p.resolve()))
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(str(p))
+        if len(result) >= limit:
+            break
+    return result
+
+
+def add_recent_project(path: Path | str, limit: int = 10) -> list[str]:
+    """Prepend `path` to persistent recent projects and save config."""
+    resolved = str(Path(path).resolve())
+    target_key = os.path.normcase(resolved)
+    existing = [p for p in get_recent_projects(limit=max(limit, 20))
+                if os.path.normcase(str(Path(p).resolve())) != target_key]
+    updated = [resolved] + existing[:max(0, limit - 1)]
+    cfg = load_config()
+    cfg["recent_projects"] = updated
+    save_config(cfg)
+    return updated
+
+
+def clear_recent_projects() -> None:
+    """Clear the persistent recent projects list."""
+    cfg = load_config()
+    cfg["recent_projects"] = []
+    save_config(cfg)
 
 
 def auto_detect_tools() -> dict:

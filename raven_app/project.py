@@ -28,6 +28,8 @@ from raven_app.project_validate import validate_project
 SCHEMA = 'lc360-project'
 VERSION = '1.1'
 PROJECT_FILE = 'project.json'
+WORKSPACE_FILE = 'workspace.json'
+WORKSPACE_SCHEMA = 'lc360-workspace'
 EXPORT_FORMATS = (
     'lc360',
     'pcd', 'laz', 'las',
@@ -954,3 +956,161 @@ def export_from_project(project_dir, formats, dest=None, *, include_images=None,
         made['georef'] = [str(p) for p in out.rglob('*') if p.is_file()]
         log(f'[+] Georeferenced outputs in {out}')
     return made
+
+
+def is_project_dir(path: Path | str) -> bool:
+    """True when `path` is a folder containing a LidarCamera360 manifest, workspace, or run log."""
+    root = Path(path)
+    if not root.is_dir():
+        return False
+    return any((root / name).is_file() for name in (PROJECT_FILE, WORKSPACE_FILE, 'workflow_config.json'))
+
+
+def save_workspace_state(project_dir: Path | str, state: dict) -> Path:
+    """Persist GUI workspace settings atomically in `project_dir / workspace.json`."""
+    root = Path(project_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / WORKSPACE_FILE
+    payload = {
+        'schema': WORKSPACE_SCHEMA,
+        'version': '1.0',
+        'updated_utc': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+        'ui_state': dict(state),
+    }
+    tmp = target.with_name(f'.{target.name}.{os.getpid()}.tmp')
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding='utf-8')
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return target
+
+
+def _pick_existing_path(*candidates: object) -> str:
+    for item in candidates:
+        if isinstance(item, dict):
+            item = item.get('path')
+        if item and isinstance(item, str) and Path(item).exists():
+            return str(Path(item))
+    return ''
+
+
+def load_workspace_state(project_dir: Path | str) -> dict:
+    """Load saved GUI workspace state, or synthesize it from `project.json` and `workflow_config.json`."""
+    root = Path(project_dir).resolve()
+    ws_path = root / WORKSPACE_FILE
+    if ws_path.is_file():
+        try:
+            data = json.loads(ws_path.read_text(encoding='utf-8'))
+            if isinstance(data, dict) and isinstance(data.get('ui_state'), dict):
+                state = dict(data['ui_state'])
+                state.setdefault('output_dir', str(root))
+                return state
+        except (OSError, ValueError):
+            pass
+
+    state: dict = {'output_dir': str(root)}
+    manifest: dict = {}
+    if (root / PROJECT_FILE).is_file():
+        try:
+            manifest = json.loads((root / PROJECT_FILE).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            manifest = {}
+
+    runs_cfg: dict = {}
+    wf_cfg_path = root / 'workflow_config.json'
+    if wf_cfg_path.is_file():
+        try:
+            wf_data = json.loads(wf_cfg_path.read_text(encoding='utf-8'))
+            runs = wf_data.get('runs') or []
+            if runs and isinstance(runs[-1], dict):
+                runs_cfg = runs[-1]
+        except (OSError, ValueError):
+            runs_cfg = {}
+
+    paths_cfg = runs_cfg.get('paths') or {}
+    settings_cfg = runs_cfg.get('settings') or {}
+    capture_cfg = manifest.get('capture') or {}
+
+    lidar_bag = _pick_existing_path(
+        paths_cfg.get('bag'),
+        *sorted(root.glob('LIDAR_*.bag')),
+        *sorted(root.glob('PCL_*.bag')),
+    )
+    image_bag = _pick_existing_path(
+        paths_cfg.get('image_bag'),
+        *sorted(root.glob('IMAGE_*.bag')),
+    )
+    insv = _pick_existing_path(
+        paths_cfg.get('insv'),
+        capture_cfg.get('insv'),
+        *sorted(root.glob('*.insv')),
+        *sorted(root.glob('*.mp4')),
+    )
+    if lidar_bag:
+        state['bag'] = lidar_bag
+    if image_bag:
+        state['image_bag'] = image_bag
+    if insv:
+        state['insv'] = insv
+
+    scanner = str(capture_cfg.get('scanner') or '').lower()
+    if scanner in ('eagle',):
+        state['scanner_index'] = 1
+    elif scanner in ('raven',):
+        state['scanner_index'] = 2
+
+    if 'lio' in settings_cfg:
+        state['lio'] = bool(settings_cfg['lio'])
+    if settings_cfg.get('threads') is not None:
+        state['threads'] = int(settings_cfg['threads'])
+    if settings_cfg.get('lidar_topic'):
+        state['lidar_topic'] = str(settings_cfg['lidar_topic'])
+    if settings_cfg.get('imu_topic'):
+        state['imu_topic'] = str(settings_cfg['imu_topic'])
+    if settings_cfg.get('dt_override_seconds') is not None:
+        state['auto_sync'] = False
+        state['dt'] = str(settings_cfg['dt_override_seconds'])
+
+    fps_map = settings_cfg.get('fps_by_camera') or {}
+    if isinstance(fps_map, dict) and fps_map.get('cam0') is not None:
+        state['fps'] = float(fps_map['cam0'])
+
+    method = str(settings_cfg.get('method') or '').lower()
+    if method in ('sfm', 'direct', 'all'):
+        state['method_index'] = {'sfm': 0, 'direct': 1, 'all': 2}[method]
+
+    photo = settings_cfg.get('photometric') or {}
+    if isinstance(photo, dict) and photo.get('mode') in ('off', 'loglinear', 'ppisp-bilateral'):
+        state['photometric'] = photo['mode']
+        if photo.get('parameters'):
+            state['photometric_params'] = str(photo['parameters'])
+
+    if 'recalibrate' in settings_cfg:
+        state['recalibrate'] = bool(settings_cfg['recalibrate'])
+    rig_rel = capture_cfg.get('rig_profile') or runs_cfg.get('rig_profile')
+    if rig_rel:
+        rig_candidate = (root / rig_rel) if not Path(str(rig_rel)).is_absolute() else Path(str(rig_rel))
+        state['rig_profile'] = str(rig_candidate if rig_candidate.exists() else Path(str(rig_rel)).name)
+
+    masks_cfg = settings_cfg.get('masks') or {}
+    if 'generate_person_masks' in masks_cfg:
+        state['mask_persons'] = bool(masks_cfg['generate_person_masks'])
+    if masks_cfg.get('backend') in ('vulkan', 'tensorrt'):
+        state['mask_backend'] = masks_cfg['backend']
+    if settings_cfg.get('operator_radius_m') is not None:
+        state['operator_radius'] = float(settings_cfg['operator_radius_m'])
+    if 'use_vulkan' in settings_cfg:
+        state['vulkan'] = bool(settings_cfg['use_vulkan'])
+
+    deliv = settings_cfg.get('deliverables') or {}
+    if 'ply' in deliv:
+        state['export_ply'] = bool(deliv['ply'])
+    if 'pcd' in deliv:
+        state['export_pcd'] = bool(deliv['pcd'])
+    if 'colmap_3dgs' in deliv:
+        state['export_colmap'] = bool(deliv['colmap_3dgs'])
+    if settings_cfg.get('seed_percent') is not None:
+        state['seed_percent'] = int(round(float(settings_cfg['seed_percent'])))
+
+    return state

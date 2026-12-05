@@ -3,7 +3,8 @@ import json
 import re
 import time
 from pathlib import Path
-from PyQt6.QtCore import Qt, QTimer
+from typing import Optional
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFileDialog, QFrame, QDialog,
     QMessageBox, QSlider, QSizePolicy
@@ -50,6 +51,8 @@ class UnifiedWorkflowView(QWidget):
     Workflow: Video Extraction -> SLAM -> Gyro Sync -> Colorization -> Deliverables
     Outputs: .PLY, .PCD, and COLMAP Dataset ready for 3DGS Training.
     """
+
+    project_run_completed = pyqtSignal(str)
 
     def __init__(self, runner: ProcessRunner, parent=None):
         super().__init__(parent)
@@ -862,6 +865,166 @@ class UnifiedWorkflowView(QWidget):
         content.setAutoFillBackground(False)
         main_layout.addWidget(scroll)
 
+    def get_workspace_state(self) -> dict:
+        """Capture input paths and pipeline/deliverable controls for project workspace persistence."""
+        return {
+            "bag": self.bag_input.text().strip(),
+            "image_bag": self.image_bag_input.text().strip(),
+            "use_bag_images": bool(self.use_bag_images_chk.isChecked()),
+            "insv": self.insv_input.text().strip(),
+            "dual_insv": bool(self.dual_insv_chk.isChecked()),
+            "secondary_insv": self.secondary_insv_input.text().strip(),
+            "output_dir": self.out_input.text().strip(),
+            "third_cameras": [cfg.to_dict() for cfg in self.third_camera_configs],
+            "scanner_index": int(self.scanner_combo.currentIndex()),
+            "lio": bool(self.lio_switch.isChecked()),
+            "threads": int(self.threads_spin.value()),
+            "lidar_topic": self.lidar_topic.text().strip(),
+            "imu_topic": self.imu_topic.text().strip(),
+            "auto_sync": bool(self.auto_sync_chk.isChecked()),
+            "dt": self.dt_input.text().strip(),
+            "fps": float(self.fps_spin.value()),
+            "trim": bool(self.trim_chk.isChecked()),
+            "trim_start": float(self.trim_start_spin.value()),
+            "trim_end": float(self.trim_end_spin.value()),
+            "trim_timebase": str(self.trim_timebase_combo.currentData() or "lidar"),
+            "method_index": int(self.method_combo.currentIndex()),
+            "photometric": str(self.photometric_combo.currentData() or "off"),
+            "photometric_params": self.photometric_params_input.text().strip(),
+            "recalibrate": bool(self.recalibrate_chk.isChecked()),
+            "rig_profile": str(self.rig_profile_combo.currentData() or ""),
+            "rig_refine": str(self.rig_refine_combo.currentData() or "photometric"),
+            "time_window": float(self.time_window_spin.value()),
+            "revisit_refinement": bool(self.revisit_refinement_chk.isChecked()),
+            "remove_dynamic": bool(self.remove_dynamic_chk.isChecked()),
+            "coverage_mode": str(self.coverage_mode_combo.currentData() or "auto"),
+            "coverage_overlap": int(self.coverage_overlap_spin.value()),
+            "coverage_views": int(self.coverage_views_spin.value()),
+            "coverage_every_n": int(self.coverage_every_n_spin.value()),
+            "coverage_percent": int(self.coverage_percent_spin.value()),
+            "coverage_scope": str(self.coverage_scope_combo.currentData() or "all"),
+            "mask_persons": bool(self.mask_persons_chk.isChecked()),
+            "mask_backend": str(self.mask_backend_combo.currentData() or "tensorrt"),
+            "operator_radius": float(self.operator_radius_spin.value()),
+            "vulkan": bool(self.vulkan_chk.isChecked()),
+            "export_ply": bool(self.chk_ply.isChecked()),
+            "export_pcd": bool(self.chk_pcd.isChecked()),
+            "export_colmap": bool(self.chk_colmap.isChecked()),
+            "export_dense": bool(self.chk_dense.isChecked()),
+            "dense_quality": str(self.dense_quality_combo.currentData() or "balanced"),
+            "dense_mesh": bool(self.chk_dense_mesh.isChecked()),
+            "dense_mesh_opt": bool(self.chk_dense_mesh_opt.isChecked()),
+            "seed_percent": int(self.seed_percent_spin.value()),
+        }
+
+    def apply_workspace_state(self, state: dict, *, project_dir: Optional[Path] = None) -> None:
+        """Restore input paths and pipeline settings from a workspace state dictionary."""
+        from raven_app.third_camera import ThirdCameraConfig
+        state = dict(state or {})
+
+        def _set_combo_data(combo, data, default_idx=0):
+            idx = combo.findData(data)
+            if idx < 0:
+                idx = default_idx
+            if 0 <= idx < combo.count():
+                combo.setCurrentIndex(idx)
+
+        self.bag_input.setText(str(state.get("bag", "") or ""))
+        self.image_bag_input.setText(str(state.get("image_bag", "") or ""))
+        self.use_bag_images_chk.setChecked(bool(state.get("use_bag_images", False)))
+        self.dual_insv_chk.setChecked(bool(state.get("dual_insv", False)))
+        self.secondary_insv_input.setText(str(state.get("secondary_insv", "") or ""))
+        self.insv_input.setText(str(state.get("insv", "") or ""))
+        target_out = str(project_dir) if project_dir is not None else str(state.get("output_dir", "") or "")
+        self.out_input.setText(target_out)
+
+        raw_aux = state.get("third_cameras")
+        self.third_camera_configs = []
+        if isinstance(raw_aux, list):
+            for entry in raw_aux:
+                if isinstance(entry, dict):
+                    self.third_camera_configs.append(ThirdCameraConfig.from_dict(entry))
+        self._refresh_aux_sources_ui()
+
+        scanner_idx = int(state.get("scanner_index", 0))
+        if 0 <= scanner_idx < self.scanner_combo.count():
+            self.scanner_combo.setCurrentIndex(scanner_idx)
+        self.lio_switch.setChecked(bool(state.get("lio", True)))
+        self.threads_spin.setValue(int(state.get("threads", 4)))
+        self.lidar_topic.setText(str(state.get("lidar_topic") or "/vanjee_722z"))
+        self.imu_topic.setText(str(state.get("imu_topic") or "/vanjee_imu_packets"))
+        self.auto_sync_chk.setChecked(bool(state.get("auto_sync", True)))
+        self.dt_input.setText(str(state.get("dt", "") or ""))
+        self.fps_spin.setValue(float(state.get("fps", 2.0)))
+
+        self.trim_chk.setChecked(bool(state.get("trim", False)))
+        self.trim_start_spin.setValue(float(state.get("trim_start", 0.0)))
+        self.trim_end_spin.setValue(float(state.get("trim_end", 0.0)))
+        _set_combo_data(self.trim_timebase_combo, state.get("trim_timebase", "lidar"), 0)
+
+        method_idx = int(state.get("method_index", 0))
+        if 0 <= method_idx < self.method_combo.count():
+            self.method_combo.setCurrentIndex(method_idx)
+        _set_combo_data(self.photometric_combo, state.get("photometric", "off"), 0)
+        self.photometric_params_input.setText(str(state.get("photometric_params", "") or ""))
+        self.recalibrate_chk.setChecked(bool(state.get("recalibrate", True)))
+
+        self._populate_rig_profiles()
+        rig_val = str(state.get("rig_profile", "") or "").strip()
+        if rig_val:
+            matched_idx = -1
+            rig_name = Path(rig_val).name
+            for i in range(self.rig_profile_combo.count()):
+                item_val = str(self.rig_profile_combo.itemData(i) or "")
+                if item_val and (item_val == rig_val or Path(item_val).name == rig_name):
+                    matched_idx = i
+                    break
+            if matched_idx >= 0:
+                self.rig_profile_combo.setCurrentIndex(matched_idx)
+
+        _set_combo_data(self.rig_refine_combo, state.get("rig_refine", "photometric"), 0)
+        self.time_window_spin.setValue(float(state.get("time_window", 6.0)))
+        self.revisit_refinement_chk.setChecked(bool(state.get("revisit_refinement", True)))
+        self.remove_dynamic_chk.setChecked(bool(state.get("remove_dynamic", True)))
+
+        _set_combo_data(self.coverage_mode_combo, state.get("coverage_mode", "auto"), 1)
+        self.coverage_overlap_spin.setValue(int(state.get("coverage_overlap", 65)))
+        self.coverage_views_spin.setValue(int(state.get("coverage_views", 3)))
+        self.coverage_every_n_spin.setValue(int(state.get("coverage_every_n", 2)))
+        self.coverage_percent_spin.setValue(int(state.get("coverage_percent", 50)))
+        _set_combo_data(self.coverage_scope_combo, state.get("coverage_scope", "all"), 0)
+
+        _set_combo_data(self.mask_backend_combo, state.get("mask_backend", "tensorrt"), 1)
+        self.operator_radius_spin.setValue(float(state.get("operator_radius", DEFAULT_OPERATOR_RADIUS_M)))
+        self.mask_persons_chk.setChecked(bool(state.get("mask_persons", True)))
+        self.vulkan_chk.setChecked(bool(state.get("vulkan", True)))
+
+        self.chk_ply.setChecked(bool(state.get("export_ply", True)))
+        self.chk_pcd.setChecked(bool(state.get("export_pcd", False)))
+        self.chk_colmap.setChecked(bool(state.get("export_colmap", True)))
+        self.chk_dense.setChecked(bool(state.get("export_dense", False)))
+        _set_combo_data(self.dense_quality_combo, state.get("dense_quality", "balanced"), 1)
+        self.chk_dense_mesh.setChecked(bool(state.get("dense_mesh", True)))
+        self.chk_dense_mesh_opt.setChecked(bool(state.get("dense_mesh_opt", True)))
+        self.seed_percent_spin.setValue(int(state.get("seed_percent", 100)))
+
+        self._update_coverage_controls()
+        self._update_photometric_controls()
+        self._toggle_seed_export_controls()
+        self._refresh_mask_resource_state()
+        self._refresh_seed_point_estimate()
+
+    def reset_to_defaults(self, *, output_dir: str = "") -> None:
+        """Reset inputs and restore the current application default settings."""
+        self.mask_config = None
+        self._camera_selection_path = None
+        self._seed_actual_export_count = None
+        self._seed_full_point_count = None
+        self._seed_actual_export_percent = None
+        self.mask_settings_btn.setText(tr('Mask settings...'))
+        self.coverage_status_label.setText("")
+        self.apply_workspace_state({"output_dir": output_dir}, project_dir=Path(output_dir) if output_dir else None)
+
     def _connect_signals(self):
         self.runner.started.connect(self._on_job_started)
         self.runner.finished.connect(self._on_job_finished)
@@ -1216,16 +1379,18 @@ class UnifiedWorkflowView(QWidget):
         except Exception as e:
             InfoBar.error(title=tr("Chunking Failed"), content=str(e), parent=self, duration=6000)
 
-    def _action_export_from_project(self):
+    def _action_export_from_project(self, project_dir=None):
         from PyQt6.QtWidgets import QFileDialog, QDialog, QDialogButtonBox, QScrollArea, QWidget, QVBoxLayout as _V
         from raven_app.project import (
             EXPORT_FORMATS, EXPORT_LABELS, PROJECT_FILE, audit_workspace, cleanup_workspace, export_from_project,
         )
-        default_dir = self.out_input.text().strip()
-        start_dir = default_dir if default_dir and Path(default_dir).is_dir() else ""
-        folder = QFileDialog.getExistingDirectory(self, tr("Project folder (contains project.json)"), start_dir)
-        if not folder:
-            return
+        folder = str(project_dir).strip() if isinstance(project_dir, (str, Path)) else ""
+        if not folder or not Path(folder).is_dir():
+            default_dir = self.out_input.text().strip()
+            start_dir = default_dir if default_dir and Path(default_dir).is_dir() else ""
+            folder = QFileDialog.getExistingDirectory(self, tr("Project folder (contains project.json)"), start_dir)
+            if not folder:
+                return
         if not (Path(folder) / PROJECT_FILE).is_file():
             InfoBar.error(title=tr("Not a project"), content=tr("project.json was not found in that folder."),
                           parent=self, duration=5000)
@@ -1241,6 +1406,8 @@ class UnifiedWorkflowView(QWidget):
         inner_box = _V(inner)
         checks = {}
         for fmt in EXPORT_FORMATS:
+            if fmt == 'lc360':
+                continue
             checks[fmt] = CheckBox(tr(EXPORT_LABELS[fmt]))
             inner_box.addWidget(checks[fmt])
         inner_box.addStretch(1)
@@ -2174,6 +2341,7 @@ class UnifiedWorkflowView(QWidget):
                 duration=6000,
                 parent=self
             )
+            self.project_run_completed.emit(self.out_input.text().strip())
         elif code == 130:
             self.status_title.setText("Status: Cancelled & Flushed")
             self.status_desc.setText("Workflow cancelled by user. Completed steps and partial data are saved.")
