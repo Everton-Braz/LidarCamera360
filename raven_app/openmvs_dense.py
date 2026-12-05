@@ -316,21 +316,16 @@ def _precompute_pinhole_sky_spec(spec):
     return sw, sh, fx_s, fy_s, cx_s, cy_s, srays
 
 
-def sky_mask(photo, R, C, surface, rays, theta, *, spec=None, valid_mask=None, precomputed_pinhole=None):
-    """Sky pixels of a fisheye or pinhole photo (h,w,3): bright, colourless or blue, above the horizon and where no
-    LiDAR return lies, connected to a patch far from every return. Left in, it fills the gaps of rooflines and
-    bleeds into walls.
+def sky_lidar_support(R, C, surface, rays, theta, *, spec=None, valid_mask=None, precomputed_pinhole=None):
+    """Pure-LiDAR geometric sky check at `(sh, sw)` before decoding any image.
 
-    For fisheye (`spec is None` or `spec['kind'] == 'fisheye'`), `rays`, `theta` are equidistant_rays(SKY_SIZE).
-    For pinhole (`spec['kind'] == 'pinhole'`), `rays` and `theta` are ignored and computed from `spec`.
-    When `valid_mask` (bool (h,w)) is provided, pixels outside it (e.g. BORDER_REPLICATE edges) are excluded from
-    both seed statistics and the returned mask.
-    `surface` are LiDAR points with z up."""
+    Returns ``None`` when no open sky patch exists far from LiDAR returns, or
+    ``(hit, up, far, inside, sw, sh, valid_bool)`` for :func:`sky_mask`.
+    ``valid_mask`` may be passed either at ``(sh, sw)`` or at full photo resolution.
+    """
     import cv2
-    ph, pw = photo.shape[:2]
-    none = np.zeros((ph, pw), bool)
     if not len(surface):
-        return none
+        return None
     d = surface - C
     Xc = d[:, 0:1] * R[:, 0] + d[:, 1:2] * R[:, 1] + d[:, 2:3] * R[:, 2]
     is_pinhole = spec is not None and spec.get('kind') == 'pinhole'
@@ -353,9 +348,10 @@ def sky_mask(photo, R, C, surface, rays, theta, *, spec=None, valid_mask=None, p
     valid_bool = None
     if valid_mask is not None:
         valid_bool = np.asarray(valid_mask, dtype=bool)
-        if valid_bool.shape != (ph, pw):
-            raise ValueError(f'valid_mask shape {valid_bool.shape} does not match photo shape {(ph, pw)}')
-        valid_small = cv2.resize(valid_bool.astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST) > 0
+        if valid_bool.shape == (sh, sw):
+            valid_small = valid_bool
+        else:
+            valid_small = cv2.resize(valid_bool.astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST) > 0
         inside = inside & valid_small
     hit = np.zeros((sh, sw), np.uint8)
     hit[q[ok, 1], q[ok, 0]] = 1
@@ -363,7 +359,34 @@ def sky_mask(photo, R, C, surface, rays, theta, *, spec=None, valid_mask=None, p
     up = (srays[:, 0] * R[0, 2] + srays[:, 1] * R[1, 2] + srays[:, 2] * R[2, 2]).reshape(sh, sw)
     far = inside & (up > 0.25) & (cv2.dilate(hit, np.ones((15, 15), np.uint8)) == 0)
     if not ok.any() or far.sum() < 50:
+        return None
+    return hit, up, far, inside, sw, sh, valid_bool
+
+
+def sky_mask(photo, R, C, surface, rays, theta, *, spec=None, valid_mask=None,
+             precomputed_pinhole=None, lidar_support=None):
+    """Sky pixels of a fisheye or pinhole photo (h,w,3): bright, colourless or blue, above the horizon and where no
+    LiDAR return lies, connected to a patch far from every return. Left in, it fills the gaps of rooflines and
+    bleeds into walls.
+
+    For fisheye (`spec is None` or `spec['kind'] == 'fisheye'`), `rays`, `theta` are equidistant_rays(SKY_SIZE).
+    For pinhole (`spec['kind'] == 'pinhole'`), `rays` and `theta` are ignored and computed from `spec`.
+    When `valid_mask` (bool (h,w)) is provided, pixels outside it (e.g. BORDER_REPLICATE edges) are excluded from
+    both seed statistics and the returned mask.
+    `surface` are LiDAR points with z up."""
+    import cv2
+    ph, pw = photo.shape[:2]
+    none = np.zeros((ph, pw), bool)
+    if lidar_support is None:
+        if valid_mask is not None and np.asarray(valid_mask).shape != (ph, pw):
+            raise ValueError(f'valid_mask shape {np.asarray(valid_mask).shape} does not match photo shape {(ph, pw)}')
+        lidar_support = sky_lidar_support(
+            R, C, surface, rays, theta,
+            spec=spec, valid_mask=valid_mask, precomputed_pinhole=precomputed_pinhole,
+        )
+    if lidar_support is None:
         return none
+    hit, up, far, inside, sw, sh, valid_bool = lidar_support
     small = cv2.resize(photo, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.int16)
     bright = 0.6 * np.median(small.max(axis=2)[far])
 
@@ -390,7 +413,7 @@ def sky_mask(photo, R, C, surface, rays, theta, *, spec=None, valid_mask=None, p
     # one coarse pixel wider, then cut at the real edge of the roof
     wide = cv2.dilate(sky.astype(np.uint8), np.ones((3, 3), np.uint8))
     mask = (cv2.resize(wide, (pw, ph), interpolation=cv2.INTER_NEAREST) > 0) & skyish(photo)
-    if valid_bool is not None:
+    if valid_bool is not None and valid_bool.shape == (ph, pw):
         mask &= valid_bool
     return mask
 

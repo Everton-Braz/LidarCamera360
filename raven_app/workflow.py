@@ -3918,6 +3918,15 @@ def execute_unified_workflow(
             sfm_masks = generate_person_masks(
                 output_dir, model_path=mask_model, threshold=mask_threshold, margin=mask_margin,
                 mask_config=mask_config, backend=mask_backend)
+        if dt_locked and raw_trj.is_file() and raw_pcd.is_file():
+            try:
+                from raven_app.sky_masks import prepare_sfm_sky_masks
+                sfm_masks = prepare_sfm_sky_masks(
+                    output_dir, calib, fps=fps, dt_sync=dt_sync,
+                    base_masks_dir=sfm_masks, threads=min(12, max(4, os.cpu_count() or 8)),
+                )
+            except Exception as exc:
+                print(f"[!] Pre-SfM sky masking skipped: {exc}")
         try:
             rebuilt = pipeline.run_spirula_sfm_auto(
                 output_dir, auxiliary_cameras=third_cfgs, force_rebuild=frames_changed or rebuild_sfm,
@@ -3948,6 +3957,13 @@ def execute_unified_workflow(
             third_cfgs, output_dir / "third_camera_calibrated.json")
 
     if sparse_bin.is_file() and not (method == 'direct' and third_cfgs):
+        sfm_alignment_failed = False
+        timelapse_fallback_allowed = (
+            bool(dt_locked)
+            and calib is not None
+            and Path(calib).is_file()
+            and validate_calibration_file(calib, reference_profile=reference_profile)
+        )
         print("[*] Performing Metric Sim(3) Alignment (Spirula COLMAP -> LiDAR Ground Truth)...")
         try:
             align_data = pipeline.align_colmap_to_lidar(
@@ -3977,24 +3993,66 @@ def execute_unified_workflow(
                       "this is above the requested 1.5–2 cm wall-thickness precision.")
                 print("[QUALITY WARNING] SfM alignment calibrates camera poses; geometric correction is independently validated in the SLAM stage.")
         except Exception as e:
-            if is_timelapse:
+            sfm_alignment_failed = True
+            if is_timelapse and not timelapse_fallback_allowed:
                 raise RuntimeError(f'Timelapse alignment failed: {e}') from e
-            print(f"[!] Metric alignment notice: {e}")
+            if is_timelapse and timelapse_fallback_allowed:
+                (output_dir / "colmap_to_lidar_alignment.json").write_text(
+                    json.dumps({
+                        'quality_status': 'rejected',
+                        'valid': False,
+                        'frame_time_source': 'insv_timelapse',
+                        'rejection_reason': str(e),
+                    }, indent=2),
+                    encoding='utf-8',
+                )
+                run_record['timelapse_direct_fallback'] = {
+                    'stage': 'alignment',
+                    'reason': str(e),
+                    'dt_sync_seconds': float(dt_sync),
+                    'synchronization_source': run_record.get('synchronization_source'),
+                    'calibration': str(calib),
+                }
+                _persist_workflow_run(output_dir, run_record)
+                print(
+                    f"[!] Timelapse SfM alignment failed ({e}); falling back to direct SLAM trajectory + "
+                    f"calibrated rig (Δt = {dt_sync:.4f}s, source={run_record.get('synchronization_source')})."
+                )
+            else:
+                print(f"[!] Metric alignment notice: {e}")
 
         if recalibrate:
-            print("[*] Auto-Recalibrating spatial mounting extrinsics (T_LC0, T_LC1) from SfM...")
-            try:
-                cal_res = pipeline.recalibrate_from_sfm(output_dir, fps=fps, reference_profile=reference_profile)
-                if cal_res is None or not (output_dir / "rig_calibration.json").is_file():
-                    calib = resolve_calibration_file(output_dir, is_eagle=is_eagle, profile=profile)
-                    print(f"[*] Recalibration was rejected or unavailable; using: {calib}")
-                else:
-                    calib = output_dir / "rig_calibration.json"
-            except Exception as e:
-                if is_timelapse:
-                    raise RuntimeError(f'Timelapse rig calibration failed: {e}') from e
-                print(f"[!] Extrinsics recalibration notice: {e}")
-                calib = resolve_calibration_file(output_dir, is_eagle=is_eagle, profile=profile)
+            if sfm_alignment_failed:
+                calib = resolve_calibration_file(output_dir, is_eagle=is_eagle, calib_json=calib_json, profile=profile)
+                print(f"[*] Skipping SfM-based rig recalibration after alignment failure; using: {calib}")
+            else:
+                print("[*] Auto-Recalibrating spatial mounting extrinsics (T_LC0, T_LC1) from SfM...")
+                try:
+                    cal_res = pipeline.recalibrate_from_sfm(output_dir, fps=fps, reference_profile=reference_profile)
+                    if cal_res is None or not (output_dir / "rig_calibration.json").is_file():
+                        calib = resolve_calibration_file(output_dir, is_eagle=is_eagle, profile=profile)
+                        print(f"[*] Recalibration was rejected or unavailable; using: {calib}")
+                    else:
+                        calib = output_dir / "rig_calibration.json"
+                except Exception as e:
+                    if is_timelapse and not timelapse_fallback_allowed:
+                        raise RuntimeError(f'Timelapse rig calibration failed: {e}') from e
+                    if is_timelapse and timelapse_fallback_allowed:
+                        run_record['timelapse_direct_fallback'] = {
+                            'stage': 'rig_calibration',
+                            'reason': str(e),
+                            'dt_sync_seconds': float(dt_sync),
+                            'synchronization_source': run_record.get('synchronization_source'),
+                            'calibration': str(calib),
+                        }
+                        _persist_workflow_run(output_dir, run_record)
+                        print(
+                            f"[!] Timelapse SfM rig calibration failed ({e}); falling back to calibrated rig "
+                            f"(Δt = {dt_sync:.4f}s, source={run_record.get('synchronization_source')})."
+                        )
+                    else:
+                        print(f"[!] Extrinsics recalibration notice: {e}")
+                    calib = resolve_calibration_file(output_dir, is_eagle=is_eagle, calib_json=calib_json, profile=profile)
 
     if method == 'direct' and (recalibrate or third_cfgs) and (
             not sparse_bin.is_file() or bool(third_cfgs)) and (has_insv or sample_sfm_required):
@@ -4296,7 +4354,7 @@ def execute_unified_workflow(
 
     def aligned_photos():
         """The photos of this run, aligned with each other and the scan; None: as they are."""
-        if not photo_alignment or method == 'direct':
+        if not photo_alignment or method == 'direct' or not alignment_valid:
             return None
         from raven_app.photo_alignment import align_photos
         result = align_photos(output_dir, calib, fps, dt_sync, active_masks_dir)
@@ -4420,7 +4478,7 @@ def execute_unified_workflow(
         export_colmap_3dgs(output_dir, calib, fps=fps, dt_sync=dt_sync,
                            masks_dir=active_masks_dir, third_camera=third_cfgs,
                            seed_percent=seed_percent,
-                           pose_source='direct' if method == 'direct' else 'ba',
+                           pose_source='direct' if (method == 'direct' or not alignment_valid) else 'ba',
                            export_path=colmap_export_dir, aligned=aligned,
                            include_images=selected_image_names,
                            selection_report=coverage_report)
