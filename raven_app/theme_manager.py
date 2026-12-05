@@ -36,7 +36,9 @@ def update_global_theme_stylesheet():
     """Update QApplication stylesheet based on current dark/light status."""
     app = QApplication.instance()
     if app is not None:
-        app.setStyleSheet(get_theme_stylesheet())
+        css = get_theme_stylesheet()
+        if app.styleSheet() != css:
+            app.setStyleSheet(css)
 
 
 def apply_app_theme(theme_pref: str | None = None):

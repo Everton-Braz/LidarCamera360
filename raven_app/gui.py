@@ -1,13 +1,14 @@
 """Desktop interface built with PyQt6 and qfluentwidgets."""
+import json
 import os
 import sys
 from pathlib import Path
 from typing import Optional
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QEventLoop, Qt, QThread, QTimer
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QMessageBox, QVBoxLayout, QWidget,
+    QHBoxLayout, QMessageBox, QProgressDialog, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
     Action, FluentIcon, InfoBar, InfoBarPosition, LineEdit, NavigationItemPosition,
@@ -31,8 +32,14 @@ from raven_app.config import (
 )
 from raven_app.project import (
     PROJECT_FILE, WORKSPACE_FILE, audit_workspace, cleanup_workspace,
-    find_colored_cloud, find_trajectory, is_project_dir, load_workspace_state,
-    package_lc360, save_workspace_state, write_project,
+    find_colored_cloud, find_trajectory, is_project_dir, is_project_path,
+    load_workspace_state, save_workspace_state, write_project,
+)
+from raven_app.project_archive import (
+    clean_workspace_cache, create_empty_lc360_archive, inspect_lc360_archive,
+    is_lc360_archive, is_workspace_synced_to_archive, open_lc360_workspace,
+    pack_lc360_archive, sync_workspace_to_archive, workspace_dir_for_archive,
+    write_archive_sync_marker,
 )
 from raven_app.project_validate import validate_project
 from raven_app.i18n import (
@@ -103,7 +110,47 @@ class _NewProjectDialog(QDialog):
         self.accept()
 
     def destination_dir(self) -> Path:
-        return Path(self.parent_input.text().strip()) / self.name_input.text().strip()
+        raw = self.name_input.text().strip()
+        if not raw.lower().endswith(".lc360"):
+            raw = f"{raw}.lc360"
+        return Path(self.parent_input.text().strip()) / raw
+
+
+class _ArchiveWorker(QThread):
+    """Run blocking .lc360 archive pack/unpack I/O off the Qt GUI thread."""
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self._fn = fn
+        self.result = None
+        self.error: Optional[BaseException] = None
+
+    def run(self):
+        try:
+            self.result = self._fn()
+        except BaseException as exc:
+            self.error = exc
+
+
+class _NonCancelableProgressDialog(QProgressDialog):
+    """Modal progress dialog that ignores Escape / user close while archive I/O is active."""
+
+    def __init__(self, label: str, parent=None):
+        super().__init__(label, None, 0, 0, parent)
+        self._allow_close = False
+
+    def allow_close(self) -> None:
+        self._allow_close = True
+
+    def reject(self) -> None:
+        if self._allow_close:
+            super().reject()
+
+    def closeEvent(self, event) -> None:
+        if self._allow_close:
+            super().closeEvent(event)
+        else:
+            event.ignore()
 
 
 class RavenMainWindow(FluentWindow):
@@ -112,6 +159,7 @@ class RavenMainWindow(FluentWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setTitleBar(MenuFluentTitleBar(self))
+        self.current_project_file: Optional[Path] = None
         self.current_project_dir: Optional[Path] = None
         self._update_window_title()
         self.resize(1160, 820)
@@ -156,7 +204,9 @@ class RavenMainWindow(FluentWindow):
         register_language_listener(self._on_language_changed_globally)
 
     def _update_window_title(self):
-        if self.current_project_dir is not None:
+        if self.current_project_file is not None:
+            self.setWindowTitle(f"{self.current_project_file.name} — {APP_NAME}")
+        elif self.current_project_dir is not None:
             self.setWindowTitle(f"{self.current_project_dir.name} — {APP_NAME}")
         else:
             self.setWindowTitle(f"{APP_NAME} • {tr(APP_DESCRIPTION)}")
@@ -192,7 +242,8 @@ class RavenMainWindow(FluentWindow):
         self._refresh_recent_menu()
 
         file_menu.addAction(_reg_action(FluentIcon.ADD, "New Project...", lambda: self.new_project(), "Ctrl+N"))
-        file_menu.addAction(_reg_action(FluentIcon.FOLDER, "Open Project...", lambda: self.open_project(), "Ctrl+O"))
+        file_menu.addAction(_reg_action(FluentIcon.DOCUMENT, "Open Project (.lc360)...", lambda: self.open_project(), "Ctrl+O"))
+        file_menu.addAction(_reg_action(FluentIcon.FOLDER, "Open Legacy Folder...", lambda: self.open_legacy_folder()))
         file_menu.addMenu(self.recent_projects_menu)
         file_menu.addSeparator()
         file_menu.addAction(_reg_action(FluentIcon.SAVE, "Save Project", lambda: self.save_project(), "Ctrl+S"))
@@ -210,8 +261,9 @@ class RavenMainWindow(FluentWindow):
         project_menu.addSeparator()
         project_menu.addAction(_reg_action(FluentIcon.CHECKBOX, "Validate Project (.lc360)...", lambda: self.validate_current_project()))
         project_menu.addAction(_reg_action(FluentIcon.BROOM, "Clean Intermediate Caches...", lambda: self.clean_project_caches()))
+        project_menu.addAction(_reg_action(FluentIcon.DELETE, "Clean Workspace Cache...", lambda: self.clean_app_workspace_cache()))
         project_menu.addSeparator()
-        project_menu.addAction(_reg_action(FluentIcon.FOLDER, "Open Project Folder", self._action_open_project_folder))
+        project_menu.addAction(_reg_action(FluentIcon.FOLDER, "Open Project Location", self._action_open_project_folder))
         project_menu.addAction(_reg_action(FluentIcon.TILES, "Rig Profiles...", lambda: self.switchTo(self.calib_view)))
         title_bar.add_menu("project", tr("Project"), project_menu)
 
@@ -269,7 +321,8 @@ class RavenMainWindow(FluentWindow):
             return
         for raw_path in recents:
             p = Path(raw_path)
-            act = Action(FluentIcon.FOLDER, f"{p.name}  ({p.parent})", self)
+            icon = FluentIcon.DOCUMENT if p.is_file() else FluentIcon.FOLDER
+            act = Action(icon, f"{p.name}  ({p.parent})", self)
             act.triggered.connect(lambda _checked=False, target=p: self.open_project(target))
             menu.addAction(act)
         menu.addSeparator()
@@ -281,18 +334,58 @@ class RavenMainWindow(FluentWindow):
         clear_recent_projects()
         self._refresh_recent_menu()
 
+    def _run_archive_task(self, title: str, label: str, fn):
+        """Run a multi-GB .lc360 archive task off the GUI thread with a modal progress dialog."""
+        app = QApplication.instance()
+        if app is not None and app.platformName().lower() == "offscreen":
+            return fn()
+
+        dlg = _NonCancelableProgressDialog(label, self)
+        dlg.setWindowTitle(title)
+        dlg.setCancelButton(None)
+        dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
+        dlg.setWindowFlags(
+            dlg.windowFlags()
+            & ~Qt.WindowType.WindowCloseButtonHint
+            & ~Qt.WindowType.WindowContextHelpButtonHint
+        )
+        dlg.setMinimumWidth(360)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+
+        worker = _ArchiveWorker(fn, self)
+        loop = QEventLoop(self)
+        worker.finished.connect(loop.quit, Qt.ConnectionType.QueuedConnection)
+        try:
+            dlg.show()
+            QTimer.singleShot(0, worker.start)
+            loop.exec()
+        finally:
+            if worker.isRunning():
+                worker.wait()
+            dlg.allow_close()
+            dlg.close()
+            dlg.deleteLater()
+            worker.deleteLater()
+
+        if worker.error is not None:
+            raise worker.error
+        return worker.result
+
     def _resolve_active_project_dir(self) -> Optional[Path]:
+        ws = self.workflow_view.active_workspace_dir()
+        if ws is not None and ws.is_dir():
+            return ws.resolve()
         if self.current_project_dir is not None and self.current_project_dir.is_dir():
             return self.current_project_dir
-        out = self.workflow_view.out_input.text().strip()
-        if out and Path(out).is_dir():
-            return Path(out).resolve()
         return None
 
     def new_project(self, folder: Optional[Path | str] = None) -> Optional[Path]:
-        """Create a new LidarCamera360 project folder with default workspace settings."""
+        """Create a new LidarCamera360 `.lc360` project file (or folder workspace if given a directory path)."""
         if folder is None or isinstance(folder, bool):
-            default_parent = self.current_project_dir.parent if self.current_project_dir else None
+            base_ref = self.current_project_file or self.current_project_dir
+            default_parent = base_ref.parent if base_ref else None
             dlg = _NewProjectDialog(self, default_parent=default_parent)
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return None
@@ -300,9 +393,35 @@ class RavenMainWindow(FluentWindow):
         else:
             target = Path(folder)
         target = target.resolve()
+
+        if target.suffix.lower() == ".lc360":
+            self.workflow_view.reset_to_defaults(project_file=target)
+            state = self.workflow_view.get_workspace_state()
+            state.pop("output_dir", None)
+            archive = create_empty_lc360_archive(target, state)
+            work_dir = open_lc360_workspace(archive, force_refresh=True)
+            self.workflow_view.reset_to_defaults(output_dir=str(work_dir), project_file=archive)
+            save_workspace_state(work_dir, self.workflow_view.get_workspace_state())
+            self.current_project_file = archive
+            self.current_project_dir = work_dir
+            add_recent_project(archive)
+            self._refresh_recent_menu()
+            self._update_window_title()
+            self.switchTo(self.workflow_view)
+            InfoBar.success(
+                title=tr("Project created"),
+                content=str(archive),
+                orient=Qt.Orientation.Horizontal,
+                position=InfoBarPosition.TOP,
+                duration=4000,
+                parent=self,
+            )
+            return archive
+
         target.mkdir(parents=True, exist_ok=True)
-        self.workflow_view.reset_to_defaults(output_dir=str(target))
+        self.workflow_view.reset_to_defaults(output_dir=str(target), project_file=None)
         save_workspace_state(target, self.workflow_view.get_workspace_state())
+        self.current_project_file = None
         self.current_project_dir = target
         add_recent_project(target)
         self._refresh_recent_menu()
@@ -318,12 +437,27 @@ class RavenMainWindow(FluentWindow):
         )
         return target
 
+    def open_legacy_folder(self) -> Optional[Path]:
+        """Open a legacy folder-based workspace or `.lc360` v1.1 folder package."""
+        base_ref = self.current_project_file or self.current_project_dir
+        start_dir = str(base_ref.parent) if base_ref else ""
+        chosen = QFileDialog.getExistingDirectory(
+            self, tr("Open Legacy Project Folder (.lc360 or workspace)"), start_dir
+        )
+        if not chosen:
+            return None
+        return self.open_project(Path(chosen))
+
     def open_project(self, folder: Optional[Path | str] = None) -> Optional[Path]:
-        """Open an existing workspace folder or `.lc360` package and restore its settings."""
+        """Open a single-file `.lc360` project archive (or legacy workspace folder) and restore its state."""
         if folder is None or isinstance(folder, bool):
-            start_dir = str(self.current_project_dir.parent) if self.current_project_dir else ""
-            chosen = QFileDialog.getExistingDirectory(
-                self, tr("Open Project Folder (.lc360 or workspace)"), start_dir
+            base_ref = self.current_project_file or self.current_project_dir
+            start_dir = str(base_ref.parent) if base_ref else ""
+            chosen, _ = QFileDialog.getOpenFileName(
+                self,
+                tr("Open Project (.lc360)"),
+                start_dir,
+                tr("LidarCamera360 Project (*.lc360);;All files (*.*)"),
             )
             if not chosen:
                 return None
@@ -331,14 +465,66 @@ class RavenMainWindow(FluentWindow):
         else:
             target = Path(folder).resolve()
 
-        if not is_project_dir(target):
+        if not is_project_path(target):
             InfoBar.error(
                 title=tr("Not a project"),
-                content=tr("No project.json, workspace.json, or workflow_config.json was found in that folder."),
+                content=tr("Not a valid .lc360 project file or workspace folder."),
                 parent=self,
                 duration=5000,
             )
             return None
+
+        if target.is_file() and is_lc360_archive(target):
+            try:
+                def _open_archive():
+                    info = inspect_lc360_archive(target)
+                    if info.get("manifest"):
+                        report = validate_project(target)
+                        if not report.ok:
+                            return None, None, report
+                    work_dir = open_lc360_workspace(target)
+                    state = load_workspace_state(target)
+                    return work_dir, state, None
+
+                work_dir, state, bad_report = self._run_archive_task(
+                    tr("Open Project (.lc360)"),
+                    tr("Opening .lc360 project..."),
+                    _open_archive,
+                )
+            except Exception as exc:
+                InfoBar.error(
+                    title=tr("Invalid .lc360 project"),
+                    content=str(exc),
+                    parent=self,
+                    duration=7000,
+                )
+                return None
+            if bad_report is not None:
+                detail = "; ".join(f"{f.code}: {f.message}" for f in bad_report.errors[:3])
+                InfoBar.error(
+                    title=tr("Invalid .lc360 project"),
+                    content=detail,
+                    parent=self,
+                    duration=7000,
+                )
+                return None
+            self.workflow_view.apply_workspace_state(state, project_dir=work_dir, project_file=target)
+            self.current_project_file = target
+            self.current_project_dir = work_dir
+            add_recent_project(target)
+            self._refresh_recent_menu()
+            self._update_window_title()
+            self.switchTo(self.workflow_view)
+            size_mb = target.stat().st_size / 1e6
+            InfoBar.success(
+                title=tr("Project opened"),
+                content=f"{target.name} ({size_mb:.1f} MB)",
+                orient=Qt.Orientation.Horizontal,
+                position=InfoBarPosition.TOP,
+                duration=3500,
+                parent=self,
+            )
+            return target
 
         if (target / PROJECT_FILE).is_file():
             report = validate_project(target)
@@ -353,7 +539,8 @@ class RavenMainWindow(FluentWindow):
                 return None
 
         state = load_workspace_state(target)
-        self.workflow_view.apply_workspace_state(state, project_dir=target)
+        self.workflow_view.apply_workspace_state(state, project_dir=target, project_file=None)
+        self.current_project_file = None
         self.current_project_dir = target
         add_recent_project(target)
         self._refresh_recent_menu()
@@ -371,30 +558,98 @@ class RavenMainWindow(FluentWindow):
         return target
 
     def save_project(self, folder: Optional[Path | str] = None) -> Optional[Path]:
-        """Save workspace state (and refresh project.json when a colored cloud exists)."""
-        if folder is not None and not isinstance(folder, bool):
-            target = Path(folder).resolve()
+        """Save workspace state (and sync back into the active `.lc360` single-file archive)."""
+        explicit_folder = folder is not None and not isinstance(folder, bool)
+        if explicit_folder:
+            given = Path(folder).resolve()
+            if given.suffix.lower() == ".lc360" and not given.is_dir():
+                return self.save_project_as(given)
+            target = given
+            archive_target: Optional[Path] = None
         else:
-            target = self._resolve_active_project_dir()
+            ws = self.workflow_view.active_workspace_dir()
+            archive_target = self.workflow_view.active_project_file
+            if archive_target is None and ws is None:
+                archive_target = self.current_project_file
+            target = ws.resolve() if ws is not None else self._resolve_active_project_dir()
         if target is None:
             return self.save_project_as()
 
-        target.mkdir(parents=True, exist_ok=True)
         state = self.workflow_view.get_workspace_state()
-        state["output_dir"] = str(target)
-        save_workspace_state(target, state)
+        scanner = ["auto", "eagle", "raven"][self.workflow_view.scanner_combo.currentIndex()]
 
-        if find_colored_cloud(target) is not None:
-            scanner = ["auto", "eagle", "raven"][self.workflow_view.scanner_combo.currentIndex()]
-            write_project(
-                target,
-                dt_sync=float(state.get("dt") or 0.0) if not state.get("auto_sync", True) and state.get("dt") else 0.0,
-                scanner="" if scanner == "auto" else scanner,
-                rig_profile=state.get("rig_profile", ""),
-                insv=state.get("insv", ""),
-                app_version=__version__,
+        def _persist_workspace_files(ws_root: Path) -> None:
+            ws_root.mkdir(parents=True, exist_ok=True)
+            state["output_dir"] = str(ws_root)
+            save_workspace_state(ws_root, state)
+            if find_colored_cloud(ws_root) is not None:
+                existing_dt = 0.0
+                if (ws_root / PROJECT_FILE).is_file():
+                    try:
+                        existing_dt = float(
+                            json.loads((ws_root / PROJECT_FILE).read_text(encoding="utf-8")).get("dt_sync_seconds", 0.0)
+                        )
+                    except (OSError, ValueError, TypeError):
+                        existing_dt = 0.0
+                if not state.get("auto_sync", True) and state.get("dt"):
+                    try:
+                        resolved_dt = float(state["dt"])
+                    except (ValueError, TypeError):
+                        resolved_dt = existing_dt
+                else:
+                    resolved_dt = existing_dt
+                write_project(
+                    ws_root,
+                    dt_sync=resolved_dt,
+                    scanner="" if scanner == "auto" else scanner,
+                    rig_profile=state.get("rig_profile", ""),
+                    insv=state.get("insv", ""),
+                    app_version=__version__,
+                )
+
+        if archive_target is not None:
+            def _save_archive() -> Path:
+                # Never overwrite a populated .lc360 archive with an empty/unsynced workspace cache.
+                if (
+                    archive_target.is_file()
+                    and is_lc360_archive(archive_target)
+                    and not is_workspace_synced_to_archive(target, archive_target)
+                    and find_colored_cloud(target) is None
+                ):
+                    open_lc360_workspace(archive_target, work_dir=target)
+                _persist_workspace_files(target)
+                return sync_workspace_to_archive(target, archive_target, workspace_state=state)
+
+            try:
+                packed = self._run_archive_task(
+                    tr("Save Project"),
+                    tr("Saving .lc360 project..."),
+                    _save_archive,
+                )
+            except Exception as exc:
+                InfoBar.error(title=tr("Could not save .lc360 project"), content=str(exc), parent=self, duration=7000)
+                return None
+            self.current_project_file = packed
+            self.current_project_dir = target
+            self.workflow_view.set_project_destination(workspace_dir=target, project_file=packed)
+            self.workflow_view._refresh_deliverable_badges()
+            add_recent_project(packed)
+            self._refresh_recent_menu()
+            self._update_window_title()
+            InfoBar.success(
+                title=tr("Project saved"),
+                content=str(packed),
+                orient=Qt.Orientation.Horizontal,
+                position=InfoBarPosition.TOP,
+                duration=3000,
+                parent=self,
             )
+            return packed
+
+        _persist_workspace_files(target)
+        self.current_project_file = None
         self.current_project_dir = target
+        self.workflow_view.set_project_destination(workspace_dir=target, project_file=None)
         add_recent_project(target)
         self._refresh_recent_menu()
         self._update_window_title()
@@ -409,92 +664,111 @@ class RavenMainWindow(FluentWindow):
         return target
 
     def save_project_as(self, dest: Optional[Path | str] = None) -> Optional[Path]:
-        """Save a portable validated `.lc360` project package (or workspace copy if unbuilt)."""
+        """Save a single compacted `.lc360` project archive file containing all project assets and stage caches."""
         source = self._resolve_active_project_dir()
-        has_cloud = source is not None and find_colored_cloud(source) is not None
+        base_ref = self.current_project_file or source
 
         if dest is None or isinstance(dest, bool):
-            default_base = source.parent if source is not None else (Path.home() / "Documents")
-            default_stem = source.stem if source is not None else "NewProject"
-            if has_cloud or (source is not None and (source / PROJECT_FILE).is_file()):
-                chosen, _ = QFileDialog.getSaveFileName(
-                    self,
-                    tr("Save Project As (.lc360)"),
-                    str(default_base / f"{default_stem}.lc360"),
-                    tr("LidarCamera360 Project (*.lc360);;All files (*.*)"),
-                )
-                if not chosen:
-                    return None
-                target = Path(chosen)
-            else:
-                chosen = QFileDialog.getExistingDirectory(
-                    self, tr("Save Project Workspace Folder"), str(default_base)
-                )
-                if not chosen:
-                    return None
-                target = Path(chosen)
+            default_base = base_ref.parent if base_ref is not None else (Path.home() / "Documents")
+            default_stem = base_ref.stem if base_ref is not None else "NewProject"
+            chosen, _ = QFileDialog.getSaveFileName(
+                self,
+                tr("Save Project As (.lc360)"),
+                str(default_base / f"{default_stem}.lc360"),
+                tr("LidarCamera360 Project (*.lc360);;All files (*.*)"),
+            )
+            if not chosen:
+                return None
+            target = Path(chosen)
         else:
             target = Path(dest)
 
         target = target.resolve()
-        if source is not None and (has_cloud or (source / PROJECT_FILE).is_file()):
-            if not (source / PROJECT_FILE).is_file():
-                write_project(source, app_version=__version__)
-            if target.suffix.lower() != ".lc360":
-                target = target.with_suffix(".lc360")
-            try:
-                pkg = package_lc360(source, target)
-            except Exception as exc:
-                InfoBar.error(title=tr("Could not save .lc360 project"), content=str(exc), parent=self, duration=7000)
-                return None
-            add_recent_project(pkg)
-            self._refresh_recent_menu()
-            InfoBar.success(
-                title=tr("Saved .lc360 project package"),
-                content=str(pkg),
-                orient=Qt.Orientation.Horizontal,
-                position=InfoBarPosition.TOP,
-                duration=5000,
-                parent=self,
-            )
-            return pkg
+        if target.suffix.lower() != ".lc360":
+            target = target.with_suffix(".lc360")
 
-        target.mkdir(parents=True, exist_ok=True)
         state = self.workflow_view.get_workspace_state()
-        state["output_dir"] = str(target)
-        save_workspace_state(target, state)
-        self.workflow_view.out_input.setText(str(target))
-        self.current_project_dir = target
-        add_recent_project(target)
+        try:
+            def _pack_as():
+                if source is not None and source.is_dir():
+                    if find_colored_cloud(source) is not None and not (source / PROJECT_FILE).is_file():
+                        write_project(source, app_version=__version__)
+                    packed_path = pack_lc360_archive(source, target, workspace_state=state)
+                    if workspace_dir_for_archive(packed_path).resolve() == source.resolve():
+                        write_archive_sync_marker(source, packed_path)
+                        ws_dir = source
+                    else:
+                        ws_dir = open_lc360_workspace(packed_path)
+                else:
+                    packed_path = create_empty_lc360_archive(target, state)
+                    ws_dir = open_lc360_workspace(packed_path, force_refresh=True)
+                return packed_path, ws_dir
+
+            packed, work_dir = self._run_archive_task(
+                tr("Save Project As (.lc360)"),
+                tr("Saving .lc360 project..."),
+                _pack_as,
+            )
+        except Exception as exc:
+            InfoBar.error(title=tr("Could not save .lc360 project"), content=str(exc), parent=self, duration=7000)
+            return None
+
+        self.current_project_file = packed
+        self.current_project_dir = work_dir
+        self.workflow_view.set_project_destination(workspace_dir=work_dir, project_file=packed)
+        self.workflow_view._refresh_seed_point_estimate()
+        self.workflow_view._refresh_execution_plan_preview()
+        add_recent_project(packed)
         self._refresh_recent_menu()
         self._update_window_title()
-        InfoBar.info(
-            title=tr("Project workspace saved"),
-            content=tr("Saved workspace to {path}. A portable .lc360 package can be created after running the workflow.").format(path=target),
+        InfoBar.success(
+            title=tr("Saved .lc360 project file"),
+            content=str(packed),
+            orient=Qt.Orientation.Horizontal,
+            position=InfoBarPosition.TOP,
+            duration=5000,
             parent=self,
-            duration=6000,
         )
-        return target
+        return packed
 
     def close_project(self) -> None:
         """Close the active project and reset the workflow view to defaults."""
+        self.current_project_file = None
         self.current_project_dir = None
         self.workflow_view.reset_to_defaults()
         self._update_window_title()
 
-    def _on_project_run_completed(self, output_dir: str) -> None:
-        out = (output_dir or "").strip()
-        if not out or not Path(out).is_dir():
+    def _on_project_run_completed(self, output_path: str) -> None:
+        out = (output_path or "").strip()
+        if not out:
             return
-        target = Path(out).resolve()
-        save_workspace_state(target, self.workflow_view.get_workspace_state())
-        self.current_project_dir = target
-        add_recent_project(target)
+        p = Path(out).resolve()
+        if p.is_file() and is_lc360_archive(p):
+            # The workflow subprocess already packed workspace.json and all deliverables into `p`.
+            # Do NOT synchronously re-pack multi-GB archives on the Qt GUI thread.
+            self.current_project_file = p
+            work_dir = self._resolve_active_project_dir() or workspace_dir_for_archive(p)
+            if work_dir.is_dir():
+                save_workspace_state(work_dir, self.workflow_view.get_workspace_state())
+            self.current_project_dir = work_dir
+            self.workflow_view.set_project_destination(workspace_dir=work_dir, project_file=p)
+            add_recent_project(p)
+            self._refresh_recent_menu()
+            self._update_window_title()
+            self.workflow_view._refresh_execution_plan_preview()
+            return
+        if not p.is_dir():
+            return
+        save_workspace_state(p, self.workflow_view.get_workspace_state())
+        self.current_project_dir = p
+        add_recent_project(self.current_project_file or p)
         self._refresh_recent_menu()
         self._update_window_title()
+        self.workflow_view._refresh_execution_plan_preview()
 
     def _action_export_deliverables(self) -> None:
-        self.workflow_view._action_export_from_project(self._resolve_active_project_dir())
+        target = self.current_project_file or self._resolve_active_project_dir()
+        self.workflow_view._action_export_from_project(target)
 
     def _action_start_workflow(self) -> None:
         self.switchTo(self.workflow_view)
@@ -503,19 +777,24 @@ class RavenMainWindow(FluentWindow):
     def validate_current_project(self, folder: Optional[Path | str] = None) -> None:
         if folder is not None and not isinstance(folder, bool):
             target = Path(folder)
+        elif self.current_project_file is not None and self.current_project_file.is_file():
+            target = self.current_project_file
         else:
             target = self._resolve_active_project_dir()
             if target is None or not (target / PROJECT_FILE).is_file():
-                chosen = QFileDialog.getExistingDirectory(
-                    self, tr("Select Project Folder (.lc360) to Validate"), str(target) if target else ""
+                chosen, _ = QFileDialog.getOpenFileName(
+                    self,
+                    tr("Select .lc360 Project File to Validate"),
+                    str(target) if target else "",
+                    tr("LidarCamera360 Project (*.lc360);;All files (*.*)"),
                 )
                 if not chosen:
                     return
                 target = Path(chosen)
-        if not (target / PROJECT_FILE).is_file():
+        if target.is_dir() and not (target / PROJECT_FILE).is_file():
             InfoBar.warning(
                 title=tr("No project.json manifest"),
-                content=tr("Run the workflow once or open a completed .lc360 project folder to validate its manifest."),
+                content=tr("Run the workflow once or open a completed .lc360 project to validate its manifest."),
                 parent=self,
                 duration=5000,
             )
@@ -541,6 +820,25 @@ class RavenMainWindow(FluentWindow):
         else:
             errs = "\n".join(f"[{e.code}] {e.path}: {e.message}" for e in report.errors[:10])
             QMessageBox.critical(self, tr("Project validation failed"), errs)
+
+    def clean_app_workspace_cache(self) -> None:
+        res = clean_workspace_cache(exclude=self.current_project_dir)
+        mb = res["reclaimed_bytes"] / 1e6
+        if not res["removed"]:
+            InfoBar.info(
+                title=tr("Workspace cache is clean"),
+                content=tr("No inactive unpacked .lc360 caches to remove."),
+                parent=self,
+            )
+        else:
+            InfoBar.success(
+                title=tr("Workspace cache cleaned"),
+                content=tr("Removed {n} inactive cache(s), freeing {mb:.1f} MB. Your .lc360 files are untouched.").format(
+                    n=len(res["removed"]), mb=mb
+                ),
+                parent=self,
+                duration=5000,
+            )
 
     def clean_project_caches(self, folder: Optional[Path | str] = None) -> None:
         if folder is not None and not isinstance(folder, bool):
@@ -577,7 +875,10 @@ class RavenMainWindow(FluentWindow):
         )
 
     def _action_open_project_folder(self) -> None:
-        target = self._resolve_active_project_dir()
+        if self.current_project_file is not None and self.current_project_file.exists():
+            target = self.current_project_file.parent
+        else:
+            target = self._resolve_active_project_dir()
         if target is None or not target.is_dir():
             InfoBar.info(title=tr("No project folder"), content=tr("Create or open a project first."), parent=self)
             return
@@ -678,7 +979,8 @@ class RavenMainWindow(FluentWindow):
         def text(name):
             widget = getattr(self.workflow_view, name, None)
             return widget.text().strip() if widget is not None else None
-        output = text("out_input")
+        ws = self.workflow_view.active_workspace_dir()
+        output = str(ws) if ws is not None else None
         trajectory = None
         if output:
             out_path = Path(output)
@@ -729,11 +1031,48 @@ class RavenMainWindow(FluentWindow):
             )
             if reply == QMessageBox.StandardButton.Yes:
                 self.runner.cancel()
-                event.accept()
             else:
                 event.ignore()
-        else:
-            event.accept()
+                return
+        unregister_language_listener(self._on_language_changed_globally)
+        try:
+            from qfluentwidgets.components.widgets.info_bar import InfoBarManager
+            for pos_key in list(InfoBarManager.managers.keys()):
+                mgr = InfoBarManager.make(pos_key)
+                self.removeEventFilter(mgr)
+                grp = mgr.aniGroups.pop(self, None)
+                if grp is not None:
+                    grp.stop()
+                    grp.clear()
+                    grp.deleteLater()
+                bars = list(mgr.infoBars.pop(self, []))
+                for bar in bars:
+                    for prop, lst in (('dropAni', mgr.dropAnis), ('slideAni', mgr.slideAnis)):
+                        ani = bar.property(prop)
+                        if ani is not None:
+                            try:
+                                ani.stop()
+                                ani.setTargetObject(None)
+                                ani.deleteLater()
+                            except RuntimeError:
+                                pass
+                            if ani in lst:
+                                lst.remove(ani)
+        except Exception:
+            pass
+        for bar in self.findChildren(InfoBar):
+            try:
+                self.removeEventFilter(bar)
+                bar.blockSignals(True)
+                if hasattr(bar, 'opacityAni') and bar.opacityAni is not None:
+                    bar.opacityAni.stop()
+                for t in bar.findChildren(QTimer):
+                    t.stop()
+                bar.hide()
+                bar.deleteLater()
+            except RuntimeError:
+                pass
+        event.accept()
 
 
 def create_main_window():

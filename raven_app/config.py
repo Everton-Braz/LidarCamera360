@@ -161,7 +161,7 @@ def validate_tool(tool_type: str, path_str: str) -> tuple[bool, str]:
 
 
 def get_recent_projects(limit: int = 10) -> list[str]:
-    """Return existing recent project folders in MRU order."""
+    """Return existing recent project files (`.lc360`) or folders in MRU order."""
     raw = load_config().get("recent_projects") or []
     result: list[str] = []
     seen: set[str] = set()
@@ -169,7 +169,7 @@ def get_recent_projects(limit: int = 10) -> list[str]:
         if not item:
             continue
         p = Path(str(item))
-        if not p.is_dir():
+        if not p.exists():
             continue
         key = os.path.normcase(str(p.resolve()))
         if key in seen:

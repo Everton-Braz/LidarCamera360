@@ -19,9 +19,10 @@ from qfluentwidgets import (
 from raven_app.process_runner import ProcessRunner, make_run_log_path
 from raven_app.workflow_progress import (
     STAGE_NAMES, add_stage_ratio, dataset_times_path, estimate_stage_seconds, load_stage_history,
-    load_stage_ratios, machine_rates_path, parse_progress_line, save_stage_history,
-    save_stage_ratios, stage_duration_estimates,
+    load_stage_ratios, machine_rates_path, parse_progress_line, plan_workflow_stages,
+    save_stage_history, save_stage_ratios, stage_duration_estimates,
 )
+from raven_app.stage_cache import inspect_project_artifacts
 from raven_app.mask_download import MaskResourceDownload
 from raven_app.mask_resources import resource_status, resources_ready
 from raven_app.bag_io import detect_bag_topics, find_adjacent_image_bag, find_adjacent_lidar_bag
@@ -85,12 +86,21 @@ class UnifiedWorkflowView(QWidget):
         self._log_fraction_start = None
         self._timelapse_info = None
         self._timelapse_auto_selected_path = None
+        self.active_project_file: Optional[Path] = None
+        self._workspace_dir: Optional[Path] = None
+        self._updating_out_input: bool = False
+        self._dynamic_stages: list[dict] = []
+        self._dynamic_stage_widgets: dict[str, dict] = {}
+        self._dynamic_row_pool: list[dict] = []
+        self._active_step_id: Optional[str] = None
+        self._recorded_dynamic_steps: set[str] = set()
         self._progress_timer = QTimer(self)
         self._progress_timer.setInterval(1000)
         self._progress_timer.timeout.connect(self._refresh_workflow_progress)
         self._init_ui()
         self._connect_signals()
         self._refresh_mask_resource_state()
+        self._refresh_execution_plan_preview()
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
@@ -251,18 +261,24 @@ class UnifiedWorkflowView(QWidget):
         inputs_layout.addWidget(self.aux_sources_widget)
         self._refresh_aux_sources_ui()
 
-        # Row 3: Output Folder
+        # Row 3: Output / Workspace Folder
         out_row = QHBoxLayout()
         self.out_label = BodyLabel(tr("Output Directory:"))
         self.out_label.setFixedWidth(170)
         self.out_input = LineEdit()
-        self.out_input.setPlaceholderText(tr("Select output folder for deliverables, SLAM, and images..."))
+        self.out_input.setPlaceholderText(tr("Select output folder or open/create a .lc360 project via File menu..."))
         self.btn_browse_out = PushButton(tr("Browse"), icon=FluentIcon.FOLDER)
         self.btn_browse_out.clicked.connect(self._browse_output)
         out_row.addWidget(self.out_label)
         out_row.addWidget(self.out_input)
         out_row.addWidget(self.btn_browse_out)
         inputs_layout.addLayout(out_row)
+
+        self.project_banner_label = CaptionLabel("")
+        self.project_banner_label.setWordWrap(True)
+        self.project_banner_label.setStyleSheet("color: #38bdf8; padding-left: 174px;")
+        self.project_banner_label.setVisible(False)
+        inputs_layout.addWidget(self.project_banner_label)
 
         layout.addWidget(inputs_card)
 
@@ -642,22 +658,43 @@ class UnifiedWorkflowView(QWidget):
         output_layout.setSpacing(10)
 
         self.output_title = SubtitleLabel(tr("3. Deliverables of this run"))
-        self.output_subtitle = CaptionLabel(tr("The project (project.json) is kept in the output folder. Other formats are exported from it afterwards."))
+        self.output_subtitle = CaptionLabel(tr("Completed stages and deliverables are stored in your .lc360 project file and reused automatically on future runs."))
         output_layout.addWidget(self.output_title)
         self.output_subtitle.setWordWrap(True)
         output_layout.addWidget(self.output_subtitle)
 
+        def _make_badge():
+            lbl = CaptionLabel("")
+            lbl.setStyleSheet("color: #4ade80; font-weight: 600;")
+            lbl.setVisible(False)
+            return lbl
+
+        ply_row = QHBoxLayout()
         self.chk_ply = CheckBox(tr("Export Colored Point Cloud (.PLY)"))
         self.chk_ply.setChecked(True)
-        output_layout.addWidget(self.chk_ply)
+        self.badge_ply = _make_badge()
+        ply_row.addWidget(self.chk_ply)
+        ply_row.addWidget(self.badge_ply)
+        ply_row.addStretch()
+        output_layout.addLayout(ply_row)
 
+        pcd_row = QHBoxLayout()
         self.chk_pcd = CheckBox(tr("Export Colored Point Cloud (.PCD)"))
         self.chk_pcd.setChecked(False)
-        output_layout.addWidget(self.chk_pcd)
+        self.badge_pcd = _make_badge()
+        pcd_row.addWidget(self.chk_pcd)
+        pcd_row.addWidget(self.badge_pcd)
+        pcd_row.addStretch()
+        output_layout.addLayout(pcd_row)
 
+        colmap_row = QHBoxLayout()
         self.chk_colmap = CheckBox(tr("Metric-Scaled 3DGS COLMAP Dataset"))
         self.chk_colmap.setChecked(True)
-        output_layout.addWidget(self.chk_colmap)
+        self.badge_colmap = _make_badge()
+        colmap_row.addWidget(self.chk_colmap)
+        colmap_row.addWidget(self.badge_colmap)
+        colmap_row.addStretch()
+        output_layout.addLayout(colmap_row)
 
         dense_layout = QHBoxLayout()
         self.chk_dense = CheckBox(tr("Dense photogrammetry from the fisheye photos (OpenMVS, optional)"))
@@ -666,11 +703,15 @@ class UnifiedWorkflowView(QWidget):
         for label, value in DENSE_QUALITY_CHOICES:
             self.dense_quality_combo.addItem(tr(label), userData=value)
         self.dense_quality_combo.setCurrentIndex(1)
+        self.badge_dense = _make_badge()
         dense_layout.addWidget(self.chk_dense)
         dense_layout.addWidget(self.dense_quality_combo)
+        dense_layout.addWidget(self.badge_dense)
         self.chk_dense_mesh = CheckBox(tr("Textured mesh (GLB)"))
         self.chk_dense_mesh.setChecked(True)
+        self.badge_mesh = _make_badge()
         dense_layout.addWidget(self.chk_dense_mesh)
+        dense_layout.addWidget(self.badge_mesh)
         self.chk_dense_mesh_opt = CheckBox(tr("Optimize GLB (Web/Draco)"))
         self.chk_dense_mesh_opt.setChecked(True)
         dense_layout.addWidget(self.chk_dense_mesh_opt)
@@ -803,27 +844,20 @@ class UnifiedWorkflowView(QWidget):
         overall_row.addWidget(self.eta_label)
         action_layout.addLayout(overall_row)
 
-        self.current_step_label = StrongBodyLabel(tr("Workflow steps"))
+        self.current_step_label = StrongBodyLabel(tr("Execution plan"))
         action_layout.addWidget(self.current_step_label)
-        steps_grid = QGridLayout()
-        steps_grid.setHorizontalSpacing(14)
-        steps_grid.setVerticalSpacing(7)
-        self.step_progress_bars = []
-        self.step_progress_labels = []
-        for index, name in enumerate(STAGE_NAMES):
-            column = (index % 2) * 2
-            row = index // 2
-            label = CaptionLabel(f"{index + 1}. {tr(name)}")
-            label.setWordWrap(True)
-            bar = ProgressBar()
-            bar.setRange(0, 100)
-            bar.setValue(0)
-            bar.setMinimumWidth(60)
-            self.step_progress_labels.append(label)
-            self.step_progress_bars.append(bar)
-            steps_grid.addWidget(label, row, column)
-            steps_grid.addWidget(bar, row, column + 1)
-        action_layout.addLayout(steps_grid)
+
+        self.cached_stages_label = CaptionLabel("")
+        self.cached_stages_label.setWordWrap(True)
+        self.cached_stages_label.setStyleSheet("color: #4ade80;")
+        self.cached_stages_label.setVisible(False)
+        action_layout.addWidget(self.cached_stages_label)
+
+        self.dynamic_steps_widget = QWidget(action_card)
+        self.dynamic_steps_layout = QVBoxLayout(self.dynamic_steps_widget)
+        self.dynamic_steps_layout.setContentsMargins(0, 2, 0, 2)
+        self.dynamic_steps_layout.setSpacing(6)
+        action_layout.addWidget(self.dynamic_steps_widget)
         layout.addWidget(action_card)
 
         # ----------------------------------------------------------------------
@@ -865,8 +899,90 @@ class UnifiedWorkflowView(QWidget):
         content.setAutoFillBackground(False)
         main_layout.addWidget(scroll)
 
+    def active_workspace_dir(self) -> Optional[Path]:
+        """Return the filesystem workspace directory (managed cache when a .lc360 file is active)."""
+        if self.active_project_file is not None:
+            if self._workspace_dir is not None:
+                return self._workspace_dir
+            from raven_app.project_archive import workspace_dir_for_archive
+            return workspace_dir_for_archive(self.active_project_file)
+        raw = self.out_input.text().strip()
+        return Path(raw) if raw else None
+
+    def _update_out_label(self) -> None:
+        if self.active_project_file is not None:
+            self.out_label.setText(tr("Project File (.lc360):"))
+        else:
+            self.out_label.setText(tr("Output Directory:"))
+
+    def set_project_destination(
+        self,
+        *,
+        workspace_dir: Optional[Path | str] = None,
+        project_file: Optional[Path | str] = None,
+    ) -> None:
+        """Set active .lc360 project file and workspace directory without exposing internal cache paths."""
+        proj = Path(project_file).resolve() if project_file else None
+        if proj is not None:
+            from raven_app.project_archive import workspace_dir_for_archive
+            work = Path(workspace_dir).resolve() if workspace_dir else workspace_dir_for_archive(proj)
+            display = str(proj)
+        else:
+            work = Path(workspace_dir) if workspace_dir else None
+            display = str(workspace_dir) if workspace_dir else ""
+        self.active_project_file = proj
+        self._workspace_dir = work
+        self._update_out_label()
+        self._updating_out_input = True
+        try:
+            if self.out_input.text() != display:
+                self.out_input.setText(display)
+        finally:
+            self._updating_out_input = False
+
+    def _sync_manual_out_input(self, text: str) -> None:
+        if self._updating_out_input:
+            return
+        raw = (text or "").strip()
+        if not raw:
+            self.active_project_file = None
+            self._workspace_dir = None
+        else:
+            p = Path(raw)
+            try:
+                is_existing_dir = p.is_dir()
+            except OSError:
+                is_existing_dir = False
+            if p.suffix.lower() == ".lc360" and not is_existing_dir:
+                from raven_app.project_archive import workspace_dir_for_archive
+                try:
+                    resolved = p.resolve()
+                except OSError:
+                    resolved = p
+                self.active_project_file = resolved
+                self._workspace_dir = workspace_dir_for_archive(resolved)
+            else:
+                self.active_project_file = None
+                self._workspace_dir = p
+        self._update_out_label()
+        win = self.window()
+        if hasattr(win, "current_project_file"):
+            win.current_project_file = self.active_project_file
+            win.current_project_dir = self._workspace_dir
+            if hasattr(win, "_update_window_title"):
+                win._update_window_title()
+
+    def _on_out_input_changed(self, text: str) -> None:
+        self._sync_manual_out_input(text)
+
+    def _on_out_input_editing_finished(self) -> None:
+        self._sync_manual_out_input(self.out_input.text())
+        self._refresh_seed_point_estimate()
+        self._refresh_execution_plan_preview()
+
     def get_workspace_state(self) -> dict:
         """Capture input paths and pipeline/deliverable controls for project workspace persistence."""
+        ws = self.active_workspace_dir()
         return {
             "bag": self.bag_input.text().strip(),
             "image_bag": self.image_bag_input.text().strip(),
@@ -874,7 +990,7 @@ class UnifiedWorkflowView(QWidget):
             "insv": self.insv_input.text().strip(),
             "dual_insv": bool(self.dual_insv_chk.isChecked()),
             "secondary_insv": self.secondary_insv_input.text().strip(),
-            "output_dir": self.out_input.text().strip(),
+            "output_dir": str(ws) if ws is not None else "",
             "third_cameras": [cfg.to_dict() for cfg in self.third_camera_configs],
             "scanner_index": int(self.scanner_combo.currentIndex()),
             "lio": bool(self.lio_switch.isChecked()),
@@ -917,7 +1033,13 @@ class UnifiedWorkflowView(QWidget):
             "seed_percent": int(self.seed_percent_spin.value()),
         }
 
-    def apply_workspace_state(self, state: dict, *, project_dir: Optional[Path] = None) -> None:
+    def apply_workspace_state(
+        self,
+        state: dict,
+        *,
+        project_dir: Optional[Path] = None,
+        project_file: Optional[Path] = None,
+    ) -> None:
         """Restore input paths and pipeline settings from a workspace state dictionary."""
         from raven_app.third_camera import ThirdCameraConfig
         state = dict(state or {})
@@ -935,8 +1057,8 @@ class UnifiedWorkflowView(QWidget):
         self.dual_insv_chk.setChecked(bool(state.get("dual_insv", False)))
         self.secondary_insv_input.setText(str(state.get("secondary_insv", "") or ""))
         self.insv_input.setText(str(state.get("insv", "") or ""))
-        target_out = str(project_dir) if project_dir is not None else str(state.get("output_dir", "") or "")
-        self.out_input.setText(target_out)
+        ws_target = project_dir if project_dir is not None else (state.get("output_dir", "") or None)
+        self.set_project_destination(workspace_dir=ws_target, project_file=project_file)
 
         raw_aux = state.get("third_cameras")
         self.third_camera_configs = []
@@ -1013,17 +1135,23 @@ class UnifiedWorkflowView(QWidget):
         self._toggle_seed_export_controls()
         self._refresh_mask_resource_state()
         self._refresh_seed_point_estimate()
+        self._refresh_execution_plan_preview()
 
-    def reset_to_defaults(self, *, output_dir: str = "") -> None:
+    def reset_to_defaults(self, *, output_dir: str = "", project_file: Optional[Path] = None) -> None:
         """Reset inputs and restore the current application default settings."""
         self.mask_config = None
         self._camera_selection_path = None
         self._seed_actual_export_count = None
         self._seed_full_point_count = None
         self._seed_actual_export_percent = None
+        self.active_project_file = Path(project_file).resolve() if project_file is not None else None
         self.mask_settings_btn.setText(tr('Mask settings...'))
         self.coverage_status_label.setText("")
-        self.apply_workspace_state({"output_dir": output_dir}, project_dir=Path(output_dir) if output_dir else None)
+        self.apply_workspace_state(
+            {"output_dir": output_dir},
+            project_dir=Path(output_dir) if output_dir else None,
+            project_file=self.active_project_file,
+        )
 
     def _connect_signals(self):
         self.runner.started.connect(self._on_job_started)
@@ -1033,40 +1161,54 @@ class UnifiedWorkflowView(QWidget):
         self.seed_percent_slider.valueChanged.connect(self.seed_percent_spin.setValue)
         self.seed_percent_spin.valueChanged.connect(self.seed_percent_slider.setValue)
         self.seed_percent_spin.valueChanged.connect(self._update_seed_point_estimate)
+        self.out_input.textChanged.connect(self._on_out_input_changed)
         self.out_input.textChanged.connect(self._refresh_seed_point_estimate)
+        self.out_input.textChanged.connect(self._refresh_execution_plan_preview)
+        self.out_input.editingFinished.connect(self._on_out_input_editing_finished)
         self.chk_colmap.stateChanged.connect(self._toggle_seed_export_controls)
         self.chk_dense.stateChanged.connect(self._toggle_seed_export_controls)
         self.chk_dense_mesh.stateChanged.connect(self._toggle_seed_export_controls)
+        for ctrl in (
+            self.chk_ply, self.chk_pcd, self.chk_colmap, self.chk_dense,
+            self.chk_dense_mesh, self.chk_dense_mesh_opt, self.mask_persons_chk,
+            self.remove_dynamic_chk, self.recalibrate_chk, self.process_gps_chk,
+        ):
+            ctrl.stateChanged.connect(self._refresh_execution_plan_preview)
+        self.method_combo.currentIndexChanged.connect(self._refresh_execution_plan_preview)
+        self.dense_quality_combo.currentIndexChanged.connect(self._refresh_execution_plan_preview)
         self._toggle_seed_export_controls()
         self._refresh_seed_point_estimate()
 
     def _toggle_seed_export_controls(self, state=None):
-        enabled = self.chk_colmap.isChecked()
-        self.seed_percent_label.setEnabled(enabled)
-        self.seed_percent_slider.setEnabled(enabled)
-        self.seed_percent_spin.setEnabled(enabled)
+        colmap_enabled = self.chk_colmap.isChecked()
+        self.seed_percent_label.setEnabled(colmap_enabled)
+        self.seed_percent_slider.setEnabled(colmap_enabled)
+        self.seed_percent_spin.setEnabled(colmap_enabled)
         openmvs = get_openmvs_bin()
         found = openmvs.is_file()
         can_mesh = has_programs(openmvs) if found else False
-        self.chk_dense.setEnabled(enabled and found)
-        self.dense_quality_combo.setEnabled(enabled and found)
-        self.chk_dense_mesh.setEnabled(enabled and can_mesh and self.chk_dense.isChecked())
+        # Dense photogrammetry & textured mesh can be selected independently of 3DGS export;
+        # cached poses/images/3DGS data inside the .lc360 project are reused automatically.
+        self.chk_dense.setEnabled(found)
+        self.dense_quality_combo.setEnabled(found and self.chk_dense.isChecked())
+        self.chk_dense_mesh.setEnabled(can_mesh and self.chk_dense.isChecked())
         self.chk_dense_mesh.setToolTip(
             tr("Also turns the dense cloud into a surface, with its texture copied from the fisheye photos. Passers-by masked out of the photos leave no texture.")
             if can_mesh else tr("Needs ReconstructMesh and TextureMesh of the OpenMVS fisheye build, beside DensifyPointCloud."))
         self.chk_dense_mesh_opt.setEnabled(
-            enabled and can_mesh and self.chk_dense.isChecked() and self.chk_dense_mesh.isChecked()
+            can_mesh and self.chk_dense.isChecked() and self.chk_dense_mesh.isChecked()
         )
         self.chk_dense_mesh_opt.setToolTip(
             tr("Compresses GLB geometry with Draco and textures with high-quality WebP while keeping full resolution.")
         )
         self.chk_dense.setToolTip(
-            tr("Builds a dense cloud from each fisheye photo as a whole and fills its gaps with the LiDAR. Written to colmap_3dgs/dense_openmvs.")
+            tr("Builds a dense cloud from each fisheye photo as a whole and fills its gaps with the LiDAR. Reuses completed stages from your .lc360 project automatically.")
             if found else tr("OpenMVS (fisheye build) was not found. Set its folder in Settings > Deliverables."))
         self._update_seed_point_estimate()
 
     def _refresh_seed_point_estimate(self, text=None):
-        output = self.out_input.text().strip()
+        ws = self.active_workspace_dir()
+        output = str(ws) if ws is not None else ""
         self._seed_full_point_count = dataset_seed_point_count(output) if output else None
         self._seed_actual_export_count = None
         self._seed_actual_export_percent = None
@@ -1382,42 +1524,102 @@ class UnifiedWorkflowView(QWidget):
     def _action_export_from_project(self, project_dir=None):
         from PyQt6.QtWidgets import QFileDialog, QDialog, QDialogButtonBox, QScrollArea, QWidget, QVBoxLayout as _V
         from raven_app.project import (
-            EXPORT_FORMATS, EXPORT_LABELS, PROJECT_FILE, audit_workspace, cleanup_workspace, export_from_project,
+            EXPORT_FORMATS, EXPORT_LABELS, PROJECT_FILE, audit_workspace, cleanup_workspace,
+            export_from_project, is_project_path,
         )
-        folder = str(project_dir).strip() if isinstance(project_dir, (str, Path)) else ""
-        if not folder or not Path(folder).is_dir():
-            default_dir = self.out_input.text().strip()
-            start_dir = default_dir if default_dir and Path(default_dir).is_dir() else ""
-            folder = QFileDialog.getExistingDirectory(self, tr("Project folder (contains project.json)"), start_dir)
-            if not folder:
-                return
-        if not (Path(folder) / PROJECT_FILE).is_file():
-            InfoBar.error(title=tr("Not a project"), content=tr("project.json was not found in that folder."),
-                          parent=self, duration=5000)
+        from raven_app.project_archive import is_lc360_archive
+
+        target_path: Optional[Path] = None
+        if isinstance(project_dir, (str, Path)) and str(project_dir).strip():
+            cand = Path(project_dir)
+            if cand.exists():
+                target_path = cand
+        if target_path is None and self.active_project_file is not None and self.active_project_file.is_file():
+            target_path = self.active_project_file
+        if target_path is None:
+            ws = self.active_workspace_dir()
+            if ws is not None and is_project_path(ws):
+                target_path = ws
+        if target_path is None:
+            base_hint = self.active_project_file or self.active_workspace_dir()
+            start_dir = (
+                str(base_hint.parent if base_hint.is_file() else base_hint)
+                if base_hint is not None and base_hint.exists()
+                else ""
+            )
+            chosen_file, _ = QFileDialog.getOpenFileName(
+                self,
+                tr("Select .lc360 Project File"),
+                start_dir,
+                tr("LidarCamera360 Project (*.lc360);;All files (*.*)"),
+            )
+            if chosen_file:
+                target_path = Path(chosen_file)
+            else:
+                chosen_dir = QFileDialog.getExistingDirectory(
+                    self, tr("Project folder (contains project.json)"),
+                    start_dir if start_dir and Path(start_dir).is_dir() else "",
+                )
+                if not chosen_dir:
+                    return
+                target_path = Path(chosen_dir)
+
+        is_archive = is_lc360_archive(target_path)
+        if not is_archive and not (target_path / PROJECT_FILE).is_file():
+            InfoBar.error(
+                title=tr("Not a project"),
+                content=tr("No completed .lc360 project or project.json was found at that location."),
+                parent=self, duration=5000,
+            )
             return
+
+        artifacts = inspect_project_artifacts(target_path)
         dialog = QDialog(self)
         dialog.setWindowTitle(tr("Export from project"))
-        dialog.setMinimumWidth(440)
+        dialog.setMinimumWidth(460)
         box = _V(dialog)
         scroll = QScrollArea(dialog)
         scroll.setWidgetResizable(True)
-        scroll.setMaximumHeight(380)
+        scroll.setMaximumHeight(400)
         inner = QWidget(scroll)
         inner_box = _V(inner)
         checks = {}
+        availability = {
+            'ply': artifacts.get('has_colored_cloud', False),
+            'pcd': artifacts.get('has_colored_cloud', False),
+            'laz': artifacts.get('has_colored_cloud', False),
+            'las': artifacts.get('has_colored_cloud', False),
+            'dense_ply': artifacts.get('has_dense_cloud', False),
+            'dense_laz': artifacts.get('has_dense_cloud', False),
+            'dense_las': artifacts.get('has_dense_cloud', False),
+            'dense_pcd': artifacts.get('has_dense_cloud', False),
+            'textured_mesh': artifacts.get('has_textured_mesh', False),
+            'colmap': artifacts.get('has_colmap', False) or (artifacts.get('has_poses', False) and artifacts.get('has_frames', False)),
+            'realityscan': artifacts.get('has_colmap', False) or (artifacts.get('has_poses', False) and artifacts.get('has_frames', False)),
+            'metashape': artifacts.get('has_colmap', False) or (artifacts.get('has_poses', False) and artifacts.get('has_frames', False)),
+            'trajectory': artifacts.get('has_trajectory', False),
+            'georef': artifacts.get('has_colored_cloud', False),
+            'gps': True,
+        }
         for fmt in EXPORT_FORMATS:
-            if fmt == 'lc360':
+            if fmt in ('lc360', 'lc360_archive'):
                 continue
-            checks[fmt] = CheckBox(tr(EXPORT_LABELS[fmt]))
-            inner_box.addWidget(checks[fmt])
+            cb = CheckBox(tr(EXPORT_LABELS[fmt]))
+            if not availability.get(fmt, True):
+                cb.setEnabled(False)
+                cb.setToolTip(tr("Not yet generated in this project. Enable it in Deliverables and run the workflow to build it without repeating completed stages."))
+            checks[fmt] = cb
+            inner_box.addWidget(cb)
         inner_box.addStretch(1)
         scroll.setWidget(inner)
         box.addWidget(scroll)
-        cache_bytes = audit_workspace(folder)['totals_bytes']['caches']
+
+        cache_bytes = 0 if is_archive else audit_workspace(target_path)['totals_bytes']['caches']
         chk_clean = CheckBox(
             tr("Also prune intermediate caches after export (frees {mb:.1f} MB)").format(mb=cache_bytes / 1e6)
         )
         chk_clean.setEnabled(cache_bytes > 0)
+        chk_clean.setVisible(not is_archive)
         box.addWidget(chk_clean)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
@@ -1426,18 +1628,21 @@ class UnifiedWorkflowView(QWidget):
         if not dialog.exec():
             return
         chosen = [f for f, c in checks.items() if c.isChecked()]
-        do_clean = chk_clean.isChecked()
+        do_clean = chk_clean.isChecked() and not is_archive
         if not chosen and not do_clean:
             return
         errors, written = [], 0
         dest = ""
         if chosen:
-            dest = QFileDialog.getExistingDirectory(self, tr("Destination folder"), str(Path(folder) / 'exports'))
+            default_export_dest = (
+                str(target_path.parent / f"{target_path.stem}_exports")
+                if is_archive else str(target_path / 'exports')
+            )
+            dest = QFileDialog.getExistingDirectory(self, tr("Destination folder"), default_export_dest)
             if not dest:
                 return
-            # Batch cloud-conversion groups so large PLY clouds are loaded only once while isolating per-group errors
             groups: list[list[str]] = []
-            for group_keys in (('pcd', 'laz', 'las'), ('dense_laz', 'dense_las', 'dense_pcd')):
+            for group_keys in (('ply', 'pcd', 'laz', 'las'), ('dense_ply', 'dense_laz', 'dense_las', 'dense_pcd')):
                 batch = [f for f in chosen if f in group_keys]
                 if batch:
                     groups.append(batch)
@@ -1447,13 +1652,13 @@ class UnifiedWorkflowView(QWidget):
                     groups.append([fmt])
             for batch in groups:
                 try:
-                    written += sum(len(v) for v in export_from_project(folder, batch, dest).values())
+                    written += sum(len(v) for v in export_from_project(target_path, batch, dest).values())
                 except Exception as exc:
                     errors.append(f"{', '.join(batch)}: {exc}")
         reclaimed_mb = 0.0
         if do_clean:
             try:
-                reclaimed_mb = cleanup_workspace(folder)['reclaimed_bytes'] / 1e6
+                reclaimed_mb = cleanup_workspace(target_path)['reclaimed_bytes'] / 1e6
             except Exception as exc:
                 errors.append(f"clean: {exc}")
         if errors:
@@ -1475,8 +1680,8 @@ class UnifiedWorkflowView(QWidget):
         from raven_app.photogrammetry_export import PROGRAMS, find_program
         if self._photogrammetry_runner.is_busy:
             return
-        output = self.out_input.text().strip()
-        default = Path(output) / 'colmap_3dgs' if output else None
+        ws = self.active_workspace_dir()
+        default = ws / 'colmap_3dgs' if ws is not None else None
         folder = QFileDialog.getExistingDirectory(self, tr("3DGS dataset folder (colmap_3dgs)"),
                                                   str(default) if default and default.is_dir() else "")
         if not folder:
@@ -1537,8 +1742,7 @@ class UnifiedWorkflowView(QWidget):
                         duration=6000,
                         parent=self
                     )
-                    if not self.out_input.text().strip():
-                        self.out_input.setText(str(cand_lidar.parent / f"{cand_lidar.stem}_studio_output"))
+                    self._assign_default_project_for_bag(cand_lidar)
                     return
                 else:
                     InfoBar.warning(
@@ -1557,9 +1761,36 @@ class UnifiedWorkflowView(QWidget):
             cand = find_adjacent_image_bag(p)
             if cand and cand.is_file() and not self.image_bag_input.text().strip():
                 self.image_bag_input.setText(str(cand))
-            # Auto-suggest output folder if empty
-            if not self.out_input.text().strip():
-                self.out_input.setText(str(p.parent / f"{p.stem}_studio_output"))
+            # Auto-suggest a single-file .lc360 project beside the bag if no destination is set yet
+            self._assign_default_project_for_bag(p)
+
+    def _assign_default_project_for_bag(self, bag_path: Path):
+        if self.active_project_file is not None or self.active_workspace_dir() is not None:
+            return
+        from raven_app.project_archive import workspace_dir_for_archive
+        stem = bag_path.stem
+        if stem.upper().startswith("LIDAR_") and len(stem) > 6:
+            stem = stem[6:]
+        proj_file = (bag_path.parent / f"{stem}.lc360").resolve()
+        if proj_file.is_dir():
+            work_dir = proj_file
+            self.set_project_destination(workspace_dir=work_dir, project_file=None)
+            win = self.window()
+            if hasattr(win, "current_project_file") and win.current_project_file is None:
+                win.current_project_dir = work_dir
+                if hasattr(win, "_update_window_title"):
+                    win._update_window_title()
+        else:
+            work_dir = workspace_dir_for_archive(proj_file)
+            self.set_project_destination(workspace_dir=work_dir, project_file=proj_file)
+            win = self.window()
+            if hasattr(win, "current_project_file") and win.current_project_file is None:
+                win.current_project_file = proj_file
+                win.current_project_dir = work_dir
+                if hasattr(win, "_update_window_title"):
+                    win._update_window_title()
+        self._refresh_seed_point_estimate()
+        self._refresh_execution_plan_preview()
 
     def _on_image_bag_changed(self, text: str):
         from pathlib import Path
@@ -1966,8 +2197,8 @@ class UnifiedWorkflowView(QWidget):
 
     def _open_camera_selector(self):
         from raven_app.camera_selection_dialog import CameraSelectionDialog
-        out = self.out_input.text().strip()
-        dlg = CameraSelectionDialog(out if out and Path(out).is_dir() else None, self)
+        ws = self.active_workspace_dir()
+        dlg = CameraSelectionDialog(str(ws) if ws is not None and ws.is_dir() else None, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             sel_path = dlg.selection_path()
             if sel_path is not None:
@@ -1987,7 +2218,7 @@ class UnifiedWorkflowView(QWidget):
     def _open_mask_settings(self):
         from raven_app.mask_settings_dialog import MaskSettingsDialog
         from raven_app.person_masks import read_mask_config
-        output = Path(self.out_input.text().strip()) if self.out_input.text().strip() else None
+        output = self.active_workspace_dir()
         config = self.mask_config
         settings_path = output / 'mask_settings.json' if output else None
         if config is None and settings_path and settings_path.is_file():
@@ -2028,9 +2259,39 @@ class UnifiedWorkflowView(QWidget):
                     position=InfoBarPosition.TOP, parent=self, duration=6000)
 
     def _browse_output(self):
-        folder = QFileDialog.getExistingDirectory(self, "Select Output Directory")
-        if folder:
-            self.out_input.setText(folder)
+        from raven_app.project_archive import workspace_dir_for_archive
+        base = self.active_project_file or self.active_workspace_dir()
+        start = str(base) if base else ""
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            tr("Select Project File (.lc360)"),
+            start,
+            tr("LidarCamera360 Project (*.lc360);;All files (*.*)"),
+        )
+        if chosen:
+            proj = Path(chosen).resolve()
+            if proj.is_dir():
+                work_dir = proj
+                self.set_project_destination(workspace_dir=work_dir, project_file=None)
+                win = self.window()
+                if hasattr(win, "current_project_file"):
+                    win.current_project_file = None
+                    win.current_project_dir = work_dir
+                    if hasattr(win, "_update_window_title"):
+                        win._update_window_title()
+            else:
+                if proj.suffix.lower() != ".lc360":
+                    proj = proj.with_suffix(".lc360")
+                work_dir = workspace_dir_for_archive(proj)
+                self.set_project_destination(workspace_dir=work_dir, project_file=proj)
+                win = self.window()
+                if hasattr(win, "current_project_file"):
+                    win.current_project_file = proj
+                    win.current_project_dir = work_dir
+                    if hasattr(win, "_update_window_title"):
+                        win._update_window_title()
+            self._refresh_seed_point_estimate()
+            self._refresh_execution_plan_preview()
 
     def _clear_log(self):
         self.log_console.clear()
@@ -2051,59 +2312,298 @@ class UnifiedWorkflowView(QWidget):
             InfoBar.error(title=tr('Cannot export log'), content=str(exc),
                           position=InfoBarPosition.TOP, parent=self)
 
+    def _current_plan_kwargs(self, method_key: Optional[str] = None) -> dict:
+        if method_key is None:
+            method_key = ["sfm", "direct", "all"][self.method_combo.currentIndex()]
+        densify = 'openmvs' if (self.chk_dense.isEnabled() and self.chk_dense.isChecked()) else 'off'
+        dense_quality = str(self.dense_quality_combo.currentData() or 'balanced')
+        dense_mesh = 'glb' if (
+            densify == 'openmvs' and self.chk_dense_mesh.isChecked() and self.chk_dense_mesh.isEnabled()
+        ) else None
+        optimize_glb = bool(
+            dense_mesh == 'glb' and self.chk_dense_mesh_opt.isChecked() and self.chk_dense_mesh_opt.isEnabled()
+        )
+        return dict(
+            use_masks=self.mask_persons_chk.isChecked(),
+            mask_backend=str(self.mask_backend_combo.currentData() or 'tensorrt'),
+            use_vulkan=self.vulkan_chk.isChecked(),
+            export_ply=self.chk_ply.isChecked(),
+            export_pcd=self.chk_pcd.isChecked(),
+            export_colmap=self.chk_colmap.isChecked(),
+            process_gps=self.process_gps_chk.isChecked(),
+            method=method_key,
+            recalibrate=self.recalibrate_chk.isChecked(),
+            fps=self.fps_spin.value(),
+            remove_dynamic=self.remove_dynamic_chk.isChecked(),
+            rig_refine=str(self.rig_refine_combo.currentData() or 'none'),
+            densify=densify,
+            dense_quality=dense_quality,
+            dense_mesh=dense_mesh,
+            optimize_glb=optimize_glb,
+            project_file=self.active_project_file,
+        )
+
+    def _refresh_deliverable_badges(self) -> dict:
+        ws = self.active_workspace_dir()
+        out = str(ws) if ws is not None else ""
+        target = self.active_project_file if (self.active_project_file and self.active_project_file.is_file()) else out
+        artifacts = inspect_project_artifacts(target) if target else inspect_project_artifacts(None)
+        if out and Path(out).is_dir() and target != out:
+            ws_art = inspect_project_artifacts(out)
+            for k, v in ws_art.items():
+                if isinstance(v, bool) and v:
+                    artifacts[k] = True
+                elif k in ('image_count', 'mask_count') and v > artifacts.get(k, 0):
+                    artifacts[k] = v
+                elif k in ('dense_quality', 'textured_mesh_ext') and v and not artifacts.get(k):
+                    artifacts[k] = v
+
+        def _set_badge(lbl, ready: bool, text: str = ""):
+            if ready:
+                lbl.setText(text or tr("✓ In project"))
+                lbl.setVisible(True)
+            else:
+                lbl.setVisible(False)
+
+        _set_badge(self.badge_ply, artifacts.get("has_colored_ply", False))
+        _set_badge(self.badge_pcd, artifacts.get("has_colored_pcd", False))
+        _set_badge(self.badge_colmap, artifacts.get("has_colmap", False))
+        dq = artifacts.get("dense_quality")
+        _set_badge(
+            self.badge_dense,
+            artifacts.get("has_dense_cloud", False),
+            tr("✓ In project ({q})").format(q=dq) if dq else tr("✓ In project"),
+        )
+        mesh_label = tr("✓ In project")
+        if artifacts.get("has_textured_mesh"):
+            ext = str(artifacts.get("textured_mesh_ext") or "glb").upper()
+            mesh_label = (
+                tr("✓ In project ({ext} · Draco)").format(ext=ext)
+                if artifacts.get("has_optimized_glb")
+                else tr("✓ In project ({ext})").format(ext=ext)
+            )
+        _set_badge(self.badge_mesh, artifacts.get("has_textured_mesh", False), mesh_label)
+
+        # Update active project banner in Section 1
+        if self.active_project_file is not None:
+            parts = []
+            if artifacts.get("has_colored_ply"):
+                parts.append("PLY")
+            if artifacts.get("has_colmap"):
+                parts.append("3DGS")
+            if artifacts.get("has_dense_cloud"):
+                parts.append(tr("Dense"))
+            if artifacts.get("has_textured_mesh"):
+                parts.append(tr("Mesh"))
+            if artifacts.get("image_count", 0) > 0:
+                parts.append(tr("{n} images").format(n=artifacts["image_count"]))
+            size_part = ""
+            if self.active_project_file.is_file():
+                size_mb = self.active_project_file.stat().st_size / 1e6
+                size_part = f" · {size_mb:.1f} MB"
+            summary = " · ".join(parts) if parts else tr("New empty project")
+            self.project_banner_label.setText(
+                tr("Project file: {name}{size} — {summary}").format(
+                    name=self.active_project_file.name, size=size_part, summary=summary
+                )
+            )
+            self.project_banner_label.setVisible(True)
+        else:
+            self.project_banner_label.setVisible(False)
+        return artifacts
+
+    def _acquire_dynamic_row(self, index: int) -> dict:
+        """Return a pooled row widget (creating it once and reusing it across plan updates)."""
+        while len(self._dynamic_row_pool) <= index:
+            row_widget = QWidget(self.dynamic_steps_widget)
+            row_layout = QHBoxLayout(row_widget)
+            row_layout.setContentsMargins(2, 1, 2, 1)
+            row_layout.setSpacing(10)
+
+            icon_lbl = CaptionLabel("○", row_widget)
+            icon_lbl.setFixedWidth(16)
+            icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            text_lbl = CaptionLabel("", row_widget)
+            text_lbl.setWordWrap(True)
+            text_lbl.setMinimumWidth(190)
+
+            bar = ProgressBar(row_widget)
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            bar.setMinimumWidth(90)
+
+            state_lbl = CaptionLabel("", row_widget)
+            state_lbl.setFixedWidth(84)
+            state_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+            row_layout.addWidget(icon_lbl)
+            row_layout.addWidget(text_lbl, 2)
+            row_layout.addWidget(bar, 2)
+            row_layout.addWidget(state_lbl)
+            self.dynamic_steps_layout.addWidget(row_widget)
+            self._dynamic_row_pool.append({
+                'row': row_widget,
+                'icon': icon_lbl,
+                'label': text_lbl,
+                'bar': bar,
+                'state': state_lbl,
+            })
+        return self._dynamic_row_pool[index]
+
+    def _rebuild_dynamic_step_rows(self, stages: list[dict]) -> None:
+        self._dynamic_stage_widgets.clear()
+        cached_stages = [s for s in stages if s.get('status') == 'cached']
+        active_stages = [s for s in stages if s.get('status') not in ('cached', 'skipped')]
+
+        if cached_stages:
+            names = ", ".join(tr(s['label']) for s in cached_stages)
+            self.cached_stages_label.setText(
+                tr("✓ Reused from project cache ({n}): {names}").format(n=len(cached_stages), names=names)
+            )
+            self.cached_stages_label.setVisible(True)
+        else:
+            self.cached_stages_label.setVisible(False)
+
+        for idx, stage in enumerate(active_stages):
+            step_id = str(stage['id'])
+            slot = self._acquire_dynamic_row(idx)
+            slot['row'].setVisible(True)
+            self._dynamic_stage_widgets[step_id] = {**slot, 'stage': stage}
+            self._sync_dynamic_row_visual(step_id)
+
+        for idx in range(len(active_stages), len(self._dynamic_row_pool)):
+            self._dynamic_row_pool[idx]['row'].setVisible(False)
+
+    def _sync_dynamic_row_visual(self, step_id: str) -> None:
+        entry = self._dynamic_stage_widgets.get(step_id)
+        if not entry:
+            return
+        stage = entry['stage']
+        status = stage.get('status', 'pending')
+        detail = stage.get('detail', '')
+        pct = int(max(0, min(100, round(float(stage.get('fraction', 0.0)) * 100.0))))
+        base_label = tr(stage['label'])
+        entry['label'].setText(f"{base_label} — {detail}" if detail else base_label)
+        if status == 'running':
+            entry['icon'].setText("●")
+            entry['icon'].setStyleSheet("color: #22d3ee; font-weight: bold;")
+            entry['bar'].setValue(min(99, pct) if pct < 100 else 99)
+            entry['state'].setText(f"{entry['bar'].value()}%")
+            entry['state'].setStyleSheet("color: #22d3ee; font-weight: 600;")
+        elif status == 'done':
+            entry['icon'].setText("✓")
+            entry['icon'].setStyleSheet("color: #4ade80; font-weight: bold;")
+            entry['bar'].setValue(100)
+            entry['state'].setText(tr("Done"))
+            entry['state'].setStyleSheet("color: #4ade80;")
+        elif status == 'failed':
+            entry['icon'].setText("✕")
+            entry['icon'].setStyleSheet("color: #f87171; font-weight: bold;")
+            entry['state'].setText(tr("Failed"))
+            entry['state'].setStyleSheet("color: #f87171;")
+        else:
+            entry['icon'].setText("○")
+            entry['icon'].setStyleSheet("color: #94a3b8;")
+            entry['bar'].setValue(0)
+            entry['state'].setText(tr("Pending"))
+            entry['state'].setStyleSheet("color: #94a3b8;")
+
+    def _refresh_execution_plan_preview(self, *_args) -> None:
+        if self.runner.is_busy:
+            return
+        self._refresh_deliverable_badges()
+        ws = self.active_workspace_dir()
+        out = str(ws) if ws is not None else ""
+        bag = self.bag_input.text().strip()
+        insv = self.insv_input.text().strip()
+        stages = plan_workflow_stages(out or None, bag or None, insv or None, **self._current_plan_kwargs())
+        self._dynamic_stages = [dict(s, fraction=1.0 if s['status'] == 'cached' else 0.0, detail='') for s in stages]
+        self._rebuild_dynamic_step_rows(self._dynamic_stages)
+
+        pending = [s for s in self._dynamic_stages if s['status'] == 'pending']
+        cached = [s for s in self._dynamic_stages if s['status'] == 'cached']
+        if not pending and cached:
+            self.current_step_label.setText(tr("Up to date: all selected deliverables are already in this project"))
+            self.eta_label.setText(tr("Nothing to recompute"))
+        elif cached:
+            self.current_step_label.setText(
+                tr("Execution plan: {run} step(s) to run · {reused} cached stage(s) reused").format(
+                    run=len(pending), reused=len(cached)
+                )
+            )
+            est_total = sum(float(s.get('estimated_seconds', 0.0)) for s in pending)
+            self.eta_label.setText(tr("Estimated time: about {time}").format(time=self._format_duration(est_total)))
+        else:
+            self.current_step_label.setText(tr("Execution plan: {run} step(s)").format(run=len(pending)))
+            self.eta_label.setText(tr("Estimated time: waiting to start"))
+
     def _start_workflow(self):
         bag = self.bag_input.text().strip()
         insv = self.insv_input.text().strip()
-        out = self.out_input.text().strip()
+        ws = self.active_workspace_dir()
+        out = str(ws) if ws is not None else ""
 
-        if not bag or not Path(bag).is_file():
-            InfoBar.error(
-                title=tr("Invalid LiDAR Bag"),
-                content=tr("Please select a valid ROS bag file (.bag)."),
-                orient=Qt.Orientation.Horizontal,
-                position=InfoBarPosition.TOP,
-                duration=3500,
-                parent=self
-            )
-            return
+        project_target = self.active_project_file if (self.active_project_file and self.active_project_file.is_file()) else out
+        artifacts = inspect_project_artifacts(project_target) if project_target else inspect_project_artifacts(None)
+        if out and Path(out).is_dir() and project_target != out:
+            ws_art = inspect_project_artifacts(out)
+            if ws_art.get("can_run_incremental_deliverables"):
+                artifacts = ws_art
+        has_bag = bool(bag and Path(bag).is_file())
+        incremental_project_mode = (
+            not has_bag and bool(artifacts.get("can_run_incremental_deliverables"))
+        )
 
-        detected_bag = detect_bag_topics([bag])
-        if not detected_bag.get('has_lidar'):
-            cand_lidar = find_adjacent_lidar_bag(Path(bag))
-            hint = tr(" Did you mean '{cand}'?").format(cand=cand_lidar.name) if cand_lidar else ""
-            InfoBar.error(
-                title=tr("Invalid LiDAR Bag"),
-                content=tr("The selected bag '{name}' does not contain any LiDAR point clouds.{hint}").format(
-                    name=Path(bag).name, hint=hint
-                ),
-                orient=Qt.Orientation.Horizontal,
-                position=InfoBarPosition.TOP,
-                duration=6000,
-                parent=self
-            )
-            return
+        if not incremental_project_mode:
+            if not has_bag:
+                InfoBar.error(
+                    title=tr("Invalid LiDAR Bag"),
+                    content=tr("Please select a valid ROS bag file (.bag), or open a completed .lc360 project to build additional deliverables."),
+                    orient=Qt.Orientation.Horizontal,
+                    position=InfoBarPosition.TOP,
+                    duration=4000,
+                    parent=self
+                )
+                return
 
-        if not self._confirm_trim_of_cut_dataset(bag):
-            return
+            detected_bag = detect_bag_topics([bag])
+            if not detected_bag.get('has_lidar'):
+                cand_lidar = find_adjacent_lidar_bag(Path(bag))
+                hint = tr(" Did you mean '{cand}'?").format(cand=cand_lidar.name) if cand_lidar else ""
+                InfoBar.error(
+                    title=tr("Invalid LiDAR Bag"),
+                    content=tr("The selected bag '{name}' does not contain any LiDAR point clouds.{hint}").format(
+                        name=Path(bag).name, hint=hint
+                    ),
+                    orient=Qt.Orientation.Horizontal,
+                    position=InfoBarPosition.TOP,
+                    duration=6000,
+                    parent=self
+                )
+                return
 
-        has_insv = bool(insv and Path(insv).is_file())
-        has_aux = bool(self.third_camera_configs)
-        has_bag_images = bool(self.use_bag_images_chk.isChecked() and Path(self.image_bag_input.text().strip()).is_file())
-        if not has_insv and not has_aux and not has_bag_images:
-            InfoBar.error(
-                title=tr("Missing Image Source"),
-                content=tr("Please specify a 360 video (.insv/.mp4), an auxiliary camera, or enable and select an Image Bag."),
-                orient=Qt.Orientation.Horizontal,
-                position=InfoBarPosition.TOP,
-                duration=3500,
-                parent=self
-            )
-            return
+            if not self._confirm_trim_of_cut_dataset(bag):
+                return
 
-        if not out:
+            has_insv = bool(insv and Path(insv).is_file())
+            has_aux = bool(self.third_camera_configs)
+            has_bag_images = bool(self.use_bag_images_chk.isChecked() and Path(self.image_bag_input.text().strip()).is_file())
+            if not has_insv and not has_aux and not has_bag_images and not artifacts.get("has_frames"):
+                InfoBar.error(
+                    title=tr("Missing Image Source"),
+                    content=tr("Please specify a 360 video (.insv/.mp4), an auxiliary camera, or enable and select an Image Bag."),
+                    orient=Qt.Orientation.Horizontal,
+                    position=InfoBarPosition.TOP,
+                    duration=3500,
+                    parent=self
+                )
+                return
+
+        if not out and self.active_project_file is None:
             InfoBar.error(
                 title=tr("Missing Output Folder"),
-                content=tr("Please specify an output folder for deliverables."),
+                content=tr("Please specify an output folder or create/open a .lc360 project."),
                 orient=Qt.Orientation.Horizontal,
                 position=InfoBarPosition.TOP,
                 duration=3500,
@@ -2149,15 +2649,19 @@ class UnifiedWorkflowView(QWidget):
 
         args = [
             "workflow",
-            "--bag", bag,
-            "--output", out,
             "--scanner", scanner_key,
             "--lidar-topic", self.lidar_topic.text().strip() or "/vanjee_722z",
             "--imu-topic", self.imu_topic.text().strip() or "/vanjee_imu_packets",
             "--threads", str(self.threads_spin.value()),
             "--fps", str(self.fps_spin.value()),
-            "--method", method_key
+            "--method", method_key,
         ]
+        if has_bag:
+            args.extend(["--bag", bag])
+        if out:
+            args.extend(["--output", out])
+        if self.active_project_file is not None:
+            args.extend(["--project", str(self.active_project_file)])
 
         if insv and Path(insv).is_file():
             args.extend(["--insv", insv])
@@ -2175,7 +2679,7 @@ class UnifiedWorkflowView(QWidget):
         if photometric_params and self.photometric_combo.currentData() != "off":
             args.extend(["--photometric-params", photometric_params])
 
-        if self._active_aux_camera_configs():
+        if self._active_aux_camera_configs() and out:
             out_p = Path(out)
             out_p.mkdir(parents=True, exist_ok=True)
             cfg_path = out_p / "third_camera.json"
@@ -2215,21 +2719,20 @@ class UnifiedWorkflowView(QWidget):
         if self.mask_persons_chk.isChecked():
             args.append("--mask-persons")
             args.extend(['--mask-backend', self.mask_backend_combo.currentData()])
-            settings_path = Path(out).resolve() / 'mask_settings.json'
-            if self.mask_config is not None:
-                try:
-                    settings_path.parent.mkdir(parents=True, exist_ok=True)
-                    temporary = settings_path.with_suffix('.tmp')
-                    temporary.write_text(json.dumps(self.mask_config, indent=2), encoding='utf-8')
-                    temporary.replace(settings_path)
-                except OSError as exc:
-                    InfoBar.error(title=tr('Cannot save mask settings'), content=str(exc),
-                                  position=InfoBarPosition.TOP, parent=self)
-                    return
-            if settings_path.is_file():
-                args.extend(['--mask-config', str(settings_path)])
-
-        if self.mask_persons_chk.isChecked():
+            if out:
+                settings_path = Path(out).resolve() / 'mask_settings.json'
+                if self.mask_config is not None:
+                    try:
+                        settings_path.parent.mkdir(parents=True, exist_ok=True)
+                        temporary = settings_path.with_suffix('.tmp')
+                        temporary.write_text(json.dumps(self.mask_config, indent=2), encoding='utf-8')
+                        temporary.replace(settings_path)
+                    except OSError as exc:
+                        InfoBar.error(title=tr('Cannot save mask settings'), content=str(exc),
+                                      position=InfoBarPosition.TOP, parent=self)
+                        return
+                if settings_path.is_file():
+                    args.extend(['--mask-config', str(settings_path)])
             args.extend(["--operator-radius", str(self.operator_radius_spin.value())])
 
         if self.lio_switch.isChecked():
@@ -2255,12 +2758,12 @@ class UnifiedWorkflowView(QWidget):
         if self.chk_colmap.isChecked():
             args.append("--export-colmap")
             args.extend(["--seed-percent", str(self.seed_percent_spin.value())])
-            if self.chk_dense.isEnabled() and self.chk_dense.isChecked():
-                args.extend(["--densify", "openmvs", "--dense-quality", self.dense_quality_combo.currentData()])
-                if self.chk_dense_mesh.isChecked() and self.chk_dense_mesh.isEnabled():
-                    args.extend(["--dense-mesh", "glb"])
-                    if self.chk_dense_mesh_opt.isChecked() and self.chk_dense_mesh_opt.isEnabled():
-                        args.append("--optimize-glb")
+        if self.chk_dense.isEnabled() and self.chk_dense.isChecked():
+            args.extend(["--densify", "openmvs", "--dense-quality", str(self.dense_quality_combo.currentData())])
+            if self.chk_dense_mesh.isChecked() and self.chk_dense_mesh.isEnabled():
+                args.extend(["--dense-mesh", "glb"])
+                if self.chk_dense_mesh_opt.isChecked() and self.chk_dense_mesh_opt.isEnabled():
+                    args.append("--optimize-glb")
 
         if self.process_gps_chk.isChecked():
             args.append("--process-gps")
@@ -2279,8 +2782,16 @@ class UnifiedWorkflowView(QWidget):
             if geo_formats:
                 args.extend(["--geo-formats", *geo_formats])
 
-        self._prepare_workflow_progress(out, bag, insv, method_key)
-        log_path = make_run_log_path(out, f'{Path(out).name}_workflow')
+        work_dir_str = out or str(self.active_project_file.parent)
+        if self.active_project_file is not None and out:
+            try:
+                from raven_app.project import save_workspace_state
+                save_workspace_state(out, self.get_workspace_state())
+            except OSError:
+                pass
+        self._prepare_workflow_progress(work_dir_str, bag if has_bag else "", insv, method_key)
+        log_name = self.active_project_file.stem if self.active_project_file else Path(work_dir_str).name
+        log_path = make_run_log_path(work_dir_str, f'{log_name}_workflow')
         if self.runner.start_job(
             args, log_path=log_path,
             initial_log=f">>> Starting Unified Workflow: {' '.join(args)}"
@@ -2288,19 +2799,20 @@ class UnifiedWorkflowView(QWidget):
             self._current_log_path = log_path
 
     def _cancel_workflow(self):
-        self.status_title.setText("Status: Cancelling...")
-        self.status_desc.setText("Gracefully saving accumulated SLAM and colorization data...")
+        self.status_title.setText(tr("Status: Cancelling..."))
+        self.status_desc.setText(tr("Gracefully saving accumulated SLAM and colorization data..."))
         self.btn_cancel.setEnabled(False)
         self.runner.cancel()
 
     def _on_job_started(self):
         self.btn_run.setEnabled(False)
         self.btn_cancel.setEnabled(True)
-        self.status_title.setText("Status: Workflow Running")
-        self.status_desc.setText("Executing end-to-end LiDAR-camera processing. SfM runs in the background.")
+        self.status_title.setText(tr("Status: Workflow Running"))
+        self.status_desc.setText(tr("Executing active pipeline steps and reusing cached project stages."))
         self._workflow_started_at = time.monotonic()
         self._stage_started_at = None
         self._current_stage = 0
+        self._active_step_id = None
         self._current_stage_skipped = False
         self._stage_fraction = 0.0
         self._stage_fraction_from_log = False
@@ -2309,10 +2821,8 @@ class UnifiedWorkflowView(QWidget):
         self._timelapse_info = None
         self._timelapse_auto_selected_path = None
         self._recorded_stages = set()
-        for bar in self.step_progress_bars:
-            bar.setValue(0)
+        self._recorded_dynamic_steps = set()
         self.overall_progress_bar.setValue(0)
-        self.current_step_label.setText(tr("Workflow steps"))
         self._refresh_workflow_progress()
         self._progress_timer.start()
 
@@ -2322,33 +2832,57 @@ class UnifiedWorkflowView(QWidget):
         self._progress_timer.stop()
 
         if code == 0:
+            if self._active_step_id:
+                self._finish_dynamic_step(self._active_step_id)
             if self._current_stage:
                 self._complete_progress_stage(self._current_stage)
-            for bar in self.step_progress_bars:
-                bar.setValue(100)
+            for s in self._dynamic_stages:
+                if s['status'] in ('pending', 'running'):
+                    s['status'] = 'done'
+                    s['fraction'] = 1.0
+                    self._sync_dynamic_row_visual(s['id'])
             self.overall_progress_bar.setValue(100)
             self.overall_progress_label.setText(tr("Overall progress: 100%"))
             elapsed = time.monotonic() - self._workflow_started_at if self._workflow_started_at else 0
             self.eta_label.setText(tr("Completed in {time}").format(time=self._format_duration(elapsed)))
-            self.current_step_label.setText(tr("All workflow steps completed"))
-            self.status_title.setText("Status: Completed Successfully")
-            self.status_desc.setText("Deliverables saved in 'deliverables/'. 3DGS dataset in 'colmap_3dgs/'.")
+            done_n = sum(1 for s in self._dynamic_stages if s['status'] == 'done')
+            cached_n = sum(1 for s in self._dynamic_stages if s['status'] == 'cached')
+            if cached_n:
+                self.current_step_label.setText(
+                    tr("Completed {done} step(s) · {cached} cached stage(s) reused").format(done=done_n, cached=cached_n)
+                )
+            else:
+                self.current_step_label.setText(tr("All workflow steps completed"))
+            self.status_title.setText(tr("Status: Completed Successfully"))
+            if self.active_project_file is not None:
+                msg = tr("Project '{name}' updated with all deliverables.").format(name=self.active_project_file.name)
+            else:
+                msg = tr("Deliverables saved in 'deliverables/'. 3DGS dataset in 'colmap_3dgs/'.")
+            self.status_desc.setText(msg)
             InfoBar.success(
                 title=tr("Unified Workflow Complete"),
-                content=tr("Deliverables saved in 'deliverables/'. For 3DGS, select the 'colmap_3dgs' folder."),
+                content=msg,
                 orient=Qt.Orientation.Horizontal,
                 position=InfoBarPosition.TOP,
                 duration=6000,
                 parent=self
             )
-            self.project_run_completed.emit(self.out_input.text().strip())
+            self._refresh_deliverable_badges()
+            ws = self.active_workspace_dir()
+            self.project_run_completed.emit(str(self.active_project_file or (ws if ws is not None else "")))
         elif code == 130:
-            self.status_title.setText("Status: Cancelled & Flushed")
-            self.status_desc.setText("Workflow cancelled by user. Completed steps and partial data are saved.")
+            self.status_title.setText(tr("Status: Cancelled & Flushed"))
+            self.status_desc.setText(tr("Workflow cancelled by user. Completed steps and partial data are saved."))
         else:
-            self.status_title.setText(f"Status: Failed (exit code {code})")
-            current = tr(STAGE_NAMES[self._current_stage - 1]) if self._current_stage else tr("preparation")
-            self.status_desc.setText(f"Failed during {current}. Check the saved log below.")
+            if self._active_step_id:
+                s = self._find_dynamic_stage(self._active_step_id)
+                if s is not None:
+                    s['status'] = 'failed'
+                    self._sync_dynamic_row_visual(self._active_step_id)
+            self.status_title.setText(tr("Status: Failed (exit code {code})").format(code=code))
+            active_s = self._find_dynamic_stage(self._active_step_id) if self._active_step_id else None
+            current = tr(active_s['label']) if active_s else tr("preparation")
+            self.status_desc.setText(tr("Failed during {step}. Check the saved log below.").format(step=current))
             InfoBar.error(
                 title=tr("Workflow Failed"),
                 content=tr("Execution exited with code {code}.", code=code),
@@ -2359,13 +2893,13 @@ class UnifiedWorkflowView(QWidget):
             )
 
     def _on_log_received(self, line: str):
-        self.log_console.insertPlainText(line)
-        self.log_console.ensureCursorVisible()
-        for item in line.splitlines():
-            self._update_workflow_progress_from_line(item)
+        visible_lines = []
+        for item in line.splitlines(keepends=True):
+            stripped = item.strip()
+            self._update_workflow_progress_from_line(stripped)
             match = re.search(
                 r"3DGS seed export:\s*([\d,]+)\s*/\s*([\d,]+)\s*points\s*\(requested\s*([\d.]+)%",
-                item,
+                stripped,
                 re.IGNORECASE,
             )
             if match:
@@ -2373,42 +2907,49 @@ class UnifiedWorkflowView(QWidget):
                 self._seed_full_point_count = int(match.group(2).replace(",", ""))
                 self._seed_actual_export_percent = float(match.group(3))
                 self._update_seed_point_estimate()
+            if not stripped.startswith(("[WORKFLOW_PLAN]", "[STEP_START]", "[STEP_CACHED]", "[STEP_PROGRESS]", "[STEP_DONE]", "[STEP_SKIPPED]", "[STEP_FAILED]")):
+                visible_lines.append(item)
+        if visible_lines:
+            self.log_console.insertPlainText("".join(visible_lines))
+            self.log_console.ensureCursorVisible()
+
+    def _find_dynamic_stage(self, step_id: Optional[str]) -> Optional[dict]:
+        if not step_id:
+            return None
+        for s in self._dynamic_stages:
+            if s.get('id') == step_id:
+                return s
+        return None
 
     def _prepare_workflow_progress(self, output_dir, bag_path, insv_path, method):
         self._stage_root = Path(output_dir)
         self._stage_history = load_stage_history(self._stage_root)
         self._dataset_ratios = load_stage_ratios(dataset_times_path(self._stage_root))
         self._machine_ratios = load_stage_ratios(machine_rates_path())
-        densify = 'openmvs' if (
-            self.chk_colmap.isChecked() and self.chk_dense.isEnabled() and self.chk_dense.isChecked()
-        ) else 'off'
-        dense_quality = str(self.dense_quality_combo.currentData() or 'balanced')
-        dense_mesh = 'glb' if (
-            densify == 'openmvs' and self.chk_dense_mesh.isChecked() and self.chk_dense_mesh.isEnabled()
-        ) else None
+        plan_kwargs = self._current_plan_kwargs(method_key=method)
         self._estimate_inputs = ((self._stage_root, bag_path, insv_path), dict(
-            use_masks=self.mask_persons_chk.isChecked(),
-            mask_backend=self.mask_backend_combo.currentData(),
-            use_vulkan=self.vulkan_chk.isChecked(),
-            export_colmap=self.chk_colmap.isChecked(),
+            use_masks=plan_kwargs['use_masks'],
+            mask_backend=plan_kwargs['mask_backend'],
+            use_vulkan=plan_kwargs['use_vulkan'],
+            export_colmap=plan_kwargs['export_colmap'],
             method=method,
-            recalibrate=self.recalibrate_chk.isChecked(),
-            fps=self.fps_spin.value(),
-            remove_dynamic=self.remove_dynamic_chk.isChecked(),
-            rig_refine=str(self.rig_refine_combo.currentData() or 'none'),
-            densify=densify,
-            dense_quality=dense_quality,
-            dense_mesh=dense_mesh,
+            recalibrate=plan_kwargs['recalibrate'],
+            fps=plan_kwargs['fps'],
+            remove_dynamic=plan_kwargs['remove_dynamic'],
+            rig_refine=plan_kwargs['rig_refine'],
+            densify=plan_kwargs['densify'],
+            dense_quality=plan_kwargs['dense_quality'],
+            dense_mesh=plan_kwargs['dense_mesh'],
         ))
         self._stage_defaults = [0.0] * len(STAGE_NAMES)
         self._reestimate_stages(after_stage=0)
-        total = sum(self._stage_estimates)
-        self.eta_label.setText(tr("Estimated remaining: about {time}").format(
-            time=self._format_duration(total)))
-        for index, bar in enumerate(self.step_progress_bars):
-            bar.setValue(0)
-            bar.setToolTip(tr("Approximate progress; the estimate improves from saved runs."))
-            self.step_progress_labels[index].setText(f"{index + 1}. {tr(STAGE_NAMES[index])}")
+
+        stages = plan_workflow_stages(self._stage_root, bag_path or None, insv_path or None, **plan_kwargs)
+        self._dynamic_stages = [dict(s, fraction=1.0 if s['status'] == 'cached' else 0.0, detail='') for s in stages]
+        self._rebuild_dynamic_step_rows(self._dynamic_stages)
+        pending = [s for s in self._dynamic_stages if s['status'] == 'pending']
+        total = sum(float(s.get('estimated_seconds', 1.0)) for s in pending)
+        self.eta_label.setText(tr("Estimated remaining: about {time}").format(time=self._format_duration(total)))
 
     def _reestimate_stages(self, after_stage):
         """Recompute the stages after ``after_stage`` from what is on disk now (frames, SLAM cloud)."""
@@ -2425,60 +2966,51 @@ class UnifiedWorkflowView(QWidget):
             self._stage_defaults[index] = defaults[index]
             self._stage_estimates[index] = estimates[index]
 
-    def _update_workflow_progress_from_line(self, line):
-        event = parse_progress_line(line)
-        if not event:
-            return
-        if event['kind'] == 'stage':
-            stage = min(max(event['stage'], 1), len(STAGE_NAMES))
-            name = event.get('name') or STAGE_NAMES[stage - 1]
-            if self._current_stage and stage > self._current_stage:
-                for finished in range(self._current_stage, stage):
-                    self._complete_progress_stage(finished)
-                if self._current_stage <= 3 < stage or self._current_stage <= 1 < stage:
-                    # Frame count and SLAM cloud size are now known: refresh what is left.
-                    self._reestimate_stages(after_stage=stage - 1)
-            if stage != self._current_stage:
-                self._current_stage = stage
-                self._stage_started_at = time.monotonic()
-                self._stage_fraction = 0.0
-                self._stage_fraction_from_log = False
-                self._log_fraction = 0.0
-                self._log_fraction_start = None
-                self._current_stage_skipped = (
-                    stage == 5 and name.casefold().startswith('skipping'))
-            self.current_step_label.setText(tr("Step {current}/{total}: {name}").format(
-                current=stage, total=len(STAGE_NAMES), name=tr(name)))
-            self.status_desc.setText(tr("Current step: {name}").format(name=tr(name)))
-        elif event['kind'] == 'stage_fraction' and self._current_stage:
-            fraction = event['fraction']
-            if self._log_fraction_start is None or fraction < self._log_fraction:
-                # A new progress loop inside this step (each loop is timed on its own).
-                self._log_fraction_start = (time.monotonic(), fraction)
-            self._log_fraction = fraction
-            self._stage_fraction_from_log = True
-            detail = event.get('detail')
-            if detail:
-                self.status_desc.setText(tr("Current step: {name}").format(name=detail))
-        elif event['kind'] == 'masks_ready' and self._current_stage == 5 and not (
-                self._estimate_inputs and self._estimate_inputs[1].get('remove_dynamic')):
-            # With moving-object removal on, the long ray-carving pass only starts here.
-            self._log_fraction = max(self._log_fraction, 0.99)
-            self._stage_fraction_from_log = True
-        elif event['kind'] == 'complete':
-            for stage in range(1, len(STAGE_NAMES) + 1):
-                self._complete_progress_stage(stage)
-            self.current_step_label.setText(tr("All workflow steps completed"))
-        self._refresh_workflow_progress()
+    def _ensure_dynamic_stage(self, step_id: str, label: str, status: str = 'pending', legacy_index: int | None = None) -> dict:
+        existing = self._find_dynamic_stage(step_id)
+        if existing is not None:
+            if label:
+                existing['label'] = label
+            return existing
+        stage = {
+            'id': step_id,
+            'label': label or step_id,
+            'status': status,
+            'reason': '',
+            'detail': '',
+            'fraction': 1.0 if status in ('cached', 'done') else 0.0,
+            'estimated_seconds': 30.0,
+            'legacy_index': legacy_index,
+        }
+        self._dynamic_stages.append(stage)
+        self._rebuild_dynamic_step_rows(self._dynamic_stages)
+        return stage
 
-    def _complete_progress_stage(self, stage):
-        index = stage - 1
-        if index < 0 or index >= len(self.step_progress_bars) or stage in self._recorded_stages:
+    def _finish_dynamic_step(self, step_id: str, *, detail: str = '', skipped: bool = False) -> None:
+        stage = self._find_dynamic_stage(step_id)
+        if stage is None or step_id in self._recorded_dynamic_steps:
             return
-        # Recorded once per run. (The bar can already read 100 % from a "frames N/N" line.)
-        self._recorded_stages.add(stage)
-        self.step_progress_bars[index].setValue(100)
-        if self._current_stage == stage and self._stage_started_at is not None:
+        self._recorded_dynamic_steps.add(step_id)
+        stage['status'] = 'skipped' if skipped else 'done'
+        stage['fraction'] = 1.0
+        if detail:
+            stage['detail'] = detail
+        self._sync_dynamic_row_visual(step_id)
+        legacy_idx = stage.get('legacy_index')
+        if (
+            not skipped
+            and legacy_idx is not None
+            and self._active_step_id == step_id
+            and self._stage_started_at is not None
+        ):
+            self._record_legacy_stage_timing(int(legacy_idx) + 1)
+
+    def _record_legacy_stage_timing(self, stage_num: int) -> None:
+        index = stage_num - 1
+        if index < 0 or index >= len(STAGE_NAMES) or stage_num in self._recorded_stages:
+            return
+        self._recorded_stages.add(stage_num)
+        if self._stage_started_at is not None:
             duration = max(0.0, time.monotonic() - self._stage_started_at)
             if not self._current_stage_skipped:
                 self._stage_history[index].append(duration)
@@ -2496,53 +3028,247 @@ class UnifiedWorkflowView(QWidget):
                         pass
             self._stage_started_at = None
 
+    def _update_header_for_active_step(self) -> None:
+        active_list = [s for s in self._dynamic_stages if s['status'] not in ('cached', 'skipped')]
+        cur = self._find_dynamic_stage(self._active_step_id)
+        if cur is not None and active_list:
+            pos = next((i + 1 for i, s in enumerate(active_list) if s['id'] == cur['id']), 1)
+            self.current_step_label.setText(
+                tr("In progress ({current}/{total}): {name}").format(
+                    current=pos, total=len(active_list), name=tr(cur['label'])
+                )
+            )
+            detail = cur.get('detail') or tr(cur['label'])
+            self.status_desc.setText(tr("Current step: {name}").format(name=detail))
+
+    def _update_workflow_progress_from_line(self, line):
+        event = parse_progress_line(line)
+        if not event:
+            return
+        kind = event['kind']
+        if kind == 'plan':
+            self._dynamic_stages = [
+                dict(
+                    s,
+                    fraction=1.0 if s.get('status') == 'cached' else 0.0,
+                    detail='',
+                    estimated_seconds=float(s.get('estimated_seconds', 10.0)),
+                )
+                for s in event['stages']
+            ]
+            self._rebuild_dynamic_step_rows(self._dynamic_stages)
+            self._refresh_workflow_progress()
+            return
+        if kind == 'step_cached':
+            step_id = event['id']
+            stage = self._ensure_dynamic_stage(step_id, event.get('label', step_id), status='cached')
+            stage['status'] = 'cached'
+            stage['reason'] = event.get('reason', '')
+            stage['fraction'] = 1.0
+            if self._active_step_id == step_id:
+                self._active_step_id = None
+                self._stage_started_at = None
+            self._rebuild_dynamic_step_rows(self._dynamic_stages)
+            self._refresh_workflow_progress()
+            return
+        if kind == 'step_start':
+            step_id = event['id']
+            if self._active_step_id and self._active_step_id != step_id:
+                self._finish_dynamic_step(self._active_step_id)
+            stage = self._ensure_dynamic_stage(step_id, event.get('label', step_id), status='running')
+            was_cached = stage.get('status') == 'cached'
+            stage['status'] = 'running'
+            stage['fraction'] = 0.0
+            stage['detail'] = ''
+            self._active_step_id = step_id
+            self._current_stage = int(stage['legacy_index']) + 1 if stage.get('legacy_index') is not None else 0
+            self._stage_started_at = time.monotonic()
+            self._stage_fraction = 0.0
+            self._stage_fraction_from_log = False
+            self._log_fraction = 0.0
+            self._log_fraction_start = None
+            self._current_stage_skipped = False
+            if was_cached or step_id not in self._dynamic_stage_widgets:
+                self._rebuild_dynamic_step_rows(self._dynamic_stages)
+            else:
+                self._sync_dynamic_row_visual(step_id)
+            self._update_header_for_active_step()
+            self._refresh_workflow_progress()
+            return
+        if kind == 'step_progress':
+            step_id = event['id']
+            stage = self._find_dynamic_stage(step_id)
+            if stage is not None:
+                frac = float(event['fraction'])
+                if self._log_fraction_start is None or frac < self._log_fraction:
+                    self._log_fraction_start = (time.monotonic(), frac)
+                self._log_fraction = frac
+                self._stage_fraction_from_log = True
+                stage['fraction'] = max(float(stage.get('fraction', 0.0)), min(0.97, frac))
+                if event.get('detail'):
+                    stage['detail'] = event['detail']
+                self._sync_dynamic_row_visual(step_id)
+                self._update_header_for_active_step()
+            self._refresh_workflow_progress()
+            return
+        if kind == 'step_done':
+            self._finish_dynamic_step(event['id'], detail=event.get('detail', ''))
+            if self._active_step_id == event['id']:
+                self._active_step_id = None
+            self._refresh_workflow_progress()
+            return
+        if kind == 'step_skipped':
+            self._finish_dynamic_step(event['id'], detail=event.get('reason', ''), skipped=True)
+            if self._active_step_id == event['id']:
+                self._active_step_id = None
+            self._rebuild_dynamic_step_rows(self._dynamic_stages)
+            self._refresh_workflow_progress()
+            return
+        if kind == 'step_failed':
+            stage = self._find_dynamic_stage(event['id'])
+            if stage is not None:
+                stage['status'] = 'failed'
+                stage['detail'] = event.get('reason', '')
+                self._sync_dynamic_row_visual(event['id'])
+            self._refresh_workflow_progress()
+            return
+        if kind == 'stage':
+            # Backwards-compatible handling for legacy [STAGE N/7] log lines
+            stage_num = min(max(event['stage'], 1), len(STAGE_NAMES))
+            name = event.get('name') or STAGE_NAMES[stage_num - 1]
+            legacy_ids = ('frames', 'sync', 'slam', 'sfm', 'masks', 'colorize', 'colmap_3dgs')
+            step_id = legacy_ids[stage_num - 1]
+            if self._current_stage and stage_num > self._current_stage:
+                for finished in range(self._current_stage, stage_num):
+                    self._complete_progress_stage(finished)
+                if self._current_stage <= 3 < stage_num or self._current_stage <= 1 < stage_num:
+                    self._reestimate_stages(after_stage=stage_num - 1)
+            if stage_num != self._current_stage:
+                self._current_stage = stage_num
+                self._active_step_id = step_id
+                self._stage_started_at = time.monotonic()
+                self._stage_fraction = 0.0
+                self._stage_fraction_from_log = False
+                self._log_fraction = 0.0
+                self._log_fraction_start = None
+                self._current_stage_skipped = (
+                    stage_num == 5 and name.casefold().startswith('skipping'))
+                dyn = self._ensure_dynamic_stage(step_id, name, status='running', legacy_index=stage_num - 1)
+                dyn['status'] = 'running'
+                dyn['fraction'] = 0.0
+                if step_id not in self._dynamic_stage_widgets:
+                    self._rebuild_dynamic_step_rows(self._dynamic_stages)
+                else:
+                    self._sync_dynamic_row_visual(step_id)
+            self._update_header_for_active_step()
+        elif kind == 'stage_fraction' and (self._active_step_id or self._current_stage):
+            target_id = event.get('step_id') or self._active_step_id
+            if target_id and target_id != self._active_step_id:
+                cand = self._find_dynamic_stage(target_id)
+                if cand is not None and cand['status'] in ('pending', 'running'):
+                    if self._active_step_id:
+                        self._finish_dynamic_step(self._active_step_id)
+                    cand['status'] = 'running'
+                    self._active_step_id = target_id
+                    self._stage_started_at = time.monotonic()
+                    self._stage_fraction = 0.0
+                    self._log_fraction = 0.0
+                    self._log_fraction_start = None
+                    self._sync_dynamic_row_visual(target_id)
+                    self._update_header_for_active_step()
+            fraction = float(event.get('step_fraction', event['fraction']))
+            if self._log_fraction_start is None or fraction < self._log_fraction:
+                self._log_fraction_start = (time.monotonic(), fraction)
+            self._log_fraction = fraction
+            self._stage_fraction_from_log = True
+            detail = event.get('detail')
+            cur = self._find_dynamic_stage(self._active_step_id)
+            if cur is not None and detail:
+                cur['detail'] = detail
+                self._sync_dynamic_row_visual(cur['id'])
+            if detail:
+                self.status_desc.setText(tr("Current step: {name}").format(name=detail))
+        elif kind == 'masks_ready' and (self._active_step_id == 'masks' or self._current_stage == 5) and not (
+                self._estimate_inputs and self._estimate_inputs[1].get('remove_dynamic')):
+            self._log_fraction = max(self._log_fraction, 0.99)
+            self._stage_fraction_from_log = True
+        elif kind == 'complete':
+            if self._active_step_id:
+                self._finish_dynamic_step(self._active_step_id)
+            for stage_num in range(1, len(STAGE_NAMES) + 1):
+                self._complete_progress_stage(stage_num)
+            for s in self._dynamic_stages:
+                if s['status'] in ('pending', 'running'):
+                    s['status'] = 'done'
+                    s['fraction'] = 1.0
+                    self._sync_dynamic_row_visual(s['id'])
+            self.current_step_label.setText(tr("All workflow steps completed"))
+        self._refresh_workflow_progress()
+
+    def _complete_progress_stage(self, stage):
+        legacy_ids = ('frames', 'sync', 'slam', 'sfm', 'masks', 'colorize', 'colmap_3dgs')
+        index = stage - 1
+        if 0 <= index < len(legacy_ids):
+            dyn = self._find_dynamic_stage(legacy_ids[index])
+            if dyn is not None and dyn['status'] != 'cached':
+                dyn['status'] = 'done'
+                dyn['fraction'] = 1.0
+                self._sync_dynamic_row_visual(dyn['id'])
+        self._record_legacy_stage_timing(stage)
+
     def _refresh_workflow_progress(self):
         if self._workflow_started_at is None:
             return
         now = time.monotonic()
         elapsed_total = max(0.0, now - self._workflow_started_at)
-        fractions = [1.0 if index + 1 in self._recorded_stages else bar.value() / 100.0
-                     for index, bar in enumerate(self.step_progress_bars)]
-        current_remaining = 0.0
-        if self._current_stage:
-            index = self._current_stage - 1
-            stage_elapsed = max(0.0, now - (self._stage_started_at or now))
-            estimate = max(1.0, self._stage_estimates[index])
-            if stage_elapsed > 0.9 * estimate:
-                # Running long: keep a little time in hand instead of showing 0 s.
-                estimate = stage_elapsed / 0.9
-                self._stage_estimates[index] = estimate
-            # A "frames N/N" line is not the end of the step: filtering and saving follow it.
-            log_fraction = min(0.97, self._log_fraction) if self._stage_fraction_from_log else 0.0
-            fraction = max(self._stage_fraction, log_fraction, min(0.95, stage_elapsed / estimate))
-            self._stage_fraction = fraction
-            fractions[index] = fraction
-            current_remaining = estimate * (1.0 - fraction)
-            if self._log_fraction_start is not None and self._log_fraction < 1.0:
-                started, start_fraction = self._log_fraction_start
-                progressed = self._log_fraction - start_fraction
-                if progressed > 0.05:
-                    loop_remaining = (now - started) * (1.0 - self._log_fraction) / progressed
-                    current_remaining = max(current_remaining, loop_remaining)
+        active_list = [s for s in self._dynamic_stages if s['status'] not in ('cached', 'skipped')]
+        if not active_list:
+            self.overall_progress_bar.setValue(0)
+            self.overall_progress_label.setText(tr("Overall progress: 0%"))
+            return
 
-        weights = self._stage_estimates
+        current_remaining = 0.0
+        cur_index = -1
+        weights = [max(1.0, float(s.get('estimated_seconds', 10.0))) for s in active_list]
+        fractions = [1.0 if s['status'] == 'done' else float(s.get('fraction', 0.0)) for s in active_list]
+
+        for idx, s in enumerate(active_list):
+            if s['id'] == self._active_step_id and s['status'] == 'running':
+                cur_index = idx
+                stage_elapsed = max(0.0, now - (self._stage_started_at or now))
+                estimate = weights[idx]
+                if stage_elapsed > 0.9 * estimate:
+                    estimate = stage_elapsed / 0.9
+                    s['estimated_seconds'] = estimate
+                    weights[idx] = estimate
+                log_fraction = min(0.97, self._log_fraction) if self._stage_fraction_from_log else 0.0
+                fraction = max(self._stage_fraction, log_fraction, min(0.95, stage_elapsed / estimate))
+                self._stage_fraction = fraction
+                s['fraction'] = fraction
+                fractions[idx] = fraction
+                self._sync_dynamic_row_visual(s['id'])
+                current_remaining = estimate * (1.0 - fraction)
+                if self._log_fraction_start is not None and self._log_fraction < 1.0:
+                    started, start_fraction = self._log_fraction_start
+                    progressed = self._log_fraction - start_fraction
+                    if progressed > 0.05:
+                        loop_remaining = (now - started) * (1.0 - self._log_fraction) / progressed
+                        current_remaining = max(current_remaining, loop_remaining)
+                break
+
         total_weight = max(1.0, sum(weights))
-        overall = sum(weight * fraction for weight, fraction in zip(weights, fractions)) / total_weight
+        overall = sum(w * f for w, f in zip(weights, fractions)) / total_weight
         percent = max(0, min(99, round(overall * 100)))
         self.overall_progress_bar.setValue(percent)
         self.overall_progress_label.setText(tr("Overall progress: {percent}%").format(percent=percent))
-        for index, (bar, fraction) in enumerate(zip(self.step_progress_bars, fractions)):
-            bar.setValue(100 if fraction >= 1.0 else max(0, min(99, round(fraction * 100))))
 
-        if self._current_stage:
-            future = sum(weights[self._current_stage:])
+        if cur_index >= 0:
+            future = sum(weights[cur_index + 1:])
             remaining = current_remaining + future
-            estimate_text = tr("Estimated left: about {time}").format(
-                time=self._format_duration(remaining))
+            estimate_text = tr("Estimated left: about {time}").format(time=self._format_duration(remaining))
         else:
             remaining = max(0.0, total_weight - elapsed_total)
-            estimate_text = tr("Estimated remaining: about {time}").format(
-                time=self._format_duration(remaining))
+            estimate_text = tr("Estimated remaining: about {time}").format(time=self._format_duration(remaining))
         self.eta_label.setText(f"{self._format_duration(elapsed_total)} elapsed · {estimate_text}")
 
     @staticmethod
@@ -2581,8 +3307,8 @@ class UnifiedWorkflowView(QWidget):
         self.btn_add_source.setText(tr("Add Camera Source..."))
         self.btn_clear_source.setText(tr("Clear All"))
         self._refresh_aux_sources_ui()
-        self.out_label.setText(tr("Output Directory:"))
-        self.out_input.setPlaceholderText(tr("Select output folder for deliverables, SLAM, and images..."))
+        self._update_out_label()
+        self.out_input.setPlaceholderText(tr("Select output folder or open/create a .lc360 project via File menu..."))
         self.btn_browse_out.setText(tr("Browse"))
 
         self.config_title.setText(tr("2. Pipeline Processing Options"))
@@ -2683,7 +3409,7 @@ class UnifiedWorkflowView(QWidget):
         self.vulkan_chk.setToolTip(tr("This setting accelerates point-cloud colorization. Choose the RF-DETR mask backend separately above."))
         self.process_gps_chk.setText(tr("Automatically georeference using INSV GPS (when available)"))
         self.output_title.setText(tr("3. Deliverables of this run"))
-        self.output_subtitle.setText(tr("The project (project.json) is kept in the output folder. Other formats are exported from it afterwards."))
+        self.output_subtitle.setText(tr("Completed stages and deliverables are stored in your .lc360 project file and reused automatically on future runs."))
         self.chk_ply.setText(tr("Export Colored Point Cloud (.PLY)"))
         self.chk_pcd.setText(tr("Export Colored Point Cloud (.PCD)"))
         self.chk_colmap.setText(tr("Metric-Scaled 3DGS COLMAP Dataset"))
@@ -2706,8 +3432,6 @@ class UnifiedWorkflowView(QWidget):
         self.chk_gps_csv.setText(tr("CSV"))
         self.btn_run.setText(tr("Start Unified Workflow"))
         self.btn_cancel.setText(tr_button("Cancel & Save"))
-        for index, name in enumerate(STAGE_NAMES):
-            self.step_progress_labels[index].setText(f"{index + 1}. {tr(name)}")
         self.log_title.setText(tr("Live Workflow Execution Console"))
         self.btn_clear_log.setToolTip(tr("Clear visible log (saved file remains)"))
         self.btn_export_log.setToolTip(tr("Export log..."))
@@ -2715,3 +3439,4 @@ class UnifiedWorkflowView(QWidget):
         if not self.runner.is_busy:
             self.status_title.setText(tr("Status: Ready"))
             self.status_desc.setText(tr("Select a LiDAR bag plus a camera source (INSV video or image bag), then click 'Start Unified Workflow'."))
+            self._refresh_execution_plan_preview()

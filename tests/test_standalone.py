@@ -94,7 +94,10 @@ class GuiTests(unittest.TestCase):
         win.show()
         wf = win.workflow_view
         self.assertEqual(wf.fps_spin.value(), 2.0)
-        self.assertEqual(len(wf.step_progress_bars), 7)
+        # Dynamic workflow steps replace the old hardcoded 7-step progress grid
+        self.assertFalse(hasattr(wf, 'step_progress_bars'))
+        self.assertGreater(len(wf._dynamic_stages), 0)
+        self.assertEqual(len(wf._dynamic_stage_widgets), sum(1 for s in wf._dynamic_stages if s['status'] == 'pending'))
         self.assertTrue(wf.revisit_refinement_chk.isChecked())
         self.assertTrue(wf.remove_dynamic_chk.isChecked())
         self.assertEqual(wf.coverage_mode_combo.currentData(), "auto")
@@ -141,24 +144,26 @@ class GuiTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {'APPDATA': tmp}):
             view = UnifiedWorkflowView(ProcessRunner())
-            view.remove_dynamic_chk.setChecked(False)
-            view._prepare_workflow_progress(tmp, '', '', 'sfm')
-            view._workflow_started_at = time.monotonic()
-            for stage in range(1, 6):
-                view._update_workflow_progress_from_line(
-                    f'[STAGE {stage}/7] {stage}'
-                )
-            view._update_workflow_progress_from_line('[+] 3624 combined foreground masks ready: masks')
-            self.assertEqual(view.step_progress_bars[4].value(), 97)
-            view._update_workflow_progress_from_line('[STAGE 6/7] Running Point Cloud Colorization...')
-            view._update_workflow_progress_from_line('Vulkan frames 50/100')
-            self.assertEqual(view.step_progress_bars[0].value(), 100)
-            self.assertEqual(view.step_progress_bars[4].value(), 100)
-            self.assertEqual(view.step_progress_bars[5].value(), 50)
-            self.assertGreater(view.overall_progress_bar.value(), 0)
-            view._progress_timer.stop()
-            view.deleteLater()
-            self.app.processEvents()
+            try:
+                view.remove_dynamic_chk.setChecked(False)
+                view._prepare_workflow_progress(tmp, '', '', 'sfm')
+                view._workflow_started_at = time.monotonic()
+                for stage in range(1, 6):
+                    view._update_workflow_progress_from_line(
+                        f'[STAGE {stage}/7] {stage}'
+                    )
+                view._update_workflow_progress_from_line('[+] 3624 combined foreground masks ready: masks')
+                self.assertEqual(view._dynamic_stage_widgets['masks']['bar'].value(), 97)
+                view._update_workflow_progress_from_line('[STAGE 6/7] Running Point Cloud Colorization...')
+                view._update_workflow_progress_from_line('Vulkan frames 50/100')
+                self.assertEqual(view._dynamic_stage_widgets['frames']['bar'].value(), 100)
+                self.assertEqual(view._dynamic_stage_widgets['masks']['bar'].value(), 100)
+                self.assertEqual(view._dynamic_stage_widgets['colorize']['bar'].value(), 50)
+                self.assertGreater(view.overall_progress_bar.value(), 0)
+            finally:
+                view._progress_timer.stop()
+                view.deleteLater()
+                self.app.processEvents()
 
     def test_skipped_mask_stage_is_not_added_to_timing_history(self):
         import os
@@ -171,15 +176,17 @@ class GuiTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {'APPDATA': tmp}):
             view = UnifiedWorkflowView(ProcessRunner())
-            view._prepare_workflow_progress(tmp, '', '', 'sfm')
-            view._workflow_started_at = time.monotonic()
-            view._update_workflow_progress_from_line('[STAGE 5/7] Skipping person-mask generation...')
-            view._update_workflow_progress_from_line('[STAGE 6/7] Running Point Cloud Colorization...')
-            self.assertEqual(view.step_progress_bars[4].value(), 100)
-            self.assertEqual(load_stage_history(tmp)[4], [])
-            view._progress_timer.stop()
-            view.deleteLater()
-            self.app.processEvents()
+            try:
+                view._prepare_workflow_progress(tmp, '', '', 'sfm')
+                view._workflow_started_at = time.monotonic()
+                view._update_workflow_progress_from_line('[STAGE 5/7] Skipping person-mask generation...')
+                view._update_workflow_progress_from_line('[STAGE 6/7] Running Point Cloud Colorization...')
+                self.assertEqual(view._dynamic_stage_widgets['masks']['bar'].value(), 100)
+                self.assertEqual(load_stage_history(tmp)[4], [])
+            finally:
+                view._progress_timer.stop()
+                view.deleteLater()
+                self.app.processEvents()
 
     def test_colorization_time_is_recorded_after_its_frames_reach_100_percent(self):
         # The bar used to read 100 % from "Vulkan frames N/N", so step 6 was never timed or learned.
@@ -194,22 +201,24 @@ class GuiTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {'APPDATA': tmp}):
             view = UnifiedWorkflowView(ProcessRunner())
-            view._prepare_workflow_progress(tmp, '', '', 'sfm')
-            view._workflow_started_at = time.monotonic()
-            view._update_workflow_progress_from_line('[STAGE 6/7] Running Point Cloud Colorization...')
-            view._stage_started_at = time.monotonic() - 40.0
-            view._update_workflow_progress_from_line('Vulkan frames 100/100')
-            self.assertLess(view.step_progress_bars[5].value(), 100)  # saving and filtering still follow
-            self.assertIn('Estimated left', view.eta_label.text())
-            view._update_workflow_progress_from_line('[STAGE 7/7] Georeferencing and packaging deliverables...')
-            self.assertEqual(view.step_progress_bars[5].value(), 100)
-            self.assertAlmostEqual(load_stage_history(tmp)[5][0], 40.0, delta=2.0)
-            self.assertEqual(len(load_stage_ratios(dataset_times_path(tmp))[5]), 1)
-            self.assertEqual(len(load_stage_ratios(machine_rates_path())[5]), 1)
-            self.assertTrue(str(machine_rates_path()).startswith(tmp))
-            view._progress_timer.stop()
-            view.deleteLater()
-            self.app.processEvents()
+            try:
+                view._prepare_workflow_progress(tmp, '', '', 'sfm')
+                view._workflow_started_at = time.monotonic()
+                view._update_workflow_progress_from_line('[STAGE 6/7] Running Point Cloud Colorization...')
+                view._stage_started_at = time.monotonic() - 40.0
+                view._update_workflow_progress_from_line('Vulkan frames 100/100')
+                self.assertLess(view._dynamic_stage_widgets['colorize']['bar'].value(), 100)  # saving and filtering still follow
+                self.assertIn('Estimated left', view.eta_label.text())
+                view._update_workflow_progress_from_line('[STAGE 7/7] Georeferencing and packaging deliverables...')
+                self.assertEqual(view._dynamic_stage_widgets['colorize']['bar'].value(), 100)
+                self.assertAlmostEqual(load_stage_history(tmp)[5][0], 40.0, delta=2.0)
+                self.assertEqual(len(load_stage_ratios(dataset_times_path(tmp))[5]), 1)
+                self.assertEqual(len(load_stage_ratios(machine_rates_path())[5]), 1)
+                self.assertTrue(str(machine_rates_path()).startswith(tmp))
+            finally:
+                view._progress_timer.stop()
+                view.deleteLater()
+                self.app.processEvents()
 
     def test_mask_settings_extracts_only_selected_video_frames_on_demand(self):
         import time

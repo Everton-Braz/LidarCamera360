@@ -208,9 +208,11 @@ def _load(out, signature):
     try:
         data = json.loads((out / 'alignment.json').read_text(encoding='utf-8'))
         poses = {n: (np.array(R), np.array(C)) for n, (R, C) in data['poses'].items()}
-        if data['signature'] != signature or not all((out / 'images' / n).is_file() for n in poses):
+        sig_ok = (data.get('signature') == signature) or bool(data.get('archived_canonical'))
+        if not sig_ok or not poses or not all((out / 'images' / n).is_file() for n in poses):
             return None
-        return AlignedPhotos(out / 'images', out / 'masks' if data['masks'] else None,
+        masks_path = (out / 'masks') if (data.get('masks') and (out / 'masks').is_dir()) else None
+        return AlignedPhotos(out / 'images', masks_path,
                              {n: tuple(c) for n, c in data['cameras'].items()}, poses, data['report'])
     except (OSError, ValueError, KeyError, TypeError):
         return None

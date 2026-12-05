@@ -17,6 +17,13 @@ STAGE_NAMES = (
 )
 
 _STAGE_LINE = re.compile(r'^\[STAGE\s+(\d+)/(\d+)\]\s*(.*)$')
+_PLAN_LINE = re.compile(r'^\[WORKFLOW_PLAN\]\s*(\{.*\})$')
+_STEP_START_LINE = re.compile(r'^\[STEP_START\]\s*([^|\s]+)\s*\|\s*(.*)$')
+_STEP_CACHED_LINE = re.compile(r'^\[STEP_CACHED\]\s*([^|\s]+)\s*\|\s*([^|]*)(?:\|\s*(.*))?$')
+_STEP_PROGRESS_LINE = re.compile(r'^\[STEP_PROGRESS\]\s*([^|\s]+)\s*\|\s*([0-9]+(?:\.[0-9]+)?)\s*(?:\|\s*(.*))?$')
+_STEP_DONE_LINE = re.compile(r'^\[STEP_DONE\]\s*([^|\s]+)\s*(?:\|\s*(.*))?$')
+_STEP_SKIPPED_LINE = re.compile(r'^\[STEP_SKIPPED\]\s*([^|\s]+)\s*(?:\|\s*(.*))?$')
+_STEP_FAILED_LINE = re.compile(r'^\[STEP_FAILED\]\s*([^|\s]+)\s*(?:\|\s*(.*))?$')
 _VULKAN_LINE = re.compile(r'Vulkan frames\s+(\d+)/(\d+)', re.IGNORECASE)
 _PROJECTED_LINE = re.compile(r'\[(\d+)\s*/\s*(\d+)\]\s+(?:Projected frames|SLAM scans mapped)', re.IGNORECASE)
 _MASKS_READY = re.compile(
@@ -36,9 +43,90 @@ _COLMAP_DONE_LINE = re.compile(r'\[\+\]\s+COLMAP 3DGS dataset generation complet
 _OPENMVS_QUALITY_WIDTH = {'draft': 1024, 'balanced': 1664, 'high': 2496, 'full': 3328}
 
 
+def emit_workflow_plan(stages: list[dict]) -> None:
+    payload = {'stages': [
+        {
+            'id': str(s['id']),
+            'label': str(s['label']),
+            'status': str(s.get('status', 'pending')),
+            **({'reason': str(s['reason'])} if s.get('reason') else {}),
+            **({'estimated_seconds': round(float(s['estimated_seconds']), 2)} if s.get('estimated_seconds') is not None else {}),
+            **({'legacy_index': int(s['legacy_index'])} if s.get('legacy_index') is not None else {}),
+        }
+        for s in stages
+    ]}
+    print(f'[WORKFLOW_PLAN] {json.dumps(payload, ensure_ascii=False)}', flush=True)
+
+
+def emit_step_start(step_id: str, label: str) -> None:
+    print(f'[STEP_START] {step_id} | {label}', flush=True)
+
+
+def emit_step_cached(step_id: str, label: str, reason: str = '') -> None:
+    suffix = f' | {reason}' if reason else ''
+    print(f'[STEP_CACHED] {step_id} | {label}{suffix}', flush=True)
+
+
+def emit_step_progress(step_id: str, fraction: float, detail: str = '') -> None:
+    pct = max(0.0, min(100.0, float(fraction) * 100.0))
+    suffix = f' | {detail}' if detail else ''
+    print(f'[STEP_PROGRESS] {step_id} | {pct:.1f}{suffix}', flush=True)
+
+
+def emit_step_done(step_id: str, detail: str = '') -> None:
+    suffix = f' | {detail}' if detail else ''
+    print(f'[STEP_DONE] {step_id}{suffix}', flush=True)
+
+
+def emit_step_skipped(step_id: str, reason: str = '') -> None:
+    suffix = f' | {reason}' if reason else ''
+    print(f'[STEP_SKIPPED] {step_id}{suffix}', flush=True)
+
+
+def emit_step_failed(step_id: str, reason: str = '') -> None:
+    suffix = f' | {reason}' if reason else ''
+    print(f'[STEP_FAILED] {step_id}{suffix}', flush=True)
+
+
 def parse_progress_line(line):
     """Return a compact event parsed from a workflow/native progress line."""
     text = str(line).strip()
+    match = _PLAN_LINE.match(text)
+    if match:
+        try:
+            payload = json.loads(match.group(1))
+            if isinstance(payload, dict) and isinstance(payload.get('stages'), list):
+                return {'kind': 'plan', 'stages': payload['stages']}
+        except ValueError:
+            pass
+    match = _STEP_START_LINE.match(text)
+    if match:
+        return {'kind': 'step_start', 'id': match.group(1), 'label': match.group(2).strip()}
+    match = _STEP_CACHED_LINE.match(text)
+    if match:
+        return {
+            'kind': 'step_cached',
+            'id': match.group(1),
+            'label': match.group(2).strip(),
+            'reason': (match.group(3) or '').strip(),
+        }
+    match = _STEP_PROGRESS_LINE.match(text)
+    if match:
+        return {
+            'kind': 'step_progress',
+            'id': match.group(1),
+            'fraction': max(0.0, min(1.0, float(match.group(2)) / 100.0)),
+            'detail': (match.group(3) or '').strip(),
+        }
+    match = _STEP_DONE_LINE.match(text)
+    if match:
+        return {'kind': 'step_done', 'id': match.group(1), 'detail': (match.group(2) or '').strip()}
+    match = _STEP_SKIPPED_LINE.match(text)
+    if match:
+        return {'kind': 'step_skipped', 'id': match.group(1), 'reason': (match.group(2) or '').strip()}
+    match = _STEP_FAILED_LINE.match(text)
+    if match:
+        return {'kind': 'step_failed', 'id': match.group(1), 'reason': (match.group(2) or '').strip()}
     match = _STAGE_LINE.match(text)
     if match:
         stage, total = int(match.group(1)), int(match.group(2))
@@ -56,11 +144,19 @@ def parse_progress_line(line):
             sub = ((p_idx - 1) + min(done, total) / total) / p_tot
             return {
                 'kind': 'stage_fraction',
+                'step_id': 'dense_openmvs',
+                'step_fraction': round(0.15 + 0.75 * max(0., min(1., sub)), 4),
                 'fraction': round(0.20 + 0.50 * max(0., min(1., sub)), 4),
                 'detail': f'OpenMVS densification (pass {p_idx}/{p_tot}: {done}/{total} depth maps)',
             }
     if _OPENMVS_FUSE_LINE.search(text):
-        return {'kind': 'stage_fraction', 'fraction': 0.72, 'detail': 'OpenMVS: fusing dense point cloud'}
+        return {
+            'kind': 'stage_fraction',
+            'step_id': 'dense_openmvs',
+            'step_fraction': 0.92,
+            'fraction': 0.72,
+            'detail': 'OpenMVS: fusing dense point cloud',
+        }
     match = _OPENMVS_MESH_LINE.search(text)
     if match:
         prog, step_desc, done, total = match.group(1), match.group(2).strip(), int(match.group(3)), int(match.group(4))
@@ -68,17 +164,43 @@ def parse_progress_line(line):
             sub = max(0., min(1., done / total))
             if prog.lower() == 'reconstructmesh':
                 frac = 0.76 + 0.12 * sub
+                step_frac = 0.05 + 0.45 * sub
                 label = f'OpenMVS mesh reconstruction: {step_desc} ({done}/{total})'
             else:
                 frac = 0.88 + 0.10 * sub
+                step_frac = 0.50 + 0.48 * sub
                 label = f'OpenMVS mesh texturing: {step_desc} ({done}/{total})'
-            return {'kind': 'stage_fraction', 'fraction': round(frac, 4), 'detail': label}
+            return {
+                'kind': 'stage_fraction',
+                'step_id': 'mesh_openmvs',
+                'step_fraction': round(step_frac, 4),
+                'fraction': round(frac, 4),
+                'detail': label,
+            }
     if _OPENMVS_GUIDANCE_LINE.search(text):
-        return {'kind': 'stage_fraction', 'fraction': 0.20, 'detail': 'OpenMVS: estimating dense depth maps'}
+        return {
+            'kind': 'stage_fraction',
+            'step_id': 'dense_openmvs',
+            'step_fraction': 0.15,
+            'fraction': 0.20,
+            'detail': 'OpenMVS: estimating dense depth maps',
+        }
     if _OPENMVS_PREP_LINE.search(text):
-        return {'kind': 'stage_fraction', 'fraction': 0.14, 'detail': 'OpenMVS: computing LiDAR visibility'}
+        return {
+            'kind': 'stage_fraction',
+            'step_id': 'dense_openmvs',
+            'step_fraction': 0.08,
+            'fraction': 0.14,
+            'detail': 'OpenMVS: computing LiDAR visibility',
+        }
     if _COLMAP_DONE_LINE.search(text):
-        return {'kind': 'stage_fraction', 'fraction': 0.08, 'detail': 'COLMAP 3DGS dataset ready'}
+        return {
+            'kind': 'stage_fraction',
+            'step_id': 'colmap_3dgs',
+            'step_fraction': 1.0,
+            'fraction': 0.08,
+            'detail': 'COLMAP 3DGS dataset ready',
+        }
     if _MASKS_READY.search(text):
         return {'kind': 'masks_ready'}
     if '[SUCCESS] Unified Workflow Complete' in text:
@@ -347,3 +469,259 @@ def stage_duration_estimates(defaults, history, dataset_ratios=None, machine_rat
         else:
             estimates.append(default)
     return estimates
+
+
+def plan_workflow_stages(
+    output_dir,
+    bag_path=None,
+    insv_path=None,
+    *,
+    use_masks: bool = True,
+    use_vulkan: bool = True,
+    export_ply: bool = True,
+    export_pcd: bool = False,
+    export_colmap: bool = True,
+    process_gps: bool = False,
+    method: str = 'sfm',
+    recalibrate: bool = True,
+    fps: float | None = 2.0,
+    lenses: int = 2,
+    remove_dynamic: bool = False,
+    rig_refine: str = 'none',
+    mask_backend: str = 'tensorrt',
+    densify: str = 'off',
+    dense_quality: str = 'balanced',
+    dense_mesh: str | None = None,
+    optimize_glb: bool = False,
+    project_file: Path | str | None = None,
+    rebuild: set[str] | tuple[str, ...] = (),
+    aux_images: int = 0,
+) -> list[dict]:
+    """Build the dynamic, real-time list of workflow stages (cached vs pending) for this run.
+
+    Only includes stages that actually belong to the user's selected pipeline & deliverables,
+    marking stages whose outputs are already cached as ``'cached'`` so the UI can show
+    exactly what will be reused, what is in progress, and what remains.
+    """
+    from raven_app.stage_cache import inspect_project_artifacts
+
+    rebuild_set = set(rebuild or ())
+    inspect_target = project_file if (project_file and Path(project_file).is_file()) else output_dir
+    artifacts = inspect_project_artifacts(inspect_target) if inspect_target else inspect_project_artifacts(None)
+    # Also check unpacked workspace if both exist
+    if output_dir and Path(output_dir).is_dir() and inspect_target != output_dir:
+        ws_artifacts = inspect_project_artifacts(output_dir)
+        for key, val in ws_artifacts.items():
+            if isinstance(val, bool) and val:
+                artifacts[key] = True
+            elif key in ('image_count', 'mask_count') and val > artifacts.get(key, 0):
+                artifacts[key] = val
+            elif key in ('dense_quality', 'textured_mesh_ext') and val and not artifacts.get(key):
+                artifacts[key] = val
+
+    base_estimates = estimate_stage_seconds(
+        output_dir or '.', bag_path, insv_path,
+        use_masks=use_masks, use_vulkan=use_vulkan, export_colmap=export_colmap,
+        method=method, recalibrate=recalibrate, fps=fps, lenses=lenses,
+        remove_dynamic=remove_dynamic, rig_refine=rig_refine, mask_backend=mask_backend,
+        densify='off', aux_images=aux_images,
+    )
+    img_count = max(artifacts.get('image_count', 0), 20)
+    dense_width = _OPENMVS_QUALITY_WIDTH.get(str(dense_quality or 'balanced').lower(), 1664)
+    q_scale = (dense_width / 1664.0) ** 2
+
+    stages: list[dict] = []
+
+    def add_stage(
+        step_id: str,
+        label: str,
+        *,
+        cached: bool,
+        reason: str = '',
+        est: float = 10.0,
+        legacy_index: int | None = None,
+    ) -> None:
+        stages.append({
+            'id': step_id,
+            'label': label,
+            'status': 'cached' if cached else 'pending',
+            'reason': reason if cached else '',
+            'estimated_seconds': 0.5 if cached else max(1.0, float(est)),
+            'legacy_index': legacy_index,
+        })
+
+    # 1. Frames
+    frames_cached = bool(artifacts.get('has_frames'))
+    add_stage(
+        'frames', 'Extract video frames',
+        cached=frames_cached,
+        reason=f"{artifacts.get('image_count', 0)} frames ready" if frames_cached else '',
+        est=base_estimates[0], legacy_index=0,
+    )
+
+    # 2. Temporal Sync
+    sync_cached = bool(artifacts.get('has_sync')) and frames_cached
+    add_stage(
+        'sync', 'Synchronize timestamps',
+        cached=sync_cached,
+        reason='Cached time offset' if sync_cached else '',
+        est=base_estimates[1], legacy_index=1,
+    )
+
+    # 3. SLAM
+    slam_cached = bool(artifacts.get('has_slam')) and 'slam' not in rebuild_set
+    add_stage(
+        'slam', 'FAST-LIVO2 SLAM',
+        cached=slam_cached,
+        reason='Cached SLAM trajectory & cloud' if slam_cached else '',
+        est=base_estimates[2], legacy_index=2,
+    )
+
+    # 4. SfM / Calibration
+    if method in ('sfm', 'all') or recalibrate:
+        sfm_cached = (
+            bool(artifacts.get('has_sfm'))
+            and slam_cached
+            and 'sfm' not in rebuild_set
+            and 'slam' not in rebuild_set
+        )
+        sfm_label = (
+            'SfM alignment and rig calibration'
+            if method in ('sfm', 'all')
+            else 'Rig calibration'
+        )
+        add_stage(
+            'sfm', sfm_label,
+            cached=sfm_cached,
+            reason='Cached alignment & calibration' if sfm_cached else '',
+            est=base_estimates[3], legacy_index=3,
+        )
+
+    # 5. Person masks (only when enabled)
+    if use_masks:
+        masks_cached = bool(artifacts.get('has_masks'))
+        add_stage(
+            'masks', 'Generate person masks',
+            cached=masks_cached,
+            reason=f"{artifacts.get('mask_count', 0)} masks ready" if masks_cached else '',
+            est=base_estimates[4], legacy_index=4,
+        )
+
+    # 5b. Moving-object removal (only when enabled)
+    if remove_dynamic:
+        dyn_cached = bool(artifacts.get('has_colored_cloud')) and slam_cached and 'slam' not in rebuild_set
+        add_stage(
+            'dynamic_filter', 'Remove moving objects',
+            cached=dyn_cached,
+            reason='Already filtered' if dyn_cached else '',
+            est=max(10.0, base_estimates[4] * 0.5), legacy_index=4,
+        )
+
+    # 6. Point-cloud colorization
+    need_ply = bool(export_ply)
+    need_pcd = bool(export_pcd)
+    cloud_ready = bool(artifacts.get('has_colored_cloud')) and 'colorize' not in rebuild_set and 'slam' not in rebuild_set
+    if need_ply and not artifacts.get('has_colored_ply') and not artifacts.get('has_colored_cloud'):
+        cloud_ready = False
+    add_stage(
+        'colorize', 'Point-cloud colorization',
+        cached=cloud_ready,
+        reason='Cached colored point cloud' if cloud_ready else '',
+        est=base_estimates[5], legacy_index=5,
+    )
+
+    # 6b. Fast PCD conversion if colored cloud exists as PLY and PCD was newly requested
+    if need_pcd and cloud_ready and not artifacts.get('has_colored_pcd'):
+        add_stage(
+            'export_pcd', 'Export colored cloud (.PCD)',
+            cached=False, est=8.0, legacy_index=6,
+        )
+
+    # 7. GPS & Georeferencing (only when enabled)
+    if process_gps:
+        add_stage(
+            'georef', 'GPS & automatic georeferencing',
+            cached=bool(artifacts.get('has_gps')),
+            reason='Cached GPS outputs' if artifacts.get('has_gps') else '',
+            est=15.0, legacy_index=6,
+        )
+
+    # 8. 3DGS / COLMAP dataset (when selected OR required as input for OpenMVS/RoMa)
+    need_colmap = bool(export_colmap) or densify in ('openmvs', 'roma')
+    if need_colmap:
+        colmap_cached = (
+            bool(artifacts.get('has_colmap'))
+            and cloud_ready
+            and 'colmap' not in rebuild_set
+            and 'colorize' not in rebuild_set
+        )
+        add_stage(
+            'colmap_3dgs', '3DGS / COLMAP dataset',
+            cached=colmap_cached,
+            reason='Cached 3DGS dataset' if colmap_cached else '',
+            est=base_estimates[6], legacy_index=6,
+        )
+
+    # 9. Dense photogrammetry (OpenMVS or RoMa)
+    if densify == 'openmvs':
+        same_quality = (
+            not artifacts.get('dense_quality')
+            or str(artifacts.get('dense_quality')).lower() == str(dense_quality or 'balanced').lower()
+        )
+        dense_cached = (
+            bool(artifacts.get('has_dense_cloud'))
+            and same_quality
+            and 'dense' not in rebuild_set
+            and 'colmap' not in rebuild_set
+        )
+        dense_est = img_count * (0.22 + 1.10 * q_scale)
+        add_stage(
+            'dense_openmvs', f'Dense photogrammetry (OpenMVS · {dense_quality})',
+            cached=dense_cached,
+            reason=f'Cached dense cloud ({dense_quality})' if dense_cached else '',
+            est=dense_est, legacy_index=6,
+        )
+        if dense_mesh:
+            mesh_fmt = str(dense_mesh).lower()
+            mesh_ready = (
+                (bool(artifacts.get('has_mesh')) if mesh_fmt == 'ply'
+                 else (bool(artifacts.get('has_textured_mesh')) and artifacts.get('textured_mesh_ext') == mesh_fmt))
+                and dense_cached
+                and 'mesh' not in rebuild_set
+            )
+            mesh_est = img_count * (0.20 if mesh_fmt == 'ply' else 0.55) * max(0.5, q_scale ** 0.5)
+            mesh_label = 'Surface mesh (.PLY)' if mesh_fmt == 'ply' else f'Textured mesh ({mesh_fmt.upper()})'
+            add_stage(
+                'mesh_openmvs', mesh_label,
+                cached=mesh_ready,
+                reason='Cached mesh' if mesh_ready else '',
+                est=mesh_est, legacy_index=6,
+            )
+            if mesh_fmt == 'glb' and optimize_glb:
+                opt_ready = bool(artifacts.get('has_optimized_glb')) and mesh_ready
+                add_stage(
+                    'optimize_glb', 'Optimize GLB (Web/Draco)',
+                    cached=opt_ready,
+                    reason='Already optimized' if opt_ready else '',
+                    est=12.0, legacy_index=6,
+                )
+    elif densify == 'roma':
+        add_stage(
+            'dense_roma', 'Dense matching (RoMa v2)',
+            cached=False,
+            est=60.0 + 0.4 * img_count, legacy_index=6,
+        )
+
+    # 10. Save / pack .lc360 project archive when working on a .lc360 file
+    any_pending = any(s['status'] == 'pending' for s in stages)
+    if project_file or any_pending:
+        add_stage(
+            'project_save',
+            'Save .lc360 project' if project_file else 'Update project manifest',
+            cached=not any_pending,
+            reason='Project up to date' if not any_pending else '',
+            est=5.0 if project_file else 1.0,
+            legacy_index=None,
+        )
+
+    return stages

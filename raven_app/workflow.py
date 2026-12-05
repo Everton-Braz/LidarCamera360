@@ -745,7 +745,7 @@ def _copy_person_masks(dataset_dir: Path, masks_dir: Path, out_dir: Path, image_
         for source_mask, relative_mask in validated:
             target = mask_out / relative_mask
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_mask, target)
+            _link_or_copy(source_mask, target)
 
     if source_manifest.is_file():
         if source_root != mask_out.resolve():
@@ -2085,10 +2085,18 @@ def export_colmap_3dgs(dataset_dir: Path, calib_path: Path, fps: float = 2.0, dt
             _replace_dir(target_dir, backup_dir)
         try:
             _replace_dir(stage_dir, target_dir)
+            # Preserve previously built OpenMVS dense outputs if present and remove the transient backup
+            if backup_dir is not None and (backup_dir / 'dense_openmvs').is_dir() and not (target_dir / 'dense_openmvs').exists():
+                try:
+                    os.replace(backup_dir / 'dense_openmvs', target_dir / 'dense_openmvs')
+                except OSError:
+                    shutil.copytree(backup_dir / 'dense_openmvs', target_dir / 'dense_openmvs', dirs_exist_ok=True)
         except Exception:
             if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
                 os.replace(backup_dir, target_dir)
             raise
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
         _postprocess_3dgs_dataset(target_dir, dataset_dir)
     except Exception:
         if stage_dir.exists():
@@ -3209,11 +3217,394 @@ def prepare_fastlivo_config(
     return out_target
 
 
-def execute_unified_workflow(
-    bag_path: Path,
-    insv_path: Optional[Path],
+def _run_openmvs_deliverables(
+    output_dir: Path,
+    colmap_dir: Path,
+    *,
+    dense_quality: str,
+    dense_mesh: str | None,
+    optimize_glb: bool,
+    keep_dense_work: bool,
+    rebuild: set[str],
+    run_record: dict,
+) -> dict | None:
+    """Run or reuse OpenMVS dense cloud, mesh reconstruction/texturing, and GLB Draco optimization."""
+    from raven_app.config import get_openmvs_bin
+    from raven_app.openmvs_dense import densify_openmvs
+    from raven_app.stage_cache import (
+        compute_dense_signature,
+        compute_mesh_signature,
+        is_stage_cached,
+        record_stage,
+    )
+    from raven_app.workflow_progress import (
+        emit_step_cached,
+        emit_step_done,
+        emit_step_failed,
+        emit_step_start,
+    )
+
+    dense_dir = colmap_dir / 'dense_openmvs'
+    dense_fused = dense_dir / 'dense_fused.ply'
+    dense_sig = compute_dense_signature(colmap_dir, quality=dense_quality, mode='fused')
+    dense_reusable = (
+        'dense' not in rebuild
+        and 'colmap' not in rebuild
+        and is_stage_cached(output_dir, 'dense_openmvs', dense_sig, [dense_fused])
+    )
+    # Also accept a dense cloud that arrived from an unpacked .lc360 archive with matching quality
+    if not dense_reusable and 'dense' not in rebuild and 'colmap' not in rebuild and dense_fused.is_file():
+        rep_path = dense_dir / 'report.json'
+        if rep_path.is_file():
+            try:
+                rep_q = str(json.loads(rep_path.read_text(encoding='utf-8')).get('quality') or '').lower()
+                if not rep_q or rep_q == str(dense_quality or 'balanced').lower():
+                    dense_reusable = True
+            except (OSError, ValueError):
+                pass
+        else:
+            dense_reusable = True
+
+    mesh_fmt = str(dense_mesh).lower() if dense_mesh else None
+    mesh_target = (
+        (dense_dir / 'mesh.ply') if mesh_fmt == 'ply'
+        else (dense_dir / f'mesh_textured.{mesh_fmt}') if mesh_fmt
+        else None
+    )
+    mesh_sig = compute_mesh_signature(
+        dense_dir, quality=dense_quality, mesh_fmt=mesh_fmt, optimize_glb=bool(optimize_glb)
+    ) if mesh_fmt else ''
+    mesh_unopt_sig = compute_mesh_signature(
+        dense_dir, quality=dense_quality, mesh_fmt=mesh_fmt, optimize_glb=False
+    ) if mesh_fmt else ''
+
+    mesh_reusable = False
+    mesh_only_needs_opt = False
+    if mesh_fmt and mesh_target is not None and dense_reusable and 'mesh' not in rebuild:
+        if is_stage_cached(output_dir, 'mesh_openmvs', mesh_sig, [mesh_target]):
+            mesh_reusable = True
+        elif mesh_fmt == 'glb' and optimize_glb and is_stage_cached(
+            output_dir, 'mesh_openmvs', mesh_unopt_sig, [mesh_target]
+        ):
+            mesh_only_needs_opt = True
+        elif mesh_target.is_file():
+            # Unpacked from .lc360 archive
+            rep_path = dense_dir / 'report.json'
+            already_opt = False
+            if rep_path.is_file():
+                try:
+                    mrep = json.loads(rep_path.read_text(encoding='utf-8')).get('mesh') or {}
+                    already_opt = bool(mrep.get('optimized') or mrep.get('glb_optimized'))
+                except (OSError, ValueError):
+                    pass
+            if mesh_fmt == 'glb' and optimize_glb and not already_opt:
+                mesh_only_needs_opt = True
+            else:
+                mesh_reusable = True
+
+    if dense_reusable and (not mesh_fmt or mesh_reusable):
+        emit_step_cached('dense_openmvs', f'Dense photogrammetry (OpenMVS · {dense_quality})', 'Reusing cached dense cloud')
+        if mesh_fmt:
+            emit_step_cached(
+                'mesh_openmvs',
+                'Surface mesh (.PLY)' if mesh_fmt == 'ply' else f'Textured mesh ({mesh_fmt.upper()})',
+                'Reusing cached mesh',
+            )
+            if mesh_fmt == 'glb' and optimize_glb:
+                emit_step_cached('optimize_glb', 'Optimize GLB (Web/Draco)', 'Already optimized')
+        print(f"[*] Reusing cached OpenMVS dense outputs in {dense_dir}")
+        return {'status': 'reused', 'dense_dir': str(dense_dir), 'quality': dense_quality}
+
+    if dense_reusable and mesh_only_needs_opt and mesh_target is not None:
+        emit_step_cached('dense_openmvs', f'Dense photogrammetry (OpenMVS · {dense_quality})', 'Reusing cached dense cloud')
+        emit_step_cached('mesh_openmvs', 'Textured mesh (GLB)', 'Reusing cached mesh')
+        emit_step_start('optimize_glb', 'Optimize GLB (Web/Draco)')
+        try:
+            from raven_app.glb_optimize import optimize_glb as _opt_glb
+            opt_res = _opt_glb(mesh_target)
+            rep_path = dense_dir / 'report.json'
+            if rep_path.is_file():
+                try:
+                    rep_doc = json.loads(rep_path.read_text(encoding='utf-8'))
+                    rep_doc.setdefault('mesh', {})['optimized'] = True
+                    rep_doc['mesh']['optimization'] = opt_res
+                    rep_path.write_text(json.dumps(rep_doc, indent=2), encoding='utf-8')
+                except (OSError, ValueError):
+                    pass
+            record_stage(output_dir, 'mesh_openmvs', mesh_sig, meta={
+                'format': 'glb', 'optimized': True, 'path': str(mesh_target),
+            })
+            emit_step_done('optimize_glb', 'GLB optimized')
+            return {'status': 'optimized_existing_mesh', 'optimization': opt_res}
+        except Exception as exc:
+            emit_step_failed('optimize_glb', str(exc))
+            print(f"[!] GLB optimization failed ({exc}); keeping unoptimized GLB.")
+            return {'status': 'failed', 'reason': str(exc)}
+
+    if dense_reusable and mesh_fmt and not mesh_reusable and not mesh_only_needs_opt:
+        # Day-1 built Dense Cloud, Day-2 requested Mesh -> reuse dense_fused.ply and skip DensifyPointCloud!
+        emit_step_cached('dense_openmvs', f'Dense photogrammetry (OpenMVS · {dense_quality})', 'Reusing cached dense cloud')
+        mesh_label = 'Surface mesh (.PLY)' if mesh_fmt == 'ply' else f'Textured mesh ({mesh_fmt.upper()})'
+        emit_step_start('mesh_openmvs', mesh_label)
+        try:
+            from raven_app.openmvs_dense import mesh_from_dense_cloud
+            report = mesh_from_dense_cloud(
+                colmap_dir, get_openmvs_bin(), quality=dense_quality,
+                mesh=dense_mesh, optimize_glb=optimize_glb,
+                run_dir=output_dir, keep_work=keep_dense_work,
+            )
+            mesh_ok = mesh_target is not None and mesh_target.is_file()
+            if mesh_ok:
+                new_mesh_sig = compute_mesh_signature(
+                    dense_dir, quality=dense_quality, mesh_fmt=mesh_fmt, optimize_glb=bool(optimize_glb)
+                )
+                record_stage(output_dir, 'mesh_openmvs', new_mesh_sig, meta={
+                    'format': mesh_fmt, 'optimized': bool(mesh_fmt == 'glb' and optimize_glb),
+                    'path': str(mesh_target),
+                })
+                emit_step_done('mesh_openmvs', f'{mesh_target.name} ready')
+                if mesh_fmt == 'glb' and optimize_glb:
+                    emit_step_done('optimize_glb', 'Draco/WebP optimization complete')
+            else:
+                mesh_err = str((report.get('mesh') or {}).get('error') or 'mesh not produced')
+                emit_step_failed('mesh_openmvs', mesh_err)
+            return report
+        except Exception as exc:
+            emit_step_failed('mesh_openmvs', str(exc))
+            print(f"[!] OpenMVS meshing from cached dense cloud failed ({exc}); the other deliverables are unchanged.")
+            return {'status': 'failed', 'reason': str(exc)}
+
+    # Run OpenMVS (reuses cached depth maps/work when present)
+    emit_step_start('dense_openmvs', f'Dense photogrammetry (OpenMVS · {dense_quality})')
+    try:
+        report = densify_openmvs(
+            colmap_dir, get_openmvs_bin(), quality=dense_quality,
+            mesh=dense_mesh, optimize_glb=optimize_glb,
+            run_dir=output_dir, keep_work=keep_dense_work,
+            export_sky_masks=True, combine_sky_into_masks=False,
+            export_depths=False, export_normals=False,
+        )
+        if dense_fused.is_file():
+            record_stage(output_dir, 'dense_openmvs', dense_sig, meta={
+                'quality': dense_quality, 'fused_cloud': str(dense_fused),
+            })
+        emit_step_done('dense_openmvs', f'{dense_quality} dense cloud ready')
+        if mesh_fmt:
+            mesh_ok = mesh_target is not None and mesh_target.is_file()
+            if mesh_ok:
+                new_mesh_sig = compute_mesh_signature(
+                    dense_dir, quality=dense_quality, mesh_fmt=mesh_fmt, optimize_glb=bool(optimize_glb)
+                )
+                record_stage(output_dir, 'mesh_openmvs', new_mesh_sig, meta={
+                    'format': mesh_fmt, 'optimized': bool(mesh_fmt == 'glb' and optimize_glb),
+                    'path': str(mesh_target),
+                })
+                emit_step_done('mesh_openmvs', f'{mesh_target.name} ready')
+                if mesh_fmt == 'glb' and optimize_glb:
+                    emit_step_done('optimize_glb', 'Draco/WebP optimization complete')
+            else:
+                mesh_err = str((report.get('mesh') or {}).get('error') or 'mesh not produced')
+                emit_step_failed('mesh_openmvs', mesh_err)
+        return report
+    except Exception as exc:
+        emit_step_failed('dense_openmvs', str(exc))
+        print(f"[!] OpenMVS dense photogrammetry failed ({exc}); the other deliverables are unchanged.")
+        return {'status': 'failed', 'reason': str(exc)}
+
+
+def _run_incremental_project_deliverables(
     output_dir: Path,
     *,
+    project_file: Optional[Path] = None,
+    insv_path: Optional[Path] = None,
+    export_ply: bool = True,
+    export_pcd: bool = False,
+    export_colmap: bool = True,
+    colmap_export_dir: Optional[Path] = None,
+    process_gps: bool = False,
+    gps_formats=('geojson', 'gpx', 'csv'),
+    geo_formats=('laz', 'geojson'),
+    densify: str = 'off',
+    densify_preset: str = 'balanced',
+    dense_quality: str = 'balanced',
+    dense_mesh: str | None = None,
+    optimize_glb: bool = False,
+    keep_dense_work: bool = False,
+    rebuild: set[str] = frozenset(),
+    scanner: str = '',
+    profile: Optional[str] = None,
+) -> int:
+    """Build only missing downstream deliverables directly from an existing `.lc360` project/workspace.
+
+    Reuses all already-completed upstream stages (frames, sync, SLAM, SfM, masks, colorization)
+    without needing the original raw `.bag` or `.insv` files on disk.
+    """
+    from raven_app.project import (
+        PROJECT_FILE,
+        colmap_from_poses,
+        find_colored_cloud,
+        find_trajectory,
+        write_project,
+    )
+    from raven_app.stage_cache import inspect_project_artifacts
+    from raven_app.workflow_progress import (
+        emit_step_cached,
+        emit_step_done,
+        emit_step_start,
+        emit_workflow_plan,
+        plan_workflow_stages,
+    )
+
+    t_start = time.time()
+    output_dir = output_dir.resolve()
+    deliverables_dir = output_dir / 'deliverables'
+    deliverables_dir.mkdir(parents=True, exist_ok=True)
+    artifacts = inspect_project_artifacts(output_dir)
+
+    plan = plan_workflow_stages(
+        output_dir, None, insv_path,
+        use_masks=artifacts.get('has_masks', False),
+        export_ply=export_ply,
+        export_pcd=export_pcd,
+        export_colmap=export_colmap,
+        process_gps=process_gps,
+        densify=densify,
+        dense_quality=dense_quality,
+        dense_mesh=dense_mesh,
+        optimize_glb=optimize_glb,
+        project_file=project_file,
+        rebuild=rebuild,
+    )
+    emit_workflow_plan(plan)
+
+    print("=" * 80)
+    print(" LIDARCAMERA360 INCREMENTAL PROJECT DELIVERABLES")
+    if project_file:
+        print(f" Project File: {project_file}")
+    print(f" Workspace:    {output_dir}")
+    print("=" * 80)
+
+    for step in plan:
+        if step['id'] in ('frames', 'sync', 'slam', 'sfm', 'masks', 'dynamic_filter', 'colorize'):
+            emit_step_cached(step['id'], step['label'], step.get('reason') or 'Reused from project')
+
+    # Fast PCD export from existing colored PLY if requested
+    colored_cloud = find_colored_cloud(output_dir)
+    if export_pcd and colored_cloud is not None and not artifacts.get('has_colored_pcd'):
+        emit_step_start('export_pcd', 'Export colored cloud (.PCD)')
+        from raven_app.cloud_export import save_cloud
+        from raven_app.cloud_io import load_cloud
+        pcd_out = deliverables_dir / f'{colored_cloud.stem}.pcd'
+        save_cloud(load_cloud(colored_cloud), pcd_out, formats='pcd', overwrite=True)
+        print(f"[+] Exported cached colored cloud to PCD: {pcd_out}")
+        emit_step_done('export_pcd', pcd_out.name)
+
+    # Read manifest metadata for dt_sync / insv
+    manifest_data = {}
+    if (output_dir / PROJECT_FILE).is_file():
+        try:
+            manifest_data = json.loads((output_dir / PROJECT_FILE).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            manifest_data = {}
+    dt_sync = float(manifest_data.get('dt_sync_seconds', 0.0))
+    resolved_insv = insv_path if (insv_path and Path(insv_path).is_file()) else None
+    if resolved_insv is None:
+        cap_insv = (manifest_data.get('capture') or {}).get('insv')
+        if cap_insv and Path(cap_insv).is_file():
+            resolved_insv = Path(cap_insv)
+
+    if process_gps and resolved_insv is not None:
+        if artifacts.get('has_gps') and 'georef' not in rebuild:
+            emit_step_cached('georef', 'GPS & automatic georeferencing', 'Cached GPS outputs')
+            print(f"[*] Reusing cached GPS & georeferencing outputs in {deliverables_dir / 'gps'}")
+        else:
+            emit_step_start('georef', 'GPS & automatic georeferencing')
+            gps_report = process_gps_metadata(resolved_insv, deliverables_dir / 'gps', gps_formats)
+            print(f"[GPS] {gps_report['unique_fixes']} unique fixes; {gps_report['georeferencing_status']}")
+            if colored_cloud is not None:
+                try:
+                    from raven_app.automatic_georeference import automatic_georeference
+                    from raven_app.georeference import calculate_insv_gps
+                    gps_info = calculate_insv_gps(resolved_insv)
+                    automatic_georeference(
+                        resolved_insv, deliverables_dir, candidate_clouds=[colored_cloud],
+                        formats=geo_formats, trajectory_path=find_trajectory(output_dir),
+                        gps_info=gps_info, dt_sync=dt_sync,
+                    )
+                except Exception as exc:
+                    print(f"[!] Automatic georeferencing notice: {exc}")
+            emit_step_done('georef', 'GPS & georeferencing complete')
+
+    need_colmap = bool(export_colmap) or densify in ('openmvs', 'roma')
+    colmap_dir = Path(colmap_export_dir) if colmap_export_dir else (output_dir / 'colmap_3dgs')
+    if need_colmap:
+        colmap_ready = (
+            'colmap' not in rebuild
+            and (colmap_dir / 'sparse' / '0' / 'images.txt').is_file()
+            and (colmap_dir / 'points3D.ply').is_file()
+        )
+        if colmap_ready:
+            emit_step_cached('colmap_3dgs', '3DGS / COLMAP dataset', 'Reusing cached 3DGS dataset')
+            print(f"[*] Reusing existing COLMAP/3DGS dataset in {colmap_dir}")
+        else:
+            emit_step_start('colmap_3dgs', '3DGS / COLMAP dataset')
+            colmap_from_poses(output_dir, colmap_dir)
+            emit_step_done('colmap_3dgs', '3DGS dataset ready')
+
+    run_record: dict = {'run_id': str(time.time_ns()), 'mode': 'incremental_project'}
+    if densify == 'roma':
+        emit_step_start('dense_roma', 'Dense matching (RoMa v2)')
+        from raven_app.config import get_spirula_bin
+        from raven_app.dense_fusion import densify_colmap_export
+        run_record['densification'] = densify_colmap_export(colmap_dir, get_spirula_bin(), preset=densify_preset)
+        emit_step_done('dense_roma', 'RoMa v2 densification complete')
+    elif densify == 'openmvs':
+        run_record['densification'] = _run_openmvs_deliverables(
+            output_dir, colmap_dir,
+            dense_quality=dense_quality,
+            dense_mesh=dense_mesh,
+            optimize_glb=optimize_glb,
+            keep_dense_work=keep_dense_work,
+            rebuild=rebuild,
+            run_record=run_record,
+        )
+
+    emit_step_start('project_save', 'Save .lc360 project' if project_file else 'Update project manifest')
+    try:
+        write_project(
+            output_dir,
+            dt_sync=dt_sync,
+            scanner=str(scanner or (manifest_data.get('capture') or {}).get('scanner') or ''),
+            rig_profile=str(profile or (manifest_data.get('capture') or {}).get('rig_profile') or ''),
+            insv=str(resolved_insv or ''),
+            app_version=__version__,
+            run={
+                'run_id': run_record['run_id'],
+                'completed_utc': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                'deliverables': [p.name for p in sorted(deliverables_dir.iterdir()) if p.is_file()],
+            },
+        )
+    except Exception as exc:
+        print(f"[!] Project manifest update notice: {exc}")
+
+    if project_file is not None:
+        from raven_app.project_archive import sync_workspace_to_archive
+        sync_workspace_to_archive(output_dir, project_file)
+    emit_step_done('project_save', str(project_file.name if project_file else 'project.json'))
+
+    elapsed = time.time() - t_start
+    print("\n" + "=" * 80)
+    print(f" [SUCCESS] Unified Workflow Complete in {elapsed:.1f}s!")
+    print("=" * 80)
+    return 0
+
+
+def execute_unified_workflow(
+    bag_path: Optional[Path],
+    insv_path: Optional[Path],
+    output_dir: Optional[Path],
+    *,
+    project_file: Optional[Path] = None,
     secondary_insv_path: Optional[Path] = None,
     lio: bool = True,
     threads: int = 4,
@@ -3316,10 +3707,70 @@ def execute_unified_workflow(
     if mask_persons:
         from raven_app.person_masks import read_mask_config
         read_mask_config(mask_config)
-    output_dir = output_dir.resolve()
+
+    # Resolve single-file .lc360 project archive into managed workspace cache when provided
+    resolved_project_file: Optional[Path] = None
+    if project_file is not None and str(project_file).strip():
+        pf = Path(project_file).resolve()
+        if pf.suffix.lower() != '.lc360':
+            pf = pf.with_suffix('.lc360')
+        resolved_project_file = pf
+        from raven_app.project_archive import is_lc360_archive, open_lc360_workspace, workspace_dir_for_archive
+        if is_lc360_archive(pf):
+            unpacked = open_lc360_workspace(pf)
+            if output_dir is None:
+                output_dir = unpacked
+        elif output_dir is None:
+            output_dir = workspace_dir_for_archive(pf)
+    elif output_dir is not None and Path(output_dir).is_file():
+        from raven_app.project_archive import is_lc360_archive, open_lc360_workspace
+        if is_lc360_archive(output_dir):
+            resolved_project_file = Path(output_dir).resolve()
+            output_dir = open_lc360_workspace(resolved_project_file)
+
+    if output_dir is None:
+        raise ValueError("Either output_dir or project_file (.lc360) must be specified")
+    output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     deliverables_dir = output_dir / "deliverables"
     deliverables_dir.mkdir(parents=True, exist_ok=True)
+
+    rebuild_set = set(rebuild or ())
+    has_bag = bool(
+        bag_path is not None
+        and str(bag_path).strip() not in ("", ".")
+        and Path(bag_path).is_file()
+    )
+    if not has_bag:
+        from raven_app.stage_cache import inspect_project_artifacts
+        artifacts = inspect_project_artifacts(output_dir)
+        upstream_rebuild = rebuild_set & {'slam', 'sfm', 'colorize'}
+        if artifacts.get('can_run_incremental_deliverables') and not upstream_rebuild:
+            return _run_incremental_project_deliverables(
+                output_dir,
+                project_file=resolved_project_file,
+                insv_path=insv_path,
+                export_ply=export_ply,
+                export_pcd=export_pcd,
+                export_colmap=export_colmap,
+                colmap_export_dir=colmap_export_dir,
+                process_gps=process_gps,
+                gps_formats=gps_formats,
+                geo_formats=geo_formats,
+                densify=densify,
+                densify_preset=densify_preset,
+                dense_quality=dense_quality,
+                dense_mesh=dense_mesh,
+                optimize_glb=optimize_glb,
+                keep_dense_work=keep_dense_work,
+                rebuild=rebuild_set,
+                scanner=scanner,
+                profile=profile,
+            )
+        raise ValueError(
+            "A valid LiDAR ROS bag (.bag) is required to run upstream stages (SLAM / SfM / colorization)."
+        )
+    bag_path = Path(bag_path)
 
     # Pre-flight bag validation: verify bag contains LiDAR point cloud topics
     from raven_app.bag_io import detect_bag_topics, find_adjacent_lidar_bag
@@ -3458,21 +3909,86 @@ def execute_unified_workflow(
     print(f" Deliverables: PLY={export_ply}, PCD={export_pcd}, COLMAP/3DGS={export_colmap}")
     print("=" * 80)
 
+    from raven_app.stage_cache import (
+        compute_colmap_signature,
+        compute_colorize_signature,
+        compute_dynamic_filter_signature,
+        compute_masks_signature,
+        compute_sfm_alignment_signature,
+        compute_slam_signature,
+        compute_sync_signature,
+        dir_image_count,
+        get_stage_entry,
+        is_stage_cached,
+        load_stage_cache,
+        record_stage,
+    )
+    from raven_app.workflow_progress import (
+        emit_step_cached,
+        emit_step_done,
+        emit_step_skipped,
+        emit_step_start,
+        emit_workflow_plan,
+        plan_workflow_stages,
+    )
+
+    workflow_plan = plan_workflow_stages(
+        output_dir, bag_path, insv_path,
+        use_masks=bool(mask_persons or masks_dir is not None),
+        use_vulkan=bool(use_vulkan),
+        export_ply=bool(export_ply),
+        export_pcd=bool(export_pcd),
+        export_colmap=bool(export_colmap),
+        process_gps=bool(process_gps),
+        method=method,
+        recalibrate=bool(recalibrate),
+        fps=fps,
+        remove_dynamic=bool(remove_dynamic),
+        rig_refine=rig_refine,
+        mask_backend=mask_backend,
+        densify=densify,
+        dense_quality=dense_quality,
+        dense_mesh=dense_mesh,
+        optimize_glb=bool(optimize_glb),
+        project_file=resolved_project_file,
+        rebuild=rebuild_set,
+    )
+    emit_workflow_plan(workflow_plan)
+
     # --------------------------------------------------------------------------
     # STAGE 1: Extract frames from INSV
     # --------------------------------------------------------------------------
     frames_manifest = output_dir / "images" / "frames.json"
     previous_frames = frames_manifest.stat().st_mtime_ns if frames_manifest.is_file() else None
-    if has_insv and insv_path:
-        insv_path, secondary_insv_path = normalize_dual_insv_pair(insv_path, secondary_insv_path)
-        if secondary_insv_path:
-            print(f"\n[STAGE 1/7] Extracting video frames from Dual-File INSV:\n    Primary (cam0): {insv_path}\n    Secondary (cam1): {secondary_insv_path}")
-        else:
-            print(f"\n[STAGE 1/7] Extracting video frames from {insv_path}...")
-        if not extract_insv_frames(insv_path, output_dir, fps=fps, secondary_insv_path=secondary_insv_path):
-            raise RuntimeError("Failed to extract video frames from INSV")
+    pre_existing_img_count = dir_image_count(output_dir / "images")
+    stage_cache_meta = (load_stage_cache(output_dir).get("meta") or {})
+    canonical_aligned_frames = (
+        stage_cache_meta.get("canonical_images") == "photo_alignment"
+        and frames_manifest.is_file()
+        and pre_existing_img_count >= 2
+    )
+    if canonical_aligned_frames:
+        try:
+            _fm_ts = json.loads(frames_manifest.read_text(encoding='utf-8')).get('timestamps') or {}
+            if not _fm_ts or not all((output_dir / "images" / rel).is_file() for rel in _fm_ts):
+                canonical_aligned_frames = False
+        except (OSError, ValueError):
+            canonical_aligned_frames = False
+
+    if canonical_aligned_frames:
+        print(f"\n[*] Reusing {pre_existing_img_count} canonical aligned frames from .lc360 project.")
     else:
-        print("\n[STAGE 1/7] No primary INSV video specified; extracting bag / auxiliary camera frames...")
+        emit_step_start('frames', 'Extract video frames')
+        if has_insv and insv_path:
+            insv_path, secondary_insv_path = normalize_dual_insv_pair(insv_path, secondary_insv_path)
+            if secondary_insv_path:
+                print(f"\n[*] Extracting video frames from Dual-File INSV:\n    Primary (cam0): {insv_path}\n    Secondary (cam1): {secondary_insv_path}")
+            else:
+                print(f"\n[*] Extracting video frames from {insv_path}...")
+            if not extract_insv_frames(insv_path, output_dir, fps=fps, secondary_insv_path=secondary_insv_path):
+                raise RuntimeError("Failed to extract video frames from INSV")
+        else:
+            print("\n[*] No primary INSV video specified; extracting bag / auxiliary camera frames...")
     frames_changed = previous_frames is not None and frames_manifest.is_file() and frames_manifest.stat().st_mtime_ns != previous_frames
     is_timelapse = False
     if frames_manifest.is_file():
@@ -3490,6 +4006,12 @@ def execute_unified_workflow(
         except Exception as e:
             raise RuntimeError(f"Could not extract auxiliary camera {third_cfg.camera_name}: {e}") from e
 
+    final_img_count = dir_image_count(output_dir / "images")
+    if previous_frames is not None and not frames_changed and pre_existing_img_count >= 2:
+        emit_step_cached('frames', 'Extract video frames', f'Reusing {final_img_count} extracted frames')
+    else:
+        emit_step_done('frames', f'{final_img_count} frames ready')
+
     run_record['status'] = 'frames_ready'
     run_record['image_extraction'] = _workflow_image_extraction_snapshot(output_dir, third_cfgs)
     _persist_workflow_run(output_dir, run_record)
@@ -3500,56 +4022,82 @@ def execute_unified_workflow(
     # --------------------------------------------------------------------------
     # STAGE 2: Time synchronization (IMU Cross-Correlation)
     # --------------------------------------------------------------------------
-    print("\n[STAGE 2/7] Temporal Synchronization...")
-    gyro_dt = None
-    if dt_override is not None:
-        dt_sync = dt_override
-        print(f"[*] Using manual time offset Δt = {dt_sync:.4f}s")
-    elif not has_insv or not insv_path:
-        print("[*] No primary INSV video: bag camera frames share the LiDAR clock; "
-              "Δt is set from their timestamps once the SLAM trajectory exists.")
-        dt_sync = 0.0
+    sync_sig = compute_sync_signature(bag_path, insv_path, imu_topic=imu_topic, dt_override=dt_override)
+    cached_sync = get_stage_entry(output_dir, 'sync')
+    if (
+        cached_sync is not None
+        and cached_sync.get('status') == 'completed'
+        and cached_sync.get('signature') == sync_sig
+        and 'dt_sync' in (cached_sync.get('meta') or {})
+    ):
+        smeta = cached_sync['meta']
+        dt_sync = float(smeta['dt_sync'])
+        dt_locked = bool(smeta.get('dt_locked', False))
+        gyro_dt = float(smeta['gyro_dt']) if smeta.get('gyro_dt') is not None else None
+        sync_source = str(smeta.get('synchronization_source') or 'cached')
+        print(f"\n[*] Temporal Synchronization: reusing cached offset Δt = {dt_sync:.4f}s (source={sync_source})")
+        emit_step_cached('sync', 'Synchronize timestamps', f'Reusing Δt = {dt_sync:.4f}s')
     else:
-        dt_sync = gyro_dt = auto_sync_imu_gyro(bag_path, gyro_telemetry_source(insv_path), imu_topic=imu_topic)
-        if dt_sync is None:
-            print("[*] Searching for fallback/hint sync in existing calibration or defaulting to 0.0s for initial pose search...")
+        emit_step_start('sync', 'Synchronize timestamps')
+        print("\n[*] Temporal Synchronization...")
+        gyro_dt = None
+        if dt_override is not None:
+            dt_sync = dt_override
+            print(f"[*] Using manual time offset Δt = {dt_sync:.4f}s")
+        elif not has_insv or not insv_path:
+            print("[*] No primary INSV video: bag camera frames share the LiDAR clock; "
+                  "Δt is set from their timestamps once the SLAM trajectory exists.")
             dt_sync = 0.0
-            # A dataset made by Trim/Chunks carries the offset that is left between its cut files.
-            from raven_app.dataset_trim import cut_dataset_sync
-            trimmed_dt = cut_dataset_sync(bag_path)
-            if trimmed_dt is not None:
-                dt_sync = float(trimmed_dt)
-                print(f"[*] Trimmed dataset: residual offset Δt = {dt_sync:.4f}s from its manifest")
-            # Check if reference calibration or existing alignment has a known offset
-            for cand_path in (() if trimmed_dt is not None else (output_dir / 'rig_calibration.json', output_dir / 'calibracao_rigida_auto.json',
-                              resources() / 'calibracao_rigida_raven_insta360.json')):
-                if cand_path.is_file():
-                    try:
-                        c_data = json.loads(cand_path.read_text(encoding='utf-8'))
-                        if 'dt_sync_seconds' in c_data and c_data['dt_sync_seconds'] is not None:
-                            dt_sync = float(c_data['dt_sync_seconds'])
-                            print(f"[*] Using calibration offset hint Δt = {dt_sync:.4f}s from {cand_path.name}")
-                            break
-                        ref_dt = c_data.get('reference_capture', {}).get('dt_sync_seconds')
-                        if ref_dt is not None:
-                            dt_sync = float(ref_dt)
-                            print(f"[*] Using calibration reference offset hint Δt = {dt_sync:.4f}s from {cand_path.name}")
-                            break
-                    except Exception:
-                        pass
-    # A manual or accepted gyro offset is final: SfM may align at it but never moves it.
-    dt_locked = dt_override is not None or gyro_dt is not None
+        else:
+            dt_sync = gyro_dt = auto_sync_imu_gyro(bag_path, gyro_telemetry_source(insv_path), imu_topic=imu_topic)
+            if dt_sync is None:
+                print("[*] Searching for fallback/hint sync in existing calibration or defaulting to 0.0s for initial pose search...")
+                dt_sync = 0.0
+                # A dataset made by Trim/Chunks carries the offset that is left between its cut files.
+                from raven_app.dataset_trim import cut_dataset_sync
+                trimmed_dt = cut_dataset_sync(bag_path)
+                if trimmed_dt is not None:
+                    dt_sync = float(trimmed_dt)
+                    print(f"[*] Trimmed dataset: residual offset Δt = {dt_sync:.4f}s from its manifest")
+                # Check if reference calibration or existing alignment has a known offset
+                for cand_path in (() if trimmed_dt is not None else (output_dir / 'rig_calibration.json', output_dir / 'calibracao_rigida_auto.json',
+                                  resources() / 'calibracao_rigida_raven_insta360.json')):
+                    if cand_path.is_file():
+                        try:
+                            c_data = json.loads(cand_path.read_text(encoding='utf-8'))
+                            if 'dt_sync_seconds' in c_data and c_data['dt_sync_seconds'] is not None:
+                                dt_sync = float(c_data['dt_sync_seconds'])
+                                print(f"[*] Using calibration offset hint Δt = {dt_sync:.4f}s from {cand_path.name}")
+                                break
+                            ref_dt = c_data.get('reference_capture', {}).get('dt_sync_seconds')
+                            if ref_dt is not None:
+                                dt_sync = float(ref_dt)
+                                print(f"[*] Using calibration reference offset hint Δt = {dt_sync:.4f}s from {cand_path.name}")
+                                break
+                        except Exception:
+                            pass
+        # A manual or accepted gyro offset is final: SfM may align at it but never moves it.
+        dt_locked = dt_override is not None or gyro_dt is not None
+        sync_source = ('manual_override' if dt_override is not None else
+                       'imu_gyro_correlation' if gyro_dt is not None else
+                       'rosbag_time_base' if not has_insv else 'fallback_hint')
+        record_stage(output_dir, 'sync', sync_sig, meta={
+            'dt_sync': float(dt_sync),
+            'gyro_dt': float(gyro_dt) if gyro_dt is not None else None,
+            'dt_locked': bool(dt_locked),
+            'synchronization_source': sync_source,
+        })
+        emit_step_done('sync', f'Δt = {dt_sync:.4f}s')
     run_record['resolved_dt_sync_seconds'] = float(dt_sync)
     run_record['dt_locked'] = dt_locked
-    run_record['synchronization_source'] = ('manual_override' if dt_override is not None else
-                                            'imu_gyro_correlation' if gyro_dt is not None else
-                                            'rosbag_time_base' if not has_insv else 'fallback_hint')
+    run_record['synchronization_source'] = sync_source
     _persist_workflow_run(output_dir, run_record)
 
     # --------------------------------------------------------------------------
     # STAGE 3: Run Native FAST-LIVO2 SLAM
     # --------------------------------------------------------------------------
-    print("\n[STAGE 3/7] Running FAST-LIVO2 Native SLAM...")
+    emit_step_start('slam', 'FAST-LIVO2 SLAM')
+    print("\n[*] Running FAST-LIVO2 Native SLAM...")
     slam_out = output_dir / "slam_out"
     is_eagle = ('livox' in (lidar_topic or '').lower()) or ('eagle' in str(bag_path).lower()) or (lidar_topic == '/livox/lidar')
     timelapse_raven_profile = bool(is_timelapse and lio and not is_eagle)
@@ -3764,14 +4312,38 @@ def execute_unified_workflow(
 
     if not imported_slam and raw_pcd.is_file() and level_interrupted(slam_out):
         print('[*] The SLAM output was left half-leveled by an interrupted run; recomputing it.')
-    if imported_slam or (raw_pcd.is_file() and raw_trj.is_file() and 'slam' not in rebuild and (
-            not timelapse_raven_profile or profile_matches) and not level_interrupted(slam_out)):
-        if not imported_slam:
-            print(f"[*] Existing SLAM trajectory ({raw_trj.name}) and PCD found. Re-using output.")
-    else:
-        raw_pcd, raw_trj = _run_slam_engine(slam_out)
+    slam_sig = compute_slam_signature(
+        bag_path,
+        lio=bool(lio),
+        lidar_topic=lidar_topic,
+        imu_topic=imu_topic,
+        timelapse_profile=slam_inputs.get('timelapse_profile'),
+        revisit_refinement=bool(revisit_refinement),
+        coarse_map_voxel_m=slam_inputs.get('coarse_map_voxel_m'),
+    )
+    slam_reused = False
+    slam_cached_from_archive = False
+    # Reuse archived SLAM (e.g. slam_cached unpacked from .lc360) when signature matches and not rebuilding
+    if not imported_slam and 'slam' not in rebuild and not (raw_pcd.is_file() and raw_trj.is_file()):
+        from raven_app.project import active_slam_dir as _find_active_slam
+        archived_slam = _find_active_slam(output_dir)
+        if archived_slam is not None and archived_slam.is_dir():
+            arch_pcd, arch_trj = _slam_outputs(archived_slam)
+            if is_stage_cached(output_dir, 'slam', slam_sig, [arch_pcd, arch_trj]):
+                slam_out, raw_pcd, raw_trj = archived_slam, arch_pcd, arch_trj
+                slam_reused = True
+                slam_cached_from_archive = True
+                print(f"[*] Reusing cached SLAM from .lc360 project ({slam_out.name}).")
+    if not slam_reused:
+        if imported_slam or (raw_pcd.is_file() and raw_trj.is_file() and 'slam' not in rebuild and (
+                not timelapse_raven_profile or profile_matches) and not level_interrupted(slam_out)):
+            slam_reused = True
+            if not imported_slam:
+                print(f"[*] Existing SLAM trajectory ({raw_trj.name}) and PCD found. Re-using output.")
+        else:
+            raw_pcd, raw_trj = _run_slam_engine(slam_out)
 
-    if lio and not imported_slam:
+    if lio and not imported_slam and not slam_cached_from_archive:
         # A diverged filter runs off at the velocity cap and wrecks every later stage (SfM alignment, Δt, colors).
         cap_share = slam_velocity_cap_share(raw_trj, slam_max_velocity) if raw_trj.is_file() else None
         if cap_share is not None and cap_share > SLAM_RUNAWAY_CAP_SHARE and adaptive_map and not coarse_map_reason:
@@ -3807,7 +4379,9 @@ def execute_unified_workflow(
                 run_record['gravity_level'] = {'status': 'failed', 'reason': str(exc)}
         _persist_workflow_run(output_dir, run_record)
 
-    if lio and revisit_refinement and imported_slam and not (slam_out / 'scan_ranges.csv').is_file():
+    if slam_cached_from_archive:
+        run_record['slam_refinement'] = {'status': 'cached_from_archive', 'reason': 'Reused active SLAM from .lc360 project'}
+    elif lio and revisit_refinement and imported_slam and not (slam_out / 'scan_ranges.csv').is_file():
         run_record['slam_refinement'] = {'status': 'skipped_imported',
                                          'reason': 'the imported SLAM output has no scan provenance (scan_ranges.csv)'}
         print('[*] Revisit refinement skipped: the imported SLAM has no scan_ranges.csv; colorization runs ungated.')
@@ -3865,6 +4439,15 @@ def execute_unified_workflow(
         _persist_workflow_run(output_dir, run_record)
     for name, clock in bag_clocks.items():
         print(f"[*] {name}: bag timestamps give Δt = {clock:.4f}s in the SLAM trajectory reference")
+    if raw_pcd.is_file() and raw_trj.is_file():
+        record_stage(output_dir, 'slam', slam_sig, meta={
+            'dir': slam_out.name,
+            'refined': bool(revisit_refinement),
+        })
+    if slam_reused:
+        emit_step_cached('slam', 'FAST-LIVO2 SLAM', f'Reusing {slam_out.name}')
+    else:
+        emit_step_done('slam', slam_out.name)
 
     # --------------------------------------------------------------------------
     # STAGE 4: SfM Alignment & Dynamic Spatial Extrinsics Recalibration
@@ -3882,7 +4465,9 @@ def execute_unified_workflow(
                     ("Direct trajectory + sample SfM rig calibration (full SfM skipped)"
                      if sample_sfm_required else
                      "Direct Trajectory Preparation (full SfM skipped)"))
-    print(f"\n[STAGE 4/7] {stage4_title}...")
+    if stage4_sfm or recalibrate or third_cfgs:
+        emit_step_start('sfm', stage4_title)
+    print(f"\n[*] {stage4_title}...")
     from scripts import pipeline_auto_calibrator_and_colorizer as pipeline
     if third_cfgs:
         from raven_app.third_camera import (
@@ -3899,6 +4484,23 @@ def execute_unified_workflow(
         mask_config = resolve_mask_config(mask_config, profile, is_eagle=is_eagle)
     calib = resolve_calibration_file(output_dir, is_eagle=is_eagle, calib_json=calib_json, profile=profile)
 
+    def _try_reuse_cached_masks() -> Path | None:
+        """Reuse masks in `output_dir/masks` via content-based stage_cache (immune to mtime drift on unpack)."""
+        if not mask_persons:
+            return None
+        from raven_app.person_masks import mask_path as _person_mask_path
+        m_sig = compute_masks_signature(
+            output_dir, backend=mask_backend, threshold=mask_threshold, margin=mask_margin, mask_config=mask_config
+        )
+        m_dir = output_dir / 'masks'
+        if not is_stage_cached(output_dir, 'masks', m_sig, [m_dir / 'manifest.json']):
+            return None
+        img_root = output_dir / 'images'
+        imgs = [p for p in img_root.rglob('*') if p.is_file() and p.suffix.lower() in ('.jpg', '.jpeg', '.png')]
+        if len(imgs) >= 2 and all(_person_mask_path(p, img_root, m_dir).is_file() for p in imgs):
+            return m_dir
+        return None
+
     rebuild_sfm = 'sfm' in rebuild
     if rebuild_sfm and (output_dir / 'sparse').is_dir():
         # Moved, not deleted: a failed rebuild must not fall back to the stale model silently.
@@ -3911,13 +4513,22 @@ def execute_unified_workflow(
         print("[*] Running Spirula SfM (Vulkan GPU Headless)...")
         sfm_masks = Path(masks_dir).resolve() if masks_dir is not None else None
         if mask_persons:
-            # The operator walks with the rig: matched as a static object, they split and bend the
-            # reconstruction. Stage 5 reuses these masks from their manifest.
-            print("[*] Generating person masks before SfM so no keypoint lands on the operator...")
-            from raven_app.person_masks import generate_person_masks
-            sfm_masks = generate_person_masks(
-                output_dir, model_path=mask_model, threshold=mask_threshold, margin=mask_margin,
-                mask_config=mask_config, backend=mask_backend)
+            reused_pre = _try_reuse_cached_masks()
+            if reused_pre is not None:
+                sfm_masks = reused_pre
+                print(f"[*] Reusing cached person masks before SfM from {reused_pre}")
+            else:
+                # The operator walks with the rig: matched as a static object, they split and bend the
+                # reconstruction. Stage 5 reuses these masks from their manifest.
+                print("[*] Generating person masks before SfM so no keypoint lands on the operator...")
+                from raven_app.person_masks import generate_person_masks
+                sfm_masks = generate_person_masks(
+                    output_dir, model_path=mask_model, threshold=mask_threshold, margin=mask_margin,
+                    mask_config=mask_config, backend=mask_backend)
+                m_sig = compute_masks_signature(
+                    output_dir, backend=mask_backend, threshold=mask_threshold, margin=mask_margin, mask_config=mask_config
+                )
+                record_stage(output_dir, 'masks', m_sig, meta={'count': dir_image_count(sfm_masks, ('.png',))})
         if dt_locked and raw_trj.is_file() and raw_pcd.is_file():
             try:
                 from raven_app.sky_masks import prepare_sfm_sky_masks
@@ -3937,6 +4548,10 @@ def execute_unified_workflow(
             if frames_changed:
                 raise
             print(f"[!] Spirula SfM run notice: {e}")
+        finally:
+            # Transient pre-SfM sky+person masks are only needed while Spirula runs
+            if (output_dir / 'sfm_masks').is_dir():
+                shutil.rmtree(output_dir / 'sfm_masks', ignore_errors=True)
 
     sparse_bin = output_dir / "sparse" / "0" / "points3D.bin"
     if sparse_bin.is_file() and third_cfgs:
@@ -3956,103 +4571,131 @@ def execute_unified_workflow(
         save_third_camera_config(
             third_cfgs, output_dir / "third_camera_calibrated.json")
 
+    sfm_align_sig = compute_sfm_alignment_signature(
+        output_dir, fps=fps, dt_sync=dt_sync, dt_locked=dt_locked,
+        recalibrate=recalibrate, method=method, profile=profile,
+        calib_json=calib_json, third_cfgs=third_cfgs,
+    )
+    sfm_align_reused = False
     if sparse_bin.is_file() and not (method == 'direct' and third_cfgs):
-        sfm_alignment_failed = False
-        timelapse_fallback_allowed = (
-            bool(dt_locked)
-            and calib is not None
-            and Path(calib).is_file()
-            and validate_calibration_file(calib, reference_profile=reference_profile)
-        )
-        print("[*] Performing Metric Sim(3) Alignment (Spirula COLMAP -> LiDAR Ground Truth)...")
-        try:
-            align_data = pipeline.align_colmap_to_lidar(
-                output_dir, fps=fps, dt_hint=dt_sync,
-                dt_search_halfwidth=0.0 if dt_locked else 2.0)
-            alignment_valid = (
-                align_data.get('quality_status') != 'rejected'
-                and align_data.get('valid') is not False
+        req_align_paths = [output_dir / 'colmap_to_lidar_alignment.json']
+        if recalibrate and (output_dir / 'rig_calibration.json').is_file():
+            req_align_paths.append(output_dir / 'rig_calibration.json')
+        if (
+            not frames_changed
+            and not rebuild_sfm
+            and 'slam' not in rebuild
+            and is_stage_cached(output_dir, 'sfm', sfm_align_sig, req_align_paths)
+        ):
+            sfm_meta = (get_stage_entry(output_dir, 'sfm') or {}).get('meta') or {}
+            if 'dt_sync' in sfm_meta:
+                dt_sync = float(sfm_meta['dt_sync'])
+            if recalibrate and (output_dir / 'rig_calibration.json').is_file():
+                calib = output_dir / 'rig_calibration.json'
+            sfm_align_reused = True
+            print("[*] Reusing cached SfM-to-LiDAR alignment and rig calibration.")
+        else:
+            sfm_alignment_failed = False
+            timelapse_fallback_allowed = (
+                bool(dt_locked)
+                and calib is not None
+                and Path(calib).is_file()
+                and validate_calibration_file(calib, reference_profile=reference_profile)
             )
-            timelapse_dt = (timelapse_alignment_dt(output_dir, align_data)
-                            if alignment_valid and dt_override is None else None)
-            if timelapse_dt is not None:
-                # Timelapse frames carry capture-clock times; the gyro offset belongs to the video clock.
-                print(f"[*] Timelapse frames: using the calibrated capture-clock offset Δt = {timelapse_dt:.4f}s "
-                      f"(gyro/IMU Δt = {dt_sync:.4f}s kept for reference)")
-                run_record['imu_dt_sync_seconds'] = float(dt_sync)
-                dt_sync = timelapse_dt
-            elif alignment_valid and not dt_locked:
-                dt_sync = float(align_data.get("dt_sync_seconds", dt_sync))
-            elif alignment_valid:
-                print(f"[*] Sim(3) alignment solved at the locked time offset Δt = {dt_sync:.4f}s")
-            else:
-                print(f"[*] Sim(3) alignment is invalid/rejected; keeping IMU-based time synchronization Δt = {dt_sync:.4f}s")
-            rmse_cm = align_data.get('trajectory_rmse_cm')
-            if rmse_cm is not None and rmse_cm > 2.0:
-                print(f"[QUALITY WARNING] SfM-to-FAST-LIVO2 trajectory RMSE is {rmse_cm:.2f} cm; "
-                      "this is above the requested 1.5–2 cm wall-thickness precision.")
-                print("[QUALITY WARNING] SfM alignment calibrates camera poses; geometric correction is independently validated in the SLAM stage.")
-        except Exception as e:
-            sfm_alignment_failed = True
-            if is_timelapse and not timelapse_fallback_allowed:
-                raise RuntimeError(f'Timelapse alignment failed: {e}') from e
-            if is_timelapse and timelapse_fallback_allowed:
-                (output_dir / "colmap_to_lidar_alignment.json").write_text(
-                    json.dumps({
-                        'quality_status': 'rejected',
-                        'valid': False,
-                        'frame_time_source': 'insv_timelapse',
-                        'rejection_reason': str(e),
-                    }, indent=2),
-                    encoding='utf-8',
+            print("[*] Performing Metric Sim(3) Alignment (Spirula COLMAP -> LiDAR Ground Truth)...")
+            try:
+                align_data = pipeline.align_colmap_to_lidar(
+                    output_dir, fps=fps, dt_hint=dt_sync,
+                    dt_search_halfwidth=0.0 if dt_locked else 2.0)
+                alignment_valid = (
+                    align_data.get('quality_status') != 'rejected'
+                    and align_data.get('valid') is not False
                 )
-                run_record['timelapse_direct_fallback'] = {
-                    'stage': 'alignment',
-                    'reason': str(e),
-                    'dt_sync_seconds': float(dt_sync),
-                    'synchronization_source': run_record.get('synchronization_source'),
-                    'calibration': str(calib),
-                }
-                _persist_workflow_run(output_dir, run_record)
-                print(
-                    f"[!] Timelapse SfM alignment failed ({e}); falling back to direct SLAM trajectory + "
-                    f"calibrated rig (Δt = {dt_sync:.4f}s, source={run_record.get('synchronization_source')})."
-                )
-            else:
-                print(f"[!] Metric alignment notice: {e}")
+                timelapse_dt = (timelapse_alignment_dt(output_dir, align_data)
+                                if alignment_valid and dt_override is None else None)
+                if timelapse_dt is not None:
+                    # Timelapse frames carry capture-clock times; the gyro offset belongs to the video clock.
+                    print(f"[*] Timelapse frames: using the calibrated capture-clock offset Δt = {timelapse_dt:.4f}s "
+                          f"(gyro/IMU Δt = {dt_sync:.4f}s kept for reference)")
+                    run_record['imu_dt_sync_seconds'] = float(dt_sync)
+                    dt_sync = timelapse_dt
+                elif alignment_valid and not dt_locked:
+                    dt_sync = float(align_data.get("dt_sync_seconds", dt_sync))
+                elif alignment_valid:
+                    print(f"[*] Sim(3) alignment solved at the locked time offset Δt = {dt_sync:.4f}s")
+                else:
+                    print(f"[*] Sim(3) alignment is invalid/rejected; keeping IMU-based time synchronization Δt = {dt_sync:.4f}s")
+                rmse_cm = align_data.get('trajectory_rmse_cm')
+                if rmse_cm is not None and rmse_cm > 2.0:
+                    print(f"[QUALITY WARNING] SfM-to-FAST-LIVO2 trajectory RMSE is {rmse_cm:.2f} cm; "
+                          "this is above the requested 1.5–2 cm wall-thickness precision.")
+                    print("[QUALITY WARNING] SfM alignment calibrates camera poses; geometric correction is independently validated in the SLAM stage.")
+            except Exception as e:
+                sfm_alignment_failed = True
+                if is_timelapse and not timelapse_fallback_allowed:
+                    raise RuntimeError(f'Timelapse alignment failed: {e}') from e
+                if is_timelapse and timelapse_fallback_allowed:
+                    (output_dir / "colmap_to_lidar_alignment.json").write_text(
+                        json.dumps({
+                            'quality_status': 'rejected',
+                            'valid': False,
+                            'frame_time_source': 'insv_timelapse',
+                            'rejection_reason': str(e),
+                        }, indent=2),
+                        encoding='utf-8',
+                    )
+                    run_record['timelapse_direct_fallback'] = {
+                        'stage': 'alignment',
+                        'reason': str(e),
+                        'dt_sync_seconds': float(dt_sync),
+                        'synchronization_source': run_record.get('synchronization_source'),
+                        'calibration': str(calib),
+                    }
+                    _persist_workflow_run(output_dir, run_record)
+                    print(
+                        f"[!] Timelapse SfM alignment failed ({e}); falling back to direct SLAM trajectory + "
+                        f"calibrated rig (Δt = {dt_sync:.4f}s, source={run_record.get('synchronization_source')})."
+                    )
+                else:
+                    print(f"[!] Metric alignment notice: {e}")
 
-        if recalibrate:
-            if sfm_alignment_failed:
-                calib = resolve_calibration_file(output_dir, is_eagle=is_eagle, calib_json=calib_json, profile=profile)
-                print(f"[*] Skipping SfM-based rig recalibration after alignment failure; using: {calib}")
-            else:
-                print("[*] Auto-Recalibrating spatial mounting extrinsics (T_LC0, T_LC1) from SfM...")
-                try:
-                    cal_res = pipeline.recalibrate_from_sfm(output_dir, fps=fps, reference_profile=reference_profile)
-                    if cal_res is None or not (output_dir / "rig_calibration.json").is_file():
-                        calib = resolve_calibration_file(output_dir, is_eagle=is_eagle, profile=profile)
-                        print(f"[*] Recalibration was rejected or unavailable; using: {calib}")
-                    else:
-                        calib = output_dir / "rig_calibration.json"
-                except Exception as e:
-                    if is_timelapse and not timelapse_fallback_allowed:
-                        raise RuntimeError(f'Timelapse rig calibration failed: {e}') from e
-                    if is_timelapse and timelapse_fallback_allowed:
-                        run_record['timelapse_direct_fallback'] = {
-                            'stage': 'rig_calibration',
-                            'reason': str(e),
-                            'dt_sync_seconds': float(dt_sync),
-                            'synchronization_source': run_record.get('synchronization_source'),
-                            'calibration': str(calib),
-                        }
-                        _persist_workflow_run(output_dir, run_record)
-                        print(
-                            f"[!] Timelapse SfM rig calibration failed ({e}); falling back to calibrated rig "
-                            f"(Δt = {dt_sync:.4f}s, source={run_record.get('synchronization_source')})."
-                        )
-                    else:
-                        print(f"[!] Extrinsics recalibration notice: {e}")
+            if recalibrate:
+                if sfm_alignment_failed:
                     calib = resolve_calibration_file(output_dir, is_eagle=is_eagle, calib_json=calib_json, profile=profile)
+                    print(f"[*] Skipping SfM-based rig recalibration after alignment failure; using: {calib}")
+                else:
+                    print("[*] Auto-Recalibrating spatial mounting extrinsics (T_LC0, T_LC1) from SfM...")
+                    try:
+                        cal_res = pipeline.recalibrate_from_sfm(output_dir, fps=fps, reference_profile=reference_profile)
+                        if cal_res is None or not (output_dir / "rig_calibration.json").is_file():
+                            calib = resolve_calibration_file(output_dir, is_eagle=is_eagle, profile=profile)
+                            print(f"[*] Recalibration was rejected or unavailable; using: {calib}")
+                        else:
+                            calib = output_dir / "rig_calibration.json"
+                    except Exception as e:
+                        if is_timelapse and not timelapse_fallback_allowed:
+                            raise RuntimeError(f'Timelapse rig calibration failed: {e}') from e
+                        if is_timelapse and timelapse_fallback_allowed:
+                            run_record['timelapse_direct_fallback'] = {
+                                'stage': 'rig_calibration',
+                                'reason': str(e),
+                                'dt_sync_seconds': float(dt_sync),
+                                'synchronization_source': run_record.get('synchronization_source'),
+                                'calibration': str(calib),
+                            }
+                            _persist_workflow_run(output_dir, run_record)
+                            print(
+                                f"[!] Timelapse SfM rig calibration failed ({e}); falling back to calibrated rig "
+                                f"(Δt = {dt_sync:.4f}s, source={run_record.get('synchronization_source')})."
+                            )
+                        else:
+                            print(f"[!] Extrinsics recalibration notice: {e}")
+                        calib = resolve_calibration_file(output_dir, is_eagle=is_eagle, calib_json=calib_json, profile=profile)
+            if (output_dir / 'colmap_to_lidar_alignment.json').is_file():
+                record_stage(output_dir, 'sfm', sfm_align_sig, meta={
+                    'dt_sync': float(dt_sync),
+                    'calib': str(calib.name) if calib else '',
+                })
 
     if method == 'direct' and (recalibrate or third_cfgs) and (
             not sparse_bin.is_file() or bool(third_cfgs)) and (has_insv or sample_sfm_required):
@@ -4222,49 +4865,76 @@ def execute_unified_workflow(
             _persist_workflow_run(output_dir, run_record)
             raise RuntimeError(message)
 
+    if stage4_sfm or recalibrate or third_cfgs:
+        if sfm_align_reused:
+            emit_step_cached('sfm', stage4_title, 'Reusing cached alignment & calibration')
+        else:
+            emit_step_done('sfm', 'Alignment & calibration ready')
+
     # --------------------------------------------------------------------------
-    # STAGE 5: Person-mask generation
+    # STAGE 5: Person-mask generation & moving-object removal
     # --------------------------------------------------------------------------
-    mask_stage = ('Preparing person masks...' if mask_persons or masks_dir is not None
-                  else 'Skipping person-mask generation...')
-    print(f"\n[STAGE 5/7] {mask_stage}")
     active_masks_dir = masks_dir
     if mask_persons:
-        print("[*] Generating RF-DETR person masks before colorization...")
-        from raven_app.person_masks import generate_person_masks
-        active_masks_dir = generate_person_masks(
-            output_dir, model_path=mask_model,
-            threshold=mask_threshold, margin=mask_margin,
-            mask_config=mask_config, backend=mask_backend
-        )
+        reused_masks = _try_reuse_cached_masks()
+        if reused_masks is not None:
+            active_masks_dir = reused_masks
+            n_cached_masks = dir_image_count(active_masks_dir, ('.png',))
+            emit_step_cached('masks', 'Generate person masks', f'Reusing {n_cached_masks} cached masks')
+            print(f"[*] Reusing {n_cached_masks} cached person masks from {active_masks_dir}")
+        else:
+            emit_step_start('masks', 'Generate person masks')
+            print("\n[*] Generating RF-DETR person masks before colorization...")
+            from raven_app.person_masks import generate_person_masks
+            active_masks_dir = generate_person_masks(
+                output_dir, model_path=mask_model,
+                threshold=mask_threshold, margin=mask_margin,
+                mask_config=mask_config, backend=mask_backend
+            )
+            m_sig = compute_masks_signature(
+                output_dir, backend=mask_backend, threshold=mask_threshold, margin=mask_margin, mask_config=mask_config
+            )
+            record_stage(output_dir, 'masks', m_sig, meta={'count': dir_image_count(active_masks_dir, ('.png',))})
+            emit_step_done('masks', str(active_masks_dir.name) if active_masks_dir else 'ready')
     elif active_masks_dir is not None:
         active_masks_dir = Path(active_masks_dir).resolve()
         if not active_masks_dir.is_dir():
             raise FileNotFoundError(f"Person mask directory does not exist: {active_masks_dir}")
+        emit_step_cached('masks', 'Generate person masks', f'Reusing {active_masks_dir.name}')
         print(f"[*] Reusing person masks from {active_masks_dir}")
     if active_masks_dir is not None:
         print(f"[*] Person masks: {active_masks_dir}")
     if operator_radius > 0:
         print(f"[*] Operator removal radius: {operator_radius:.3f} m (person-mask agreement with planar-surface protection)")
     if remove_dynamic:
-        # Runs on the SLAM cloud alone, before any colorizer loads it, so every
-        # exported cloud (deliverables and the 3DGS seed taken from them) is clean.
-        print("[*] Removing moving objects from the SLAM cloud (ray carving)...")
-        from raven_app.dynamic_filter import run_dynamic_filter
-        try:
-            run_dynamic_filter(output_dir)
-        except (OSError, ValueError) as exc:
-            print(f"[!] Moving-object removal skipped: {exc}")
+        dyn_sig = compute_dynamic_filter_signature(output_dir)
+        dyn_marker = output_dir / 'dynamic_filter' / 'report.json'
+        if 'slam' not in rebuild and is_stage_cached(output_dir, 'dynamic_filter', dyn_sig, [dyn_marker]):
+            emit_step_cached('dynamic_filter', 'Remove moving objects', 'Reusing filtered SLAM cloud')
+            print("[*] Reusing cached moving-object filter result.")
+        else:
+            emit_step_start('dynamic_filter', 'Remove moving objects')
+            # Runs on the SLAM cloud alone, before any colorizer loads it, so every
+            # exported cloud (deliverables and the 3DGS seed taken from them) is clean.
+            print("[*] Removing moving objects from the SLAM cloud (ray carving)...")
+            from raven_app.dynamic_filter import run_dynamic_filter
+            try:
+                run_dynamic_filter(output_dir)
+                if dyn_marker.is_file():
+                    record_stage(output_dir, 'dynamic_filter', dyn_sig)
+                emit_step_done('dynamic_filter', 'Moving objects removed')
+            except (OSError, ValueError) as exc:
+                emit_step_skipped('dynamic_filter', str(exc))
+                print(f"[!] Moving-object removal skipped: {exc}")
         if active_masks_dir is None:
             print("[!] People standing still need person masks (--mask-persons); only moving objects are removed")
 
     # --------------------------------------------------------------------------
-    # STAGE 6: Point Cloud Colorization
+    # STAGE 6: Point Cloud Colorization (fully cached when inputs unchanged)
     # --------------------------------------------------------------------------
-    print("\n[STAGE 6/7] Running Point Cloud Colorization...")
     cloud_state_before = {p: p.stat().st_mtime_ns for p in deliverables_dir.iterdir()
                           if p.is_file() and p.suffix.lower() in {'.las', '.laz', '.ply', '.pcd'}}
-    
+
     # Quality gate: evaluate SfM alignment and rig calibration
     align_file = output_dir / "colmap_to_lidar_alignment.json"
     alignment_valid = True
@@ -4362,105 +5032,167 @@ def execute_unified_workflow(
         _persist_workflow_run(output_dir, run_record)
         return result
 
-    aligned = None
-    sfm_done = False
-    # SfM projection serves the 360 rig; bag cameras without one are colorized by their
-    # calibrated rigid mount, which the per-image SfM poses (Sim3-aligned) cannot beat.
     calib = adapt_calibration_to_frames(calib, output_dir)
-    if method in ("sfm", "all") and sparse_bin.is_file() and alignment_valid and has_insv:
-        try:
+    from raven_app.project import find_colored_cloud
+    existing_colored_cloud = find_colored_cloud(output_dir)
+    colorize_sig = compute_colorize_signature(
+        output_dir,
+        method=method,
+        fps=fps,
+        dt_sync=dt_sync,
+        calib_path=calib,
+        use_vulkan=use_vulkan,
+        masks_dir=active_masks_dir,
+        operator_radius=operator_radius,
+        photometric=photometric,
+        photometric_params=photometric_params,
+        time_window=time_window,
+        remove_dynamic=remove_dynamic,
+        rig_refine=rig_refine,
+        photo_alignment=photo_alignment,
+        coverage_mode=coverage_mode,
+        coverage_scope=coverage_scope,
+        selected_images=colorize_include_images,
+        third_cfgs=third_cfgs,
+    )
+    colorize_reused = (
+        'colorize' not in rebuild
+        and 'slam' not in rebuild
+        and existing_colored_cloud is not None
+        and is_stage_cached(output_dir, 'colorize', colorize_sig, [existing_colored_cloud])
+    )
+
+    aligned = None
+    if colorize_reused:
+        print(f"\n[*] Point Cloud Colorization: reusing cached colored cloud ({existing_colored_cloud.name})")
+        emit_step_cached('colorize', 'Point-cloud colorization', f'Reusing {existing_colored_cloud.name}')
+        # Load cached aligned photos handle (instant, no resampling) if needed for COLMAP export
+        if (export_colmap or densify in ('openmvs', 'roma')) and photo_alignment and method != 'direct' and alignment_valid:
             aligned = aligned_photos()
-            pipeline.colorize_via_spirula_sfm(
-                output_dir, fps=fps, use_vulkan=use_vulkan,
+    else:
+        emit_step_start('colorize', 'Point-cloud colorization')
+        print("\n[*] Running Point Cloud Colorization...")
+        sfm_done = False
+        # SfM projection serves the 360 rig; bag cameras without one are colorized by their
+        # calibrated rigid mount, which the per-image SfM poses (Sim3-aligned) cannot beat.
+        if method in ("sfm", "all") and sparse_bin.is_file() and alignment_valid and has_insv:
+            try:
+                aligned = aligned_photos()
+                pipeline.colorize_via_spirula_sfm(
+                    output_dir, fps=fps, use_vulkan=use_vulkan,
+                    masks_dir=active_masks_dir, operator_radius=operator_radius,
+                    photometric=photometric, photometric_params=photometric_params,
+                    time_window=time_window, remove_dynamic=remove_dynamic, aligned=aligned,
+                    calib_json_path=calib, include_images=colorize_include_images,
+                )
+                sfm_done = True
+            except Exception as e:
+                print(f"[!] SfM colorization notice: {e}")
+
+        if method in ("direct", "all") or (method == "sfm" and not sfm_done):
+            if not alignment_valid or not validate_calibration_file(calib, reference_profile=reference_profile):
+                calib = resolve_calibration_file(output_dir, is_eagle=is_eagle, calib_json=calib_json, profile=profile)
+                print(f"[*] Direct Rigid colorization using resolved calibration: {calib}")
+            else:
+                calib = adapt_calibration_to_frames(calib, output_dir)
+            if rig_refine != 'none':
+                rigid_aux = [camera for camera in third_cfgs
+                             if camera in pending_aux_cameras or _aux_camera_calibration_ready(camera)]
+                calib, dt_sync, refined_aux = _refine_rig_for_colorization(
+                    output_dir, calib, dt_sync, run_record, mode=rig_refine,
+                    init_calibration=Path(calib_json) if calib_json else reference_profile,
+                    fix_dt=dt_override is not None, masks_dir=active_masks_dir,
+                    reference_profile=reference_profile, aux_cameras=rigid_aux)
+                if refined_aux:
+                    by_name = {camera.camera_name: camera for camera in refined_aux}
+                    third_cfgs = [by_name.get(camera.camera_name, camera) for camera in third_cfgs]
+                    from raven_app.third_camera import save_third_camera_config
+                    save_third_camera_config(third_cfgs, output_dir / "third_camera_calibrated.json")
+                    calibrated_cameras = [by_name.get(camera.camera_name, camera) for camera in calibrated_cameras]
+                    calibrated_cameras += [by_name[camera.camera_name] for camera in pending_aux_cameras
+                                           if camera.camera_name in by_name
+                                           and _aux_camera_calibration_ready(by_name[camera.camera_name])]
+                _persist_workflow_run(output_dir, run_record)
+            unresolved = [camera.camera_name for camera in pending_aux_cameras
+                          if camera.camera_name not in {c.camera_name for c in calibrated_cameras}]
+            if unresolved:
+                message = ('Enabled auxiliary cameras must all pass calibration before colorization; '
+                           'the photometric rig refinement did not calibrate: ' + ', '.join(unresolved))
+                run_record.update(status='failed', failure={
+                    'stage': 'auxiliary_camera_calibration', 'reason': message})
+                _persist_workflow_run(output_dir, run_record)
+                raise RuntimeError(message)
+            aligned = aligned_photos()
+            pipeline.colorize_via_direct_rigid(
+                output_dir, calib, fps=fps, dt_override=dt_sync, use_vulkan=use_vulkan,
                 masks_dir=active_masks_dir, operator_radius=operator_radius,
                 photometric=photometric, photometric_params=photometric_params,
-                time_window=time_window, remove_dynamic=remove_dynamic, aligned=aligned,
-                calib_json_path=calib, include_images=colorize_include_images,
+                third_camera=calibrated_cameras, time_window=time_window,
+                remove_dynamic=remove_dynamic, aligned=aligned,
+                include_images=colorize_include_images,
             )
-            sfm_done = True
-        except Exception as e:
-            print(f"[!] SfM colorization notice: {e}")
-
-    if method in ("direct", "all") or (method == "sfm" and not sfm_done):
-        if not alignment_valid or not validate_calibration_file(calib, reference_profile=reference_profile):
-            calib = resolve_calibration_file(output_dir, is_eagle=is_eagle, calib_json=calib_json, profile=profile)
-            print(f"[*] Direct Rigid colorization using resolved calibration: {calib}")
-        else:
-            calib = adapt_calibration_to_frames(calib, output_dir)
-        if rig_refine != 'none':
-            rigid_aux = [camera for camera in third_cfgs
-                         if camera in pending_aux_cameras or _aux_camera_calibration_ready(camera)]
-            calib, dt_sync, refined_aux = _refine_rig_for_colorization(
-                output_dir, calib, dt_sync, run_record, mode=rig_refine,
-                init_calibration=Path(calib_json) if calib_json else reference_profile,
-                fix_dt=dt_override is not None, masks_dir=active_masks_dir,
-                reference_profile=reference_profile, aux_cameras=rigid_aux)
-            if refined_aux:
-                by_name = {camera.camera_name: camera for camera in refined_aux}
-                third_cfgs = [by_name.get(camera.camera_name, camera) for camera in third_cfgs]
-                from raven_app.third_camera import save_third_camera_config
-                save_third_camera_config(third_cfgs, output_dir / "third_camera_calibrated.json")
-                calibrated_cameras = [by_name.get(camera.camera_name, camera) for camera in calibrated_cameras]
-                calibrated_cameras += [by_name[camera.camera_name] for camera in pending_aux_cameras
-                                       if camera.camera_name in by_name
-                                       and _aux_camera_calibration_ready(by_name[camera.camera_name])]
-            _persist_workflow_run(output_dir, run_record)
-        unresolved = [camera.camera_name for camera in pending_aux_cameras
-                      if camera.camera_name not in {c.camera_name for c in calibrated_cameras}]
-        if unresolved:
-            message = ('Enabled auxiliary cameras must all pass calibration before colorization; '
-                       'the photometric rig refinement did not calibrate: ' + ', '.join(unresolved))
-            run_record.update(status='failed', failure={
-                'stage': 'auxiliary_camera_calibration', 'reason': message})
-            _persist_workflow_run(output_dir, run_record)
-            raise RuntimeError(message)
-        aligned = aligned_photos()
-        pipeline.colorize_via_direct_rigid(
-            output_dir, calib, fps=fps, dt_override=dt_sync, use_vulkan=use_vulkan,
-            masks_dir=active_masks_dir, operator_radius=operator_radius,
-            photometric=photometric, photometric_params=photometric_params,
-            third_camera=calibrated_cameras, time_window=time_window,
-            remove_dynamic=remove_dynamic, aligned=aligned,
-            include_images=colorize_include_images,
+        fresh_cloud = find_colored_cloud(output_dir)
+        # Recompute signature if photo_alignment or rig_refine updated files during colorization
+        colorize_sig_after = compute_colorize_signature(
+            output_dir,
+            method=method,
+            fps=fps,
+            dt_sync=dt_sync,
+            calib_path=calib,
+            use_vulkan=use_vulkan,
+            masks_dir=active_masks_dir,
+            operator_radius=operator_radius,
+            photometric=photometric,
+            photometric_params=photometric_params,
+            time_window=time_window,
+            remove_dynamic=remove_dynamic,
+            rig_refine=rig_refine,
+            photo_alignment=photo_alignment,
+            coverage_mode=coverage_mode,
+            coverage_scope=coverage_scope,
+            selected_images=colorize_include_images,
+            third_cfgs=third_cfgs,
         )
+        if fresh_cloud is not None:
+            record_stage(output_dir, 'colorize', colorize_sig_after, meta={'cloud': fresh_cloud.name})
+            existing_colored_cloud = fresh_cloud
+        emit_step_done('colorize', existing_colored_cloud.name if existing_colored_cloud else 'complete')
 
     # --------------------------------------------------------------------------
-    # STAGE 7: Georeferencing and packaging deliverables
+    # STAGE 7: Georeferencing & Deliverables (fully incremental & reusable)
     # --------------------------------------------------------------------------
-    print("\n[STAGE 7/7] Georeferencing and packaging deliverables...")
     if process_gps:
+        emit_step_start('georef', 'GPS & automatic georeferencing')
         if has_insv and insv_path:
             print("\n[GPS] Extracting native GPS metadata and selected formats...")
             gps_report = process_gps_metadata(insv_path, deliverables_dir / 'gps', gps_formats)
             print(f"[GPS] {gps_report['unique_fixes']} unique fixes; {gps_report['georeferencing_status']}")
             print(f"[GPS] Metadata saved in {deliverables_dir / 'gps'}")
+            try:
+                from raven_app.automatic_georeference import automatic_georeference
+                produced = [p for p in deliverables_dir.iterdir()
+                            if p.is_file() and p.suffix.lower() in {'.las', '.laz', '.ply', '.pcd'}
+                            and (p not in cloud_state_before or p.stat().st_mtime_ns != cloud_state_before[p])]
+                if not produced and existing_colored_cloud is not None:
+                    produced = [existing_colored_cloud]
+                gps_info = None
+                try:
+                    from raven_app.georeference import calculate_insv_gps
+                    gps_info = calculate_insv_gps(insv_path)
+                except ValueError:
+                    gps_info = {'records': []}
+                automatic_georeference(insv_path, deliverables_dir, candidate_clouds=produced,
+                                       formats=geo_formats, trajectory_path=raw_trj, gps_info=gps_info, dt_sync=dt_sync)
+            except ImportError as e:
+                print(f"[!] Automatic georeferencing skipped: dependency missing ({e}). Install with 'pip install -r requirements.txt'.")
+            except Exception as e:
+                print(f"[!] Automatic georeferencing notice: {e}")
+            emit_step_done('georef', 'GPS & georeferencing complete')
         else:
             print("\n[GPS] Skipping INSV GPS metadata extraction (no INSV video file provided).")
+            emit_step_skipped('georef', 'No INSV video provided')
 
-    # Automatic placement is deliberately after colorization so only this run's
-    # produced clouds are considered, and before local-format cleanup.
-    if process_gps and has_insv and insv_path:
-        try:
-            from raven_app.automatic_georeference import automatic_georeference
-            produced = [p for p in deliverables_dir.iterdir()
-                        if p.is_file() and p.suffix.lower() in {'.las', '.laz', '.ply', '.pcd'}
-                        and (p not in cloud_state_before or p.stat().st_mtime_ns != cloud_state_before[p])]
-            gps_info = None
-            try:
-                from raven_app.georeference import calculate_insv_gps
-                gps_info = calculate_insv_gps(insv_path)
-            except ValueError:
-                gps_info = {'records': []}
-            automatic_georeference(insv_path, deliverables_dir, candidate_clouds=produced,
-                                   formats=geo_formats, trajectory_path=raw_trj, gps_info=gps_info, dt_sync=dt_sync)
-        except ImportError as e:
-            print(f"[!] Automatic georeferencing skipped: dependency missing ({e}). Install with 'pip install -r requirements.txt'.")
-        except Exception as e:
-            print(f"[!] Automatic georeferencing notice: {e}")
-
-    # --------------------------------------------------------------------------
-    # Packaging Deliverables
-    # --------------------------------------------------------------------------
+    # Packaging Colored Cloud Deliverables
     print("\n[*] Packaging Deliverables...")
     if not export_ply and not export_pcd:
         print("[*] No cloud format selected; keeping the PLY so the colorized cloud is not lost.")
@@ -4470,45 +5202,92 @@ def execute_unified_workflow(
                        and (p not in cloud_state_before or p.stat().st_mtime_ns != cloud_state_before[p])]
     for f in produced_clouds:
         if (f.suffix.lower() == '.ply' and not export_ply) or (f.suffix.lower() == '.pcd' and not export_pcd):
-            try: f.unlink()
-            except Exception: pass
+            try:
+                f.unlink()
+            except Exception:
+                pass
+    # If colorization was reused and user newly requested .PCD, convert directly from cached .PLY
+    if export_pcd and colorize_reused and existing_colored_cloud is not None:
+        has_pcd = any(p.is_file() and p.suffix.lower() == '.pcd' for p in deliverables_dir.iterdir())
+        if not has_pcd:
+            emit_step_start('export_pcd', 'Export colored cloud (.PCD)')
+            from raven_app.cloud_export import save_cloud
+            from raven_app.cloud_io import load_cloud
+            pcd_out = deliverables_dir / f'{existing_colored_cloud.stem}.pcd'
+            save_cloud(load_cloud(existing_colored_cloud), pcd_out, formats='pcd', overwrite=True)
+            print(f"[+] Exported cached colored cloud to PCD: {pcd_out}")
+            emit_step_done('export_pcd', pcd_out.name)
 
-    if export_colmap:
+    # 3DGS / COLMAP dataset (reused when cached; also materialized automatically when Dense/Mesh is requested)
+    need_colmap = bool(export_colmap) or densify in ('openmvs', 'roma')
+    if need_colmap:
         calib = adapt_calibration_to_frames(calib, output_dir)
-        export_colmap_3dgs(output_dir, calib, fps=fps, dt_sync=dt_sync,
-                           masks_dir=active_masks_dir, third_camera=third_cfgs,
-                           seed_percent=seed_percent,
-                           pose_source='direct' if (method == 'direct' or not alignment_valid) else 'ba',
-                           export_path=colmap_export_dir, aligned=aligned,
-                           include_images=selected_image_names,
-                           selection_report=coverage_report)
+        pose_src = 'direct' if (method == 'direct' or not alignment_valid) else 'ba'
+        colmap_dir = Path(colmap_export_dir) if colmap_export_dir else (output_dir / 'colmap_3dgs')
+        colmap_sig = compute_colmap_signature(
+            output_dir,
+            calib_path=calib,
+            fps=fps,
+            dt_sync=dt_sync,
+            masks_dir=active_masks_dir,
+            third_cfgs=third_cfgs,
+            seed_percent=seed_percent,
+            pose_source=pose_src,
+            selected_images=selected_image_names,
+            cloud_path=existing_colored_cloud,
+        )
+        colmap_req = [colmap_dir / 'sparse' / '0' / 'images.txt', colmap_dir / 'sparse' / '0' / 'cameras.txt']
+        if existing_colored_cloud is not None and (colmap_dir / 'points3D.ply').exists():
+            colmap_req.append(colmap_dir / 'points3D.ply')
+        colmap_reusable = (
+            colmap_export_dir is None
+            and 'colmap' not in rebuild
+            and 'colorize' not in rebuild
+            and 'slam' not in rebuild
+            and is_stage_cached(output_dir, 'colmap_3dgs', colmap_sig, colmap_req)
+        )
+        if colmap_reusable:
+            emit_step_cached('colmap_3dgs', '3DGS / COLMAP dataset', 'Reusing cached 3DGS dataset')
+            print(f"[*] Reusing cached COLMAP/3DGS dataset in {colmap_dir}")
+        else:
+            emit_step_start('colmap_3dgs', '3DGS / COLMAP dataset')
+            export_colmap_3dgs(output_dir, calib, fps=fps, dt_sync=dt_sync,
+                               masks_dir=active_masks_dir, third_camera=third_cfgs,
+                               seed_percent=seed_percent,
+                               pose_source=pose_src,
+                               export_path=colmap_export_dir, aligned=aligned,
+                               include_images=selected_image_names,
+                               selection_report=coverage_report)
+            if colmap_export_dir is None:
+                record_stage(output_dir, 'colmap_3dgs', colmap_sig, meta={'seed_percent': float(seed_percent)})
+            emit_step_done('colmap_3dgs', '3DGS dataset ready')
+
         if densify == 'roma':
+            emit_step_start('dense_roma', 'Dense matching (RoMa v2)')
             from raven_app.config import get_spirula_bin
             from raven_app.dense_fusion import densify_colmap_export
-            colmap_dir = Path(colmap_export_dir) if colmap_export_dir else output_dir / 'colmap_3dgs'
             try:
                 run_record['densification'] = densify_colmap_export(colmap_dir, get_spirula_bin(), preset=densify_preset)
+                emit_step_done('dense_roma', 'RoMa v2 densification complete')
             except Exception as exc:
                 run_record['densification'] = {'status': 'failed', 'reason': str(exc)}
                 print(f"[!] RoMa v2 densification failed ({exc}); the LiDAR seed is unchanged.")
+                emit_step_skipped('dense_roma', str(exc))
             _persist_workflow_run(output_dir, run_record)
         elif densify == 'openmvs':
-            from raven_app.config import get_openmvs_bin
-            from raven_app.openmvs_dense import densify_openmvs
-            colmap_dir = Path(colmap_export_dir) if colmap_export_dir else output_dir / 'colmap_3dgs'
-            try:
-                run_record['densification'] = densify_openmvs(colmap_dir, get_openmvs_bin(), quality=dense_quality,
-                                                                  mesh=dense_mesh, optimize_glb=optimize_glb,
-                                                                  run_dir=output_dir,
-                                                                  keep_work=keep_dense_work,
-                                                                  export_sky_masks=True, combine_sky_into_masks=False,
-                                                                  export_depths=False, export_normals=False)
-            except Exception as exc:
-                run_record['densification'] = {'status': 'failed', 'reason': str(exc)}
-                print(f"[!] OpenMVS dense photogrammetry failed ({exc}); the other deliverables are unchanged.")
+            run_record['densification'] = _run_openmvs_deliverables(
+                output_dir, colmap_dir,
+                dense_quality=dense_quality,
+                dense_mesh=dense_mesh,
+                optimize_glb=optimize_glb,
+                keep_dense_work=keep_dense_work,
+                rebuild=rebuild,
+                run_record=run_record,
+            )
             _persist_workflow_run(output_dir, run_record)
 
-    # One project per dataset, refreshed by every run; the run itself only leaves its deliverables.
+    # Update project manifest and (when working on a single-file .lc360 archive) repack atomically
+    emit_step_start('project_save', 'Save .lc360 project' if resolved_project_file else 'Update project manifest')
     try:
         from raven_app.project import write_project
         resolved_scanner = str(scanner or '').strip()
@@ -4524,6 +5303,14 @@ def execute_unified_workflow(
         print(f"[+] Project updated: {output_dir / 'project.json'}")
     except Exception as exc:
         print(f"[!] Project file not written: {exc}")
+
+    if resolved_project_file is not None:
+        try:
+            from raven_app.project_archive import sync_workspace_to_archive
+            sync_workspace_to_archive(output_dir, resolved_project_file)
+        except Exception as exc:
+            print(f"[!] Could not sync .lc360 project archive: {exc}")
+    emit_step_done('project_save', resolved_project_file.name if resolved_project_file else 'project.json')
 
     print("\n[+] Deliverables currently in folder:")
     for deliv_item in sorted(deliverables_dir.iterdir()):
@@ -4542,6 +5329,6 @@ def execute_unified_workflow(
     _persist_workflow_run(output_dir, run_record)
     print("\n" + "=" * 80)
     print(f" [SUCCESS] Unified Workflow Complete in {elapsed:.1f}s!")
-    print(f" Deliverables saved in: {deliverables_dir}")
+    print(f" Deliverables saved in: {resolved_project_file or deliverables_dir}")
     print("=" * 80)
     return 0

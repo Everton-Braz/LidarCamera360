@@ -1508,3 +1508,148 @@ def densify_openmvs(colmap_dir, binary, *, out_dir=None, quality='balanced', mod
     if report.get('mesh', {}).get('faces'):
         log(f"[+] Mesh: {report['mesh']['faces']:,} triangles, {report['mesh']['area_m2']:,.0f} m2")
     return report
+
+
+def mesh_from_dense_cloud(
+    colmap_dir,
+    binary,
+    *,
+    out_dir=None,
+    quality='balanced',
+    mesh='glb',
+    normals=None,
+    run_dir=None,
+    keep_work=False,
+    optimize_glb=False,
+    log=print,
+):
+    """Build a surface/textured mesh directly from an existing dense cloud without re-running DensifyPointCloud.
+
+    Reuses `dense_fused.ply` (or `dense_photo.ply`) from a prior run or `.lc360` archive, prepares only the
+    undistorted/fisheye working images and point visibility, and invokes `ReconstructMesh` + `TextureMesh`.
+    """
+    if quality not in QUALITY:
+        raise ValueError(f'quality must be one of {", ".join(QUALITY)}')
+    binary = check_binary(binary)
+    from raven_app import openmvs_mesh
+    openmvs_mesh.check_programs(binary, mesh)
+
+    colmap_dir = Path(colmap_dir)
+    out = Path(out_dir) if out_dir else colmap_dir / 'dense_openmvs'
+    dense_cloud = out / 'dense_fused.ply'
+    if not dense_cloud.is_file():
+        dense_cloud = out / 'dense_photo.ply'
+    if not dense_cloud.is_file():
+        raise FileNotFoundError(f'{out} has no existing dense_fused.ply or dense_photo.ply to mesh')
+
+    work = out / 'work'
+    size, timing, t0 = QUALITY[quality], {}, time.time()
+
+    def lap(name):
+        nonlocal t0
+        timing[name], t0 = round(time.time() - t0, 1), time.time()
+
+    cameras, images = read_colmap_text(colmap_dir / 'sparse' / '0')
+    images = [i for i in images if (colmap_dir / 'images' / i[0]).is_file()]
+    if len(images) < 3:
+        raise ValueError(f'{colmap_dir}: {len(images)} registered photos; meshing needs at least 3')
+
+    fused_xyz, fused_rgb = read_ply(dense_cloud)
+    if not len(fused_xyz):
+        raise RuntimeError(f'{dense_cloud} contains no points')
+    if fused_rgb is None:
+        fused_rgb = np.full((len(fused_xyz), 3), 128, np.uint8)
+
+    seed = find_lidar_seed(colmap_dir)
+    if seed is not None:
+        lidar_xyz, _ = read_ply(seed)
+    else:
+        lidar_xyz = fused_xyz
+    occluder = lidar_xyz[_voxel_thin(lidar_xyz, 0.04)] if len(lidar_xyz) else fused_xyz[_voxel_thin(fused_xyz, 0.04)]
+
+    shutter = None
+    from raven_app.workflow import read_export_report
+    exported = read_export_report(colmap_dir)
+    if exported.get('pose_source') != 'aligned' and run_dir is not None:
+        from raven_app.photo_refine import refine_photos
+        try:
+            cameras, images, shutter, _ = refine_photos(
+                colmap_dir, cameras, images, run_dir=run_dir, lidar_xyz=lidar_xyz, log=log
+            )
+        except Exception:
+            shutter = None
+
+    used_cids = {i[1] for i in images}
+    specs = camera_specs_for({cid: cameras[cid] for cid in used_cids}, size, preserve_pinhole=True)
+    has_pinhole = any(s['kind'] == 'pinhole' for s in specs.values())
+
+    masks = None
+    if work.is_dir():
+        try:
+            cached_masks = _load_cached_masks(work, images, specs)
+            if cached_masks is not None:
+                masks = cached_masks
+                log(f'[+] Reusing prepared OpenMVS images & masks from {work} for meshing')
+        except (OSError, ValueError):
+            masks = None
+
+    if masks is None:
+        if work.exists():
+            shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True, exist_ok=True)
+        masks = prepare_images(
+            colmap_dir, cameras, images, size, work, log=log, shutter=shutter, surface=occluder,
+            preserve_pinhole=True, camera_specs=specs,
+        )
+    lap('images')
+
+    smooth = None
+    if normals is not False:
+        from raven_app import mesh_normals
+        maps = mesh_normals.find_normals(colmap_dir, images, normals)
+        if maps is not None:
+            def smooth(vertices, faces):
+                return mesh_normals.smooth_by_normals(vertices, faces, cameras, images, masks, maps, log=log)
+
+    log(f'[*] Computing camera visibility for {len(fused_xyz):,} cached dense points (skipping DensifyPointCloud)...')
+    fused_views = lidar_views(
+        fused_xyz, images, masks, occluder, max_views=MESH_LIDAR_VIEWS, log=log,
+        camera_specs=specs if has_pinhole else None,
+    )
+    lap('visibility')
+
+    report_path = out / 'report.json'
+    report = {}
+    if report_path.is_file():
+        try:
+            report = json.loads(report_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            report = {}
+    if not isinstance(report, dict):
+        report = {}
+    report.setdefault('engine', 'OpenMVS (fisheye build)')
+    report.setdefault('quality', quality)
+    report.setdefault('image_width', size)
+    report.setdefault('mode', 'fused' if dense_cloud.name == 'dense_fused.ply' else 'photo')
+    report.setdefault('fused_cloud', str(dense_cloud))
+    report['reused_dense_cloud'] = True
+
+    try:
+        report['mesh'] = openmvs_mesh.build_mesh(
+            binary, work, out, size, images, fused_xyz, fused_rgb, fused_views, fmt=mesh,
+            lidar_xyz=lidar_xyz, smooth=smooth, camera_specs=specs if has_pinhole else None,
+            optimize_glb=optimize_glb, log=log,
+        )
+    except Exception as exc:
+        report['mesh'] = {'error': str(exc)}
+        log(f'[!] The mesh was not built: {exc}')
+    lap('mesh')
+    prev_seconds = report.get('seconds') if isinstance(report.get('seconds'), dict) else {}
+    prev_seconds.update({f'mesh_only_{k}': v for k, v in timing.items()})
+    report['seconds'] = prev_seconds
+    report_path.write_text(json.dumps(report, indent=2), encoding='utf-8')
+    if not keep_work:
+        shutil.rmtree(work, ignore_errors=True)
+    if report.get('mesh', {}).get('faces'):
+        log(f"[+] Mesh (from cached dense cloud): {report['mesh']['faces']:,} triangles, {report['mesh']['area_m2']:,.0f} m2")
+    return report

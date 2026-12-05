@@ -212,8 +212,11 @@ def _level2(root: Path, manifest: dict) -> list[Finding]:
 
 
 def validate_project(folder, manifest: dict | None = None) -> Report:
-    """Validate the package in `folder`. Pass `manifest` to check a dict that has not been written yet."""
+    """Validate a `.lc360` project (either a single-file `.lc360` archive or a folder package)."""
     root = Path(folder)
+    if root.is_file():
+        from raven_app.project_archive import validate_lc360_archive
+        return validate_lc360_archive(root, manifest=manifest)
     if manifest is None:
         try:
             manifest = json.loads((root / PROJECT_FILE).read_text(encoding='utf-8'))

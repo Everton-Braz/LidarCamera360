@@ -32,19 +32,25 @@ WORKSPACE_FILE = 'workspace.json'
 WORKSPACE_SCHEMA = 'lc360-workspace'
 EXPORT_FORMATS = (
     'lc360',
-    'pcd', 'laz', 'las',
-    'dense_laz', 'dense_las', 'dense_pcd',
+    'lc360_archive',
+    'ply', 'pcd', 'laz', 'las',
+    'dense_ply', 'dense_laz', 'dense_las', 'dense_pcd',
+    'textured_mesh',
     'colmap', 'realityscan', 'metashape',
     'georef', 'gps', 'trajectory',
 )
 EXPORT_LABELS = {
     'lc360': 'Portable project package (.lc360 folder, no caches)',
+    'lc360_archive': 'Single-file project archive (.lc360)',
+    'ply': 'Coloured cloud (.PLY)',
     'pcd': 'Coloured cloud (.PCD)',
     'laz': 'Coloured cloud (.LAZ)',
     'las': 'Coloured cloud (.LAS)',
+    'dense_ply': 'Dense fused cloud (.PLY, needs OpenMVS)',
     'dense_laz': 'Dense fused cloud (.LAZ, needs OpenMVS)',
     'dense_las': 'Dense fused cloud (.LAS, needs OpenMVS)',
     'dense_pcd': 'Dense fused cloud (.PCD, needs OpenMVS)',
+    'textured_mesh': 'Textured mesh (.GLB / .OBJ, needs OpenMVS)',
     'colmap': '3DGS / COLMAP dataset (colmap_3dgs)',
     'realityscan': 'RealityScan photogrammetry export',
     'metashape': 'Metashape photogrammetry export',
@@ -57,7 +63,7 @@ _UUID4 = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0
 
 # Intermediate cache files/folders that are safe to delete once a run is complete (recomputable on re-run)
 _CACHE_DIR_NAMES = frozenset({
-    '.resume', 'features', 'sparse', 'dynamic_filter', 'photometric', 'photo_alignment', 'calibration',
+    '.resume', 'features', 'sparse', 'dynamic_filter', 'photometric', 'photo_alignment', 'calibration', 'sfm_masks',
 })
 _CACHE_FILE_NAMES = frozenset({
     'matches.bin', 'calibracao_rigida_auto.json', 'colmap_to_lidar_alignment.json',
@@ -810,10 +816,35 @@ def cleanup_workspace(project_dir, *, remove_caches=True, remove_superseded_slam
     }
 
 
-def export_from_project(project_dir, formats, dest=None, *, include_images=None, log=print) -> dict:
-    """Write extra formats from the project into `dest` (default: project/exports). Returns {format: [files]}."""
+def find_textured_mesh(project_dir: Path) -> Path | None:
+    """Textured mesh (.glb or .obj) when present in OpenMVS output or packaged .lc360 mesh/ folder."""
     root = Path(project_dir)
-    dest = Path(dest) if dest else root / 'exports'
+    from_manifest = _manifest_asset(root, 'textured_mesh')
+    if from_manifest is not None and from_manifest.is_file():
+        return from_manifest
+    for ext in ('glb', 'obj'):
+        for candidate in (
+            root / 'colmap_3dgs' / 'dense_openmvs' / f'mesh_textured.{ext}',
+            root / 'dense_openmvs' / f'mesh_textured.{ext}',
+            root / 'mesh' / f'mesh_textured.{ext}',
+        ):
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def export_from_project(project_dir, formats, dest=None, *, include_images=None, log=print) -> dict:
+    """Write extra formats from a `.lc360` project file or workspace folder into `dest`. Returns {format: [files]}."""
+    src_path = Path(project_dir)
+    if src_path.is_file():
+        from raven_app.project_archive import is_lc360_archive, open_lc360_workspace
+        if not is_lc360_archive(src_path):
+            raise ValueError(f'not a valid .lc360 project file: {src_path}')
+        root = open_lc360_workspace(src_path)
+        dest = Path(dest) if dest else src_path.parent / f'{src_path.stem}_exports'
+    else:
+        root = src_path
+        dest = Path(dest) if dest else root / 'exports'
     unknown = [f for f in formats if f not in EXPORT_FORMATS]
     if unknown:
         raise ValueError(f'unknown export formats {unknown}; choose from {EXPORT_FORMATS}')
@@ -826,6 +857,19 @@ def export_from_project(project_dir, formats, dest=None, *, include_images=None,
     made: dict[str, list[str]] = {}
     cloud = find_colored_cloud(root)
     cloud_data = None
+    if 'ply' in formats:
+        if cloud is None:
+            raise ValueError('the project has no coloured cloud to export')
+        out = dest / f'{cloud.stem}.ply'
+        if cloud.suffix.lower() == '.ply':
+            shutil.copy2(cloud, out)
+        else:
+            from raven_app.cloud_export import save_cloud
+            from raven_app.cloud_io import load_cloud
+            cloud_data = cloud_data or load_cloud(cloud)
+            save_cloud(cloud_data, out, formats='ply', overwrite=True)
+        made['ply'] = [str(out)]
+        log(f'[+] {out}')
     for fmt in (f for f in formats if f in ('pcd', 'laz', 'las')):
         if cloud is None:
             raise ValueError('the project has no coloured cloud to convert')
@@ -835,6 +879,14 @@ def export_from_project(project_dir, formats, dest=None, *, include_images=None,
         out = dest / f'{cloud.stem}.{fmt}'
         save_cloud(cloud_data, out, formats=fmt, overwrite=True)
         made[fmt] = [str(out)]
+        log(f'[+] {out}')
+    if 'dense_ply' in formats:
+        dense_cloud = find_dense_cloud(root)
+        if dense_cloud is None:
+            raise ValueError('the project has no OpenMVS dense fused cloud to export')
+        out = dest / f'{dense_cloud.stem}.ply'
+        shutil.copy2(dense_cloud, out)
+        made['dense_ply'] = [str(out)]
         log(f'[+] {out}')
     dense_fmts = [f for f in formats if f in ('dense_laz', 'dense_las', 'dense_pcd')]
     if dense_fmts:
@@ -850,10 +902,33 @@ def export_from_project(project_dir, formats, dest=None, *, include_images=None,
             save_cloud(dense_data, out, formats=ext, overwrite=True)
             made[fmt] = [str(out)]
             log(f'[+] {out}')
+    if 'textured_mesh' in formats:
+        tm = find_textured_mesh(root)
+        if tm is None:
+            raise ValueError('the project has no OpenMVS textured mesh to export')
+        written_mesh = []
+        out_mesh = dest / tm.name
+        shutil.copy2(tm, out_mesh)
+        written_mesh.append(str(out_mesh))
+        if tm.suffix.lower() == '.obj':
+            for companion in sorted(tm.parent.iterdir()):
+                if (companion.is_file() and companion != tm
+                        and companion.stem.startswith(tm.stem)
+                        and companion.suffix.lower() in {'.mtl', '.png', '.jpg', '.jpeg'}):
+                    out_comp = dest / companion.name
+                    shutil.copy2(companion, out_comp)
+                    written_mesh.append(str(out_comp))
+        made['textured_mesh'] = written_mesh
+        log(f'[+] {out_mesh}')
     if 'lc360' in formats:
         pkg_name = root.name if root.suffix.lower() == '.lc360' else f'{root.name}.lc360'
         pkg = package_lc360(root, dest / pkg_name, log=log)
         made['lc360'] = [str(pkg)]
+    if 'lc360_archive' in formats:
+        from raven_app.project_archive import pack_lc360_archive
+        arch_name = src_path.name if src_path.suffix.lower() == '.lc360' else f'{src_path.name}.lc360'
+        arch = pack_lc360_archive(root, dest / arch_name, log=log)
+        made['lc360_archive'] = [str(arch)]
     if 'colmap' in formats:
         out_colmap = dest / 'colmap_3dgs'
         poses_path = _manifest_asset(root, 'camera_poses')
@@ -966,6 +1041,17 @@ def is_project_dir(path: Path | str) -> bool:
     return any((root / name).is_file() for name in (PROJECT_FILE, WORKSPACE_FILE, 'workflow_config.json'))
 
 
+def is_project_path(path: Path | str | None) -> bool:
+    """True when `path` is either a single-file `.lc360` archive or a project/workspace folder."""
+    if not path:
+        return False
+    p = Path(path)
+    if p.is_file():
+        from raven_app.project_archive import is_lc360_archive
+        return is_lc360_archive(p)
+    return is_project_dir(p)
+
+
 def save_workspace_state(project_dir: Path | str, state: dict) -> Path:
     """Persist GUI workspace settings atomically in `project_dir / workspace.json`."""
     root = Path(project_dir).resolve()
@@ -996,8 +1082,26 @@ def _pick_existing_path(*candidates: object) -> str:
 
 
 def load_workspace_state(project_dir: Path | str) -> dict:
-    """Load saved GUI workspace state, or synthesize it from `project.json` and `workflow_config.json`."""
+    """Load saved GUI workspace state from a `.lc360` archive file or project folder."""
     root = Path(project_dir).resolve()
+    if root.is_file():
+        from raven_app.project_archive import inspect_lc360_archive, is_lc360_archive
+        if is_lc360_archive(root):
+            info = inspect_lc360_archive(root)
+            state = dict(info.get('workspace_state') or {})
+            manifest = info.get('manifest') or {}
+            capture_cfg = manifest.get('capture') or {}
+            if not state.get('insv') and capture_cfg.get('insv') and Path(str(capture_cfg['insv'])).exists():
+                state['insv'] = str(capture_cfg['insv'])
+            if 'scanner_index' not in state:
+                scanner = str(capture_cfg.get('scanner') or '').lower()
+                if scanner == 'eagle':
+                    state['scanner_index'] = 1
+                elif scanner == 'raven':
+                    state['scanner_index'] = 2
+            state['project_file'] = str(root)
+            return state
+        return {}
     ws_path = root / WORKSPACE_FILE
     if ws_path.is_file():
         try:

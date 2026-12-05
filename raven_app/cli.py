@@ -343,10 +343,11 @@ def parse(argv=None):
     add_rig_options(color)
     add_coverage_options(color, include_scope=False)
     wf=sub.add_parser('workflow',help='Run end-to-end processing: Bag + INSV -> SLAM -> Sync -> Colorize -> Deliverables')
-    wf.add_argument('--bag',type=Path,required=True,help='LiDAR ROS bag file')
+    wf.add_argument('--bag',type=optional_path,default=None,help='LiDAR ROS bag file (optional when reusing an existing .lc360 project)')
     wf.add_argument('--insv', '--video', dest='insv', type=optional_path, nargs='?', const=None, required=False, default=None, help='Insta360 video file (.insv) or 360 equirectangular video (.mp4)')
     wf.add_argument('--secondary-insv', dest='secondary_insv', type=optional_path, nargs='?', const=None, default=None, help='Optional secondary .insv file for dual-file cameras (Insta360 ONE RS 360)')
-    wf.add_argument('--output',type=Path,required=True,help='Output directory for deliverables')
+    wf.add_argument('--output',type=optional_path,default=None,help='Output directory for deliverables (optional when --project is given)')
+    wf.add_argument('--project',dest='project_file',type=optional_path,default=None,help='Single-file .lc360 project archive to load and update')
     wf.add_argument('--scanner', '--preset', choices=['auto', 'raven', 'eagle'], default='auto', help='Scanner preset (auto, raven, eagle)')
     wf.add_argument('--lidar-topic', default=None, help='LiDAR topic (default: auto-detected)')
     wf.add_argument('--imu-topic', default=None, help='IMU topic (default: auto-detected)')
@@ -361,8 +362,8 @@ def parse(argv=None):
     wf.add_argument('--no-recalibrate',action='store_false',dest='recalibrate')
     wf.add_argument('--revisit-refinement',action='store_true',default=False,help='Enable global pose graph SLAM / revisit optimization (Loop Closure)')
     wf.add_argument('--no-revisit-refinement',action='store_false',dest='revisit_refinement')
-    wf.add_argument('--rebuild',nargs='+',choices=('slam','sfm'),default=(),
-                    help='Recompute these stages even when cached outputs exist (extracted frames are always reused)')
+    wf.add_argument('--rebuild',nargs='+',choices=('slam','sfm','colorize','colmap','dense','mesh'),default=(),
+                    help='Recompute these stages even when cached outputs exist')
     wf.add_argument('--no-photo-alignment',action='store_false',dest='photo_alignment',
                     help='Color the cloud and export the 3DGS dataset from the photos, poses and lenses as calibrated, without '
                          'aligning the fisheye photos on the SfM tracks and the scan and removing their rolling shutter first')
@@ -1041,15 +1042,18 @@ def run(a):
         elif preset == 'raven':
             if not lidar_t: lidar_t = '/vanjee_722z'
             if not imu_t: imu_t = '/vanjee_imu_packets'
-        elif not lidar_t or not imu_t:
+        elif (not lidar_t or not imu_t) and a.bag is not None and Path(a.bag).is_file():
             detected = detect_bag_topics([a.bag])
             if not lidar_t: lidar_t = detected['lidar_topic']
             if not imu_t: imu_t = detected['imu_topic']
+        lidar_t = lidar_t or '/vanjee_722z'
+        imu_t = imu_t or '/vanjee_imu_packets'
 
         calib_file = getattr(a, 'calib', None) or getattr(a, 'calib_json', None)
         dt_val = getattr(a, 'dt', None)
         return execute_unified_workflow(
             a.bag, a.insv, a.output,
+            project_file=getattr(a, 'project_file', None),
             secondary_insv_path=getattr(a, 'secondary_insv', None),
             lio=a.lio,
             threads=a.threads,
