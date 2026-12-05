@@ -46,7 +46,7 @@ DENSE_QUALITY_CHOICES = (
 class UnifiedWorkflowView(QWidget):
     """WinUI Fluent view providing single-screen end-to-end processing.
 
-    Inputs: ROS Bag (.bag) + Insta360 Video (.insv) + Output Folder
+    Inputs: ROS Bag (.bag) + 360° Video (.insv / .mp4) + Output Folder
     Workflow: Video Extraction -> SLAM -> Gyro Sync -> Colorization -> Deliverables
     Outputs: .PLY, .PCD, and COLMAP Dataset ready for 3DGS Training.
     """
@@ -504,12 +504,12 @@ class UnifiedWorkflowView(QWidget):
         config_layout.addLayout(rig_row)
 
         self.revisit_refinement_chk = CheckBox(tr("Global Pose Graph SLAM Optimization (Loop Closure)"))
-        self.revisit_refinement_chk.setChecked(False)
+        self.revisit_refinement_chk.setChecked(True)
         self.revisit_refinement_chk.setToolTip(tr("Eliminates duplicate walls, ghosting, and trajectory drift by optimizing revisit loops with pose-graph SLAM. Optional; adds processing time."))
         config_layout.addWidget(self.revisit_refinement_chk)
 
         self.remove_dynamic_chk = CheckBox(tr("Remove moving objects and people from the point cloud"))
-        self.remove_dynamic_chk.setChecked(False)
+        self.remove_dynamic_chk.setChecked(True)
         self._update_rig_tooltips()
         config_layout.addWidget(self.remove_dynamic_chk)
 
@@ -523,6 +523,7 @@ class UnifiedWorkflowView(QWidget):
         self.coverage_mode_combo.addItem(tr("Auto — Every N-th image"), userData="every_n")
         self.coverage_mode_combo.addItem(tr("Auto — Random %"), userData="random")
         self.coverage_mode_combo.addItem(tr("Manual selection"), userData="manual")
+        self.coverage_mode_combo.setCurrentIndex(1)
         self.coverage_mode_combo.setToolTip(
             tr("SfM always uses 100% of frames. Select fewer redundant frames after SfM to speed up Colorization, 3DGS training, and OpenMVS densification/meshing.")
         )
@@ -580,13 +581,14 @@ class UnifiedWorkflowView(QWidget):
 
         mask_row = FlowLayout()
         self.mask_persons_chk = CheckBox(tr("Generate masks"))
+        self.mask_persons_chk.setChecked(True)
         self.mask_persons_chk.setToolTip(tr("RF-DETR masks people; use Mask settings to mark your scanner or mount."))
         self.mask_model_btn = PushButton(tr("Download model RF-DETR"), icon=FluentIcon.DOWNLOAD)
         self.mask_backend_label = CaptionLabel(tr("Mask backend:"))
         self.mask_backend_combo = ComboBox()
         self.mask_backend_combo.addItem(tr("Vulkan"), userData="vulkan")
         self.mask_backend_combo.addItem(tr("TensorRT"), userData="tensorrt")
-        self.mask_backend_combo.setCurrentIndex(0)
+        self.mask_backend_combo.setCurrentIndex(1)
         self.mask_backend_combo.currentIndexChanged.connect(self._refresh_mask_resource_state)
         self.mask_backend_combo.currentIndexChanged.connect(self._update_mask_backend_tooltip)
         self._update_mask_backend_tooltip()
@@ -664,7 +666,7 @@ class UnifiedWorkflowView(QWidget):
         dense_layout.addWidget(self.chk_dense)
         dense_layout.addWidget(self.dense_quality_combo)
         self.chk_dense_mesh = CheckBox(tr("Textured mesh (GLB)"))
-        self.chk_dense_mesh.setChecked(False)
+        self.chk_dense_mesh.setChecked(True)
         dense_layout.addWidget(self.chk_dense_mesh)
         self.chk_dense_mesh_opt = CheckBox(tr("Optimize GLB (Web/Draco)"))
         self.chk_dense_mesh_opt.setChecked(True)

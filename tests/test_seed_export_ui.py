@@ -111,6 +111,8 @@ def test_textured_mesh_is_passed_only_with_the_dense_cloud(tmp_path, monkeypatch
         view.bag_input.setText(str(tmp_path / "scan.bag"))
         view.insv_input.setText(str(tmp_path / "camera.insv"))
         view.out_input.setText(str(tmp_path / "output"))
+        assert view.chk_dense_mesh.isChecked()
+        assert not view.chk_dense_mesh.isEnabled()
         view.chk_dense.setChecked(True)
         assert not view.chk_dense_mesh.isEnabled() and "ReconstructMesh" in view.chk_dense_mesh.toolTip()
 
@@ -118,13 +120,14 @@ def test_textured_mesh_is_passed_only_with_the_dense_cloud(tmp_path, monkeypatch
         view._toggle_seed_export_controls()
         assert view.chk_dense_mesh.isEnabled()
         view._start_workflow()
-        assert "--dense-mesh" not in runner.start_job.call_args.args[0]
-
-        view.chk_dense_mesh.setChecked(True)
-        view._start_workflow()
         args = runner.start_job.call_args.args[0]
         assert args[args.index("--dense-mesh") + 1] == "glb" and "--densify" in args
 
+        view.chk_dense_mesh.setChecked(False)
+        view._start_workflow()
+        assert "--dense-mesh" not in runner.start_job.call_args.args[0]
+
+        view.chk_dense_mesh.setChecked(True)
         view.chk_dense.setChecked(False)
         assert not view.chk_dense_mesh.isEnabled()
         view._start_workflow()

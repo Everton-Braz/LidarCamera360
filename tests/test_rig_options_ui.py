@@ -36,11 +36,19 @@ def test_workflow_passes_selected_profile_refinement_and_time_window(tmp_path):
         default_profile = view.rig_profile_combo.itemData(0)
         assert default_profile.endswith("raven_x4_montagem_1.json")
         assert args[args.index("--profile") + 1] == default_profile
-        assert "--remove-dynamic" not in args
+        assert "--remove-dynamic" in args
+        assert "--revisit-refinement" in args
+        assert args[args.index("--coverage-mode") + 1] == "auto"
+        assert args[args.index("--coverage-overlap") + 1] == "65"
+        assert args[args.index("--coverage-views") + 1] == "3"
+        assert args[args.index("--coverage-scope") + 1] == "all"
+        assert "--mask-persons" in args
+        assert args[args.index("--mask-backend") + 1] == "tensorrt"
+        assert args[args.index("--operator-radius") + 1] == "1.0"
 
         runner.start_job.reset_mock()
-        view.remove_dynamic_chk.setChecked(True)
-        assert "--remove-dynamic" in _workflow_args(view, runner)
+        view.remove_dynamic_chk.setChecked(False)
+        assert "--remove-dynamic" not in _workflow_args(view, runner)
 
         # Buttons to create and manage profiles exist
         assert hasattr(view, "btn_new_rig")

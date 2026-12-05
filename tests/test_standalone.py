@@ -95,6 +95,17 @@ class GuiTests(unittest.TestCase):
         wf = win.workflow_view
         self.assertEqual(wf.fps_spin.value(), 2.0)
         self.assertEqual(len(wf.step_progress_bars), 7)
+        self.assertTrue(wf.revisit_refinement_chk.isChecked())
+        self.assertTrue(wf.remove_dynamic_chk.isChecked())
+        self.assertEqual(wf.coverage_mode_combo.currentData(), "auto")
+        self.assertEqual(wf.coverage_overlap_spin.value(), 65)
+        self.assertEqual(wf.coverage_views_spin.value(), 3)
+        self.assertEqual(wf.coverage_scope_combo.currentData(), "all")
+        self.assertTrue(wf.mask_persons_chk.isChecked())
+        self.assertEqual(wf.mask_backend_combo.currentData(), "tensorrt")
+        self.assertTrue(wf.operator_radius_spin.isEnabled())
+        self.assertTrue(wf.chk_dense_mesh.isChecked())
+        self.assertFalse(wf.chk_dense.isChecked())
         for combo in (wf.mask_backend_combo, win.colorize_view.mask_backend_combo):
             self.assertEqual([combo.itemText(i) for i in range(2)], ['Vulkan', 'TensorRT'])
             combo.setCurrentIndex(0)
@@ -130,6 +141,7 @@ class GuiTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {'APPDATA': tmp}):
             view = UnifiedWorkflowView(ProcessRunner())
+            view.remove_dynamic_chk.setChecked(False)
             view._prepare_workflow_progress(tmp, '', '', 'sfm')
             view._workflow_started_at = time.monotonic()
             for stage in range(1, 6):
