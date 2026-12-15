@@ -17,6 +17,7 @@ import re
 import shutil
 import struct
 import tempfile
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,7 +37,7 @@ EXPORT_FORMATS = (
     'ply', 'pcd', 'laz', 'las',
     'dense_ply', 'dense_laz', 'dense_las', 'dense_pcd',
     'textured_mesh',
-    'colmap', 'realityscan', 'metashape',
+    'colmap', 'lichtfeld', 'lichtfeld_mcap', 'realityscan', 'metashape',
     'georef', 'gps', 'trajectory',
 )
 EXPORT_LABELS = {
@@ -52,6 +53,8 @@ EXPORT_LABELS = {
     'dense_pcd': 'Dense fused cloud (.PCD, needs OpenMVS)',
     'textured_mesh': 'Textured mesh (.GLB / .OBJ, needs OpenMVS)',
     'colmap': '3DGS / COLMAP dataset (colmap_3dgs)',
+    'lichtfeld': 'LichtFeld Studio LiDAR dataset (COLMAP + oriented surfels + masks)',
+    'lichtfeld_mcap': 'LichtFeld Studio LiDAR-SLAM package (.MCAP + calibration + masks)',
     'realityscan': 'RealityScan photogrammetry export',
     'metashape': 'Metashape photogrammetry export',
     'georef': 'Georeferenced cloud (LAZ + GeoJSON, needs INSV GPS)',
@@ -833,14 +836,33 @@ def find_textured_mesh(project_dir: Path) -> Path | None:
     return None
 
 
-def export_from_project(project_dir, formats, dest=None, *, include_images=None, log=print) -> dict:
+def export_from_project(
+    project_dir,
+    formats,
+    dest=None,
+    *,
+    include_images=None,
+    build_missing: bool = False,
+    dense_quality: str = 'balanced',
+    mesh_format: str = 'glb',
+    optimize_glb: bool = True,
+    keep_dense_work: bool = False,
+    sync_archive: bool = True,
+    lichtfeld_max_points: int = 2_000_000,
+    mcap_bag: str | Path | None = None,
+    mcap_fps: float | None = None,
+    mcap_rotate_180: str = 'auto',
+    log=print,
+) -> dict:
     """Write extra formats from a `.lc360` project file or workspace folder into `dest`. Returns {format: [files]}."""
     src_path = Path(project_dir)
+    ext_deliv_dir: Path | None = None
     if src_path.is_file():
-        from raven_app.project_archive import is_lc360_archive, open_lc360_workspace
+        from raven_app.project_archive import is_lc360_archive, open_lc360_workspace, resolve_deliverables_dir
         if not is_lc360_archive(src_path):
             raise ValueError(f'not a valid .lc360 project file: {src_path}')
         root = open_lc360_workspace(src_path)
+        ext_deliv_dir = resolve_deliverables_dir(src_path)
         dest = Path(dest) if dest else src_path.parent / f'{src_path.stem}_exports'
     else:
         root = src_path
@@ -848,12 +870,136 @@ def export_from_project(project_dir, formats, dest=None, *, include_images=None,
     unknown = [f for f in formats if f not in EXPORT_FORMATS]
     if unknown:
         raise ValueError(f'unknown export formats {unknown}; choose from {EXPORT_FORMATS}')
+    mesh_fmt = str(mesh_format or 'glb').lower()
+    if mesh_fmt not in ('glb', 'obj'):
+        raise ValueError(f'mesh_format must be glb or obj, got {mesh_format!r}')
     dest.mkdir(parents=True, exist_ok=True)
     try:
         manifest = json.loads((root / PROJECT_FILE).read_text(encoding='utf-8'))
     except (OSError, ValueError):
         manifest = {}
     insv = manifest.get('capture', {}).get('insv') or ''
+
+    did_on_demand_build = False
+    if build_missing:
+        need_dense = any(f in formats for f in ('dense_ply', 'dense_laz', 'dense_las', 'dense_pcd'))
+        need_mesh = 'textured_mesh' in formats
+        dense_dir = root / 'colmap_3dgs' / 'dense_openmvs'
+        dense_cloud_existing = find_dense_cloud(root)
+        if dense_cloud_existing is None and ext_deliv_dir is not None and (ext_deliv_dir / 'dense' / 'dense_fused.ply').is_file():
+            dense_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ext_deliv_dir / 'dense' / 'dense_fused.ply', dense_dir / 'dense_fused.ply')
+            if (ext_deliv_dir / 'dense' / 'report.json').is_file() and not (dense_dir / 'report.json').is_file():
+                shutil.copy2(ext_deliv_dir / 'dense' / 'report.json', dense_dir / 'report.json')
+            dense_cloud_existing = dense_dir / 'dense_fused.ply'
+        missing_dense = dense_cloud_existing is None
+
+        mesh_candidates = [
+            dense_dir / f'mesh_textured.{mesh_fmt}',
+            root / 'mesh' / f'mesh_textured.{mesh_fmt}',
+        ]
+        if ext_deliv_dir is not None:
+            mesh_candidates.append(ext_deliv_dir / 'mesh' / f'mesh_textured.{mesh_fmt}')
+        existing_mesh = next((c for c in mesh_candidates if c.is_file()), None)
+        already_opt = False
+        for rep_cand in (
+            dense_dir / 'report.json',
+            root / 'cloud' / 'dense_report.json',
+            (ext_deliv_dir / 'dense' / 'report.json') if ext_deliv_dir is not None else None,
+        ):
+            if rep_cand is not None and rep_cand.is_file():
+                try:
+                    mrep = json.loads(rep_cand.read_text(encoding='utf-8')).get('mesh') or {}
+                    already_opt = bool(mrep.get('optimized') or mrep.get('glb_optimized'))
+                    if already_opt:
+                        break
+                except (OSError, ValueError):
+                    pass
+        missing_or_unopt_mesh = (existing_mesh is None) or (mesh_fmt == 'glb' and optimize_glb and not already_opt)
+
+        if (need_dense and missing_dense) or (need_mesh and missing_or_unopt_mesh):
+            from raven_app.workflow import _run_openmvs_deliverables
+            from raven_app.workflow_progress import (
+                emit_step_cached,
+                emit_step_done,
+                emit_step_start,
+                emit_workflow_plan,
+            )
+
+            colmap_dir = root / 'colmap_3dgs'
+            colmap_ready = (
+                (colmap_dir / 'sparse' / '0' / 'images.txt').is_file()
+                and (colmap_dir / 'points3D.ply').is_file()
+            )
+            plan = [
+                {
+                    'id': 'colmap_3dgs',
+                    'label': '3DGS / COLMAP dataset',
+                    'status': 'cached' if colmap_ready else 'pending',
+                    'reason': 'Cached 3DGS dataset' if colmap_ready else '',
+                    'estimated_seconds': 0.5 if colmap_ready else 8.0,
+                },
+                {
+                    'id': 'dense_openmvs',
+                    'label': f'Dense photogrammetry (OpenMVS · {dense_quality})',
+                    'status': 'cached' if not missing_dense else 'pending',
+                    'reason': f'Cached dense cloud ({dense_quality})' if not missing_dense else '',
+                    'estimated_seconds': 0.5 if not missing_dense else 60.0,
+                },
+            ]
+            if need_mesh:
+                plan.append({
+                    'id': 'mesh_openmvs',
+                    'label': f'Textured mesh ({mesh_fmt.upper()})',
+                    'status': 'cached' if existing_mesh is not None else 'pending',
+                    'reason': 'Cached mesh' if existing_mesh is not None else '',
+                    'estimated_seconds': 0.5 if existing_mesh is not None else 30.0,
+                })
+                if mesh_fmt == 'glb' and optimize_glb:
+                    plan.append({
+                        'id': 'optimize_glb',
+                        'label': 'Optimize GLB (Web/Draco)',
+                        'status': 'pending',
+                        'estimated_seconds': 12.0,
+                    })
+            plan.append({
+                'id': 'export_deliverables',
+                'label': 'Export final deliverables',
+                'status': 'pending',
+                'estimated_seconds': 3.0,
+            })
+            if src_path.is_file() and sync_archive:
+                plan.append({
+                    'id': 'project_save',
+                    'label': 'Save .lc360 project',
+                    'status': 'pending',
+                    'estimated_seconds': 5.0,
+                })
+            emit_workflow_plan(plan)
+
+            if colmap_ready:
+                emit_step_cached('colmap_3dgs', '3DGS / COLMAP dataset', 'Cached 3DGS dataset')
+            else:
+                emit_step_start('colmap_3dgs', '3DGS / COLMAP dataset')
+                colmap_from_poses(root, colmap_dir, log=log)
+                emit_step_done('colmap_3dgs', '3DGS dataset ready')
+
+            res = _run_openmvs_deliverables(
+                root,
+                colmap_dir,
+                dense_quality=str(dense_quality or 'balanced'),
+                dense_mesh=mesh_fmt if need_mesh else None,
+                optimize_glb=bool(optimize_glb and need_mesh and mesh_fmt == 'glb'),
+                keep_dense_work=bool(keep_dense_work),
+                rebuild=set(),
+                run_record={'run_id': str(time.time_ns()), 'mode': 'on_demand_export'},
+                deliverables_out_dir=ext_deliv_dir,
+            )
+            if isinstance(res, dict) and res.get('status') == 'failed':
+                raise RuntimeError(str(res.get('reason') or 'OpenMVS build failed'))
+            did_on_demand_build = True
+            emit_step_start('export_deliverables', 'Export final deliverables')
+
     made: dict[str, list[str]] = {}
     cloud = find_colored_cloud(root)
     cloud_data = None
@@ -882,6 +1028,8 @@ def export_from_project(project_dir, formats, dest=None, *, include_images=None,
         log(f'[+] {out}')
     if 'dense_ply' in formats:
         dense_cloud = find_dense_cloud(root)
+        if dense_cloud is None and ext_deliv_dir is not None and (ext_deliv_dir / 'dense' / 'dense_fused.ply').is_file():
+            dense_cloud = ext_deliv_dir / 'dense' / 'dense_fused.ply'
         if dense_cloud is None:
             raise ValueError('the project has no OpenMVS dense fused cloud to export')
         out = dest / f'{dense_cloud.stem}.ply'
@@ -891,6 +1039,8 @@ def export_from_project(project_dir, formats, dest=None, *, include_images=None,
     dense_fmts = [f for f in formats if f in ('dense_laz', 'dense_las', 'dense_pcd')]
     if dense_fmts:
         dense_cloud = find_dense_cloud(root)
+        if dense_cloud is None and ext_deliv_dir is not None and (ext_deliv_dir / 'dense' / 'dense_fused.ply').is_file():
+            dense_cloud = ext_deliv_dir / 'dense' / 'dense_fused.ply'
         if dense_cloud is None:
             raise ValueError('the project has no OpenMVS dense fused cloud to convert')
         from raven_app.cloud_export import save_cloud
@@ -903,7 +1053,21 @@ def export_from_project(project_dir, formats, dest=None, *, include_images=None,
             made[fmt] = [str(out)]
             log(f'[+] {out}')
     if 'textured_mesh' in formats:
-        tm = find_textured_mesh(root)
+        mesh_pref = [
+            root / 'colmap_3dgs' / 'dense_openmvs' / f'mesh_textured.{mesh_fmt}',
+            root / 'mesh' / f'mesh_textured.{mesh_fmt}',
+        ]
+        if ext_deliv_dir is not None:
+            mesh_pref.append(ext_deliv_dir / 'mesh' / f'mesh_textured.{mesh_fmt}')
+        tm = next((c for c in mesh_pref if c.is_file()), None)
+        if tm is None:
+            tm = find_textured_mesh(root)
+        if tm is None and ext_deliv_dir is not None:
+            for ext in ('glb', 'obj'):
+                cand = ext_deliv_dir / 'mesh' / f'mesh_textured.{ext}'
+                if cand.is_file():
+                    tm = cand
+                    break
         if tm is None:
             raise ValueError('the project has no OpenMVS textured mesh to export')
         written_mesh = []
@@ -967,19 +1131,33 @@ def export_from_project(project_dir, formats, dest=None, *, include_images=None,
                                include_images=include_images)
         made['colmap'] = [str(out_colmap)]
         log(f'[+] COLMAP 3DGS dataset exported to {out_colmap}')
-    for prog in ('realityscan', 'metashape'):
+    for prog in ('realityscan', 'metashape', 'lichtfeld'):
         if prog in formats:
             colmap_candidates = [root / 'colmap_3dgs', dest / 'colmap_3dgs']
             manifest_colmap = _manifest_asset(root, 'colmap')
             if manifest_colmap is not None and manifest_colmap.is_dir():
                 colmap_candidates.insert(0, manifest_colmap.parent.parent)
             colmap_dir = next(
-                (c for c in colmap_candidates if (c / 'sparse' / '0' / 'images.txt').is_file()),
+                (
+                    c for c in colmap_candidates
+                    if (c / 'sparse' / '0' / 'images.txt').is_file() or (c / 'sparse' / '0' / 'images.bin').is_file()
+                ),
                 None,
             )
-            from raven_app.photogrammetry_export import export_for
+            def _run_colmap_handoff(src_colmap: Path) -> Path:
+                if prog == 'lichtfeld':
+                    from raven_app.lichtfeld_export import export_lichtfeld
+                    return export_lichtfeld(
+                        src_colmap,
+                        out_dir=dest / 'lichtfeld',
+                        max_points=lichtfeld_max_points,
+                        log=log,
+                    )
+                from raven_app.photogrammetry_export import export_for
+                return export_for(prog, src_colmap, out_dir=dest / prog, log=log)
+
             if colmap_dir is not None:
-                out_dir = export_for(prog, colmap_dir, out_dir=dest / prog, log=log)
+                out_dir = _run_colmap_handoff(colmap_dir)
             else:
                 poses_path = _manifest_asset(root, 'camera_poses')
                 if poses_path is None and (root / 'cameras' / 'poses.json').is_file():
@@ -995,8 +1173,19 @@ def export_from_project(project_dir, formats, dest=None, *, include_images=None,
                         poses_path=poses_path, images_dir=images_src,
                         write_binary=False, log=lambda *_: None,
                     )
-                    out_dir = export_for(prog, staged_colmap, out_dir=dest / prog, log=log)
+                    out_dir = _run_colmap_handoff(staged_colmap)
             made[prog] = [str(out_dir)]
+    if 'lichtfeld_mcap' in formats:
+        from raven_app.lichtfeld_mcap_export import export_lichtfeld_mcap
+        out_mcap = export_lichtfeld_mcap(
+            root,
+            bag_path=Path(mcap_bag) if mcap_bag else None,
+            out_dir=dest / 'lichtfeld_mcap',
+            fps=mcap_fps,
+            rotate_180=mcap_rotate_180,
+            log=log,
+        )
+        made['lichtfeld_mcap'] = [str(out_mcap)]
     if 'trajectory' in formats:
         traj = find_trajectory(root)
         if traj is None:
@@ -1030,6 +1219,28 @@ def export_from_project(project_dir, formats, dest=None, *, include_images=None,
                                dt_sync=recorded_dt_sync([root], insv))
         made['georef'] = [str(p) for p in out.rglob('*') if p.is_file()]
         log(f'[+] Georeferenced outputs in {out}')
+
+    if did_on_demand_build:
+        from raven_app.workflow_progress import emit_step_done, emit_step_start
+        emit_step_done('export_deliverables', dest.name)
+        if find_colored_cloud(root) is not None:
+            try:
+                cap = manifest.get('capture') or {}
+                write_project(
+                    root,
+                    dt_sync=float(manifest.get('dt_sync_seconds', 0.0)),
+                    scanner=str(cap.get('scanner') or ''),
+                    rig_profile=str(cap.get('rig_profile') or ''),
+                    insv=str(insv or ''),
+                    app_version=str((manifest.get('created_by') or {}).get('version') or 'dev'),
+                )
+            except Exception:
+                pass
+        if src_path.is_file() and sync_archive:
+            emit_step_start('project_save', 'Save .lc360 project')
+            from raven_app.project_archive import sync_workspace_to_archive
+            sync_workspace_to_archive(root, src_path, log=log)
+            emit_step_done('project_save', src_path.name)
     return made
 
 

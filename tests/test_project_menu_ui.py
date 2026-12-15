@@ -174,7 +174,7 @@ def test_lc360_archive_ui_displays_project_file_not_cache_and_manual_edit_syncs(
         wf = win.workflow_view
         proj_file = (tmp_path / "RiverMallArchive.lc360").resolve()
 
-        # New .lc360 project displays the .lc360 file path, NOT the managed cache directory
+        # New .lc360 project displays the .lc360 file path, NOT the managed cache directory, and defaults deliverables folder
         created = win.new_project(proj_file)
         assert created == proj_file
         assert wf.out_input.text() == str(proj_file)
@@ -182,6 +182,8 @@ def test_lc360_archive_ui_displays_project_file_not_cache_and_manual_edit_syncs(
         assert "ws_cache" not in wf.out_input.text().lower()
         assert wf.out_label.text() == "Project File (.lc360):"
         assert wf.active_workspace_dir() == workspace_dir_for_archive(proj_file)
+        assert not wf.deliverables_dir_row.isHidden()
+        assert wf.deliverables_dir_input.text() == str((tmp_path / "RiverMallArchive_deliverables").resolve())
 
         # Save & reopen preserve the .lc360 display and managed workspace cache dir
         saved = win.save_project()
@@ -199,6 +201,7 @@ def test_lc360_archive_ui_displays_project_file_not_cache_and_manual_edit_syncs(
         win.close_project()
         assert wf.out_input.text() == ""
         assert wf.out_label.text() == "Output Directory:"
+        assert wf.deliverables_dir_row.isHidden()
         assert wf.active_workspace_dir() is None
 
         reopened = win.open_project(proj_copy)
@@ -207,13 +210,20 @@ def test_lc360_archive_ui_displays_project_file_not_cache_and_manual_edit_syncs(
         assert wf.out_label.text() == "Project File (.lc360):"
         assert wf.active_workspace_dir() == workspace_dir_for_archive(proj_copy)
 
-        # Retranslation updates the project file label in pt-BR
+        # Retranslation updates the project file & deliverables folder labels in pt-BR
         set_language("pt-BR")
         APP.processEvents()
         assert wf.out_label.text() == "Arquivo de Projeto (.lc360):"
+        assert wf.deliverables_dir_label.text() == "Pasta de entregáveis:"
         set_language("en")
         APP.processEvents()
         assert wf.out_label.text() == "Project File (.lc360):"
+        assert wf.deliverables_dir_label.text() == "Deliverables folder:"
+
+        # Project menu includes compact and open-deliverables actions
+        menu_texts = [act.text() for act, _key in win._menu_labels if hasattr(act, "text")]
+        assert "Reduce Size / Compact Project (.lc360)..." in menu_texts
+        assert "Open Deliverables Folder" in menu_texts
 
         # Manual edit to a plain folder path clears active_project_file and reverts label
         plain_dir = tmp_path / "ManualFolder"
@@ -338,6 +348,93 @@ def test_run_archive_task_threaded_and_error_propagation(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="thread-boom"):
             win._run_archive_task("Saving", "Saving .lc360 project...", lambda: (_ for _ in ()).throw(ValueError("thread-boom")))
     finally:
+        win.close()
+        win.deleteLater()
+        APP.processEvents()
+
+
+def test_gui_export_dialog_allows_and_dispatches_on_demand_openmvs_build(tmp_path, monkeypatch):
+    """Export dialog keeps missing dense/mesh options selectable when OpenMVS is available and runs only what is needed."""
+    from PyQt6.QtWidgets import QDialogButtonBox, QFileDialog
+    from raven_app.project_archive import pack_lc360_archive
+
+    cfg_file = tmp_path / "settings.json"
+    monkeypatch.setattr(app_config, "get_config_path", lambda: cfg_file)
+    monkeypatch.setenv("LC360_WORKSPACE_CACHE", str(tmp_path / "ws_cache"))
+    app_config.save_config({"theme": "dark", "language": "en", "recent_projects": []})
+
+    ws = tmp_path / "day1_ws"
+    (ws / "deliverables").mkdir(parents=True)
+    write_ply(ws / "deliverables" / "cloud.ply", np.array([[0.0, 1.0, 2.0]]), np.array([[200, 100, 50]], np.uint8))
+    (ws / "images" / "cam0").mkdir(parents=True)
+    (ws / "images" / "cam0" / "frame_000001.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+    (ws / "images" / "cam0" / "frame_000002.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+    sparse = ws / "colmap_3dgs" / "sparse" / "0"
+    sparse.mkdir(parents=True)
+    (sparse / "cameras.txt").write_text("1 THIN_PRISM_FISHEYE 64 64 20 20 32 32 0 0 0 0 0 0 0 0\n", encoding="utf-8")
+    (sparse / "images.txt").write_text(
+        "1 1 0 0 0 0 0 0 1 cam0/frame_000001.jpg\n\n"
+        "2 1 0 0 0 -0.5 0 0 1 cam0/frame_000002.jpg\n\n",
+        encoding="utf-8",
+    )
+    lc_project.write_project(ws, dt_sync=0.0, scanner="raven", app_version="0.5.0")
+    arc = pack_lc360_archive(ws, tmp_path / "Day1Export.lc360", log=lambda *_: None)
+
+    fake_openmvs = tmp_path / "DensifyPointCloud.exe"
+    fake_openmvs.write_bytes(b"exe")
+    monkeypatch.setattr("raven_app.views.unified_workflow_view.get_openmvs_bin", lambda: fake_openmvs)
+    monkeypatch.setattr("raven_app.views.unified_workflow_view.has_programs", lambda _p: True)
+
+    set_language("en")
+    win = RavenMainWindow()
+    try:
+        win.open_project(arc)
+        wf = win.workflow_view
+        dest_dir = tmp_path / "exported_mesh"
+
+        observed = {}
+
+        def fake_exec(dlg_self):
+            cbs = dlg_self.findChildren(CheckBox)
+            btn_box = dlg_self.findChild(QDialogButtonBox)
+            ok_btn = btn_box.button(QDialogButtonBox.StandardButton.Ok)
+            observed["initial_ok"] = ok_btn.text()
+            mesh_cb = next(c for c in cbs if "Textured mesh" in c.text())
+            dense_cb = next(c for c in cbs if "Dense fused cloud (.PLY" in c.text())
+            observed["mesh_enabled"] = mesh_cb.isEnabled()
+            observed["dense_enabled"] = dense_cb.isEnabled()
+            observed["mesh_label"] = mesh_cb.text()
+            mesh_cb.setChecked(True)
+            dense_cb.setChecked(True)
+            APP.processEvents()
+            observed["build_ok"] = ok_btn.text()
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(QDialog, "exec", fake_exec)
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", staticmethod(lambda *a, **k: str(dest_dir)))
+
+        dispatched = {}
+
+        def fake_start_job(args, log_path=None, initial_log=None):
+            dispatched["args"] = list(args)
+            return True
+
+        monkeypatch.setattr(wf.runner, "start_job", fake_start_job)
+
+        wf._action_export_from_project(arc)
+
+        assert observed["mesh_enabled"] is True
+        assert observed["dense_enabled"] is True
+        assert "extra step" in observed["mesh_label"].lower()
+        assert observed["initial_ok"] == "Export"
+        assert observed["build_ok"] == "Build & Export"
+        assert dispatched["args"][:2] == ["export", "--project"]
+        assert "--build-missing" in dispatched["args"]
+        assert "dense_ply" in dispatched["args"]
+        assert "textured_mesh" in dispatched["args"]
+        assert "--optimize-glb" in dispatched["args"]
+    finally:
+        set_language("en")
         win.close()
         win.deleteLater()
         APP.processEvents()

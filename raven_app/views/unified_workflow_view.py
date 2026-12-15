@@ -94,6 +94,7 @@ class UnifiedWorkflowView(QWidget):
         self._dynamic_row_pool: list[dict] = []
         self._active_step_id: Optional[str] = None
         self._recorded_dynamic_steps: set[str] = set()
+        self._pending_export_job: Optional[dict] = None
         self._progress_timer = QTimer(self)
         self._progress_timer.setInterval(1000)
         self._progress_timer.timeout.connect(self._refresh_workflow_progress)
@@ -658,10 +659,30 @@ class UnifiedWorkflowView(QWidget):
         output_layout.setSpacing(10)
 
         self.output_title = SubtitleLabel(tr("3. Deliverables of this run"))
-        self.output_subtitle = CaptionLabel(tr("Completed stages and deliverables are stored in your .lc360 project file and reused automatically on future runs."))
+        self.output_subtitle = CaptionLabel(tr("Reusable project data is saved inside your .lc360 file. Final deliverables (PLY/PCD, 3DGS dataset, dense cloud, mesh) are written to the deliverables folder next to it."))
         output_layout.addWidget(self.output_title)
         self.output_subtitle.setWordWrap(True)
         output_layout.addWidget(self.output_subtitle)
+
+        self._last_auto_deliverables_dir = ""
+        self.deliverables_dir_row = QWidget(output_card)
+        deliv_dir_layout = QHBoxLayout(self.deliverables_dir_row)
+        deliv_dir_layout.setContentsMargins(0, 2, 0, 4)
+        deliv_dir_layout.setSpacing(8)
+        self.deliverables_dir_label = BodyLabel(tr("Deliverables folder:"))
+        self.deliverables_dir_input = LineEdit()
+        self.deliverables_dir_input.setPlaceholderText(tr("Folder where final PLY, 3DGS, dense cloud, and mesh are written..."))
+        self.btn_browse_deliverables = PushButton(tr("Browse"), icon=FluentIcon.FOLDER)
+        self.btn_browse_deliverables.clicked.connect(self._browse_deliverables_dir)
+        self.btn_open_deliverables = ToolButton(FluentIcon.FOLDER)
+        self.btn_open_deliverables.setToolTip(tr("Open deliverables folder"))
+        self.btn_open_deliverables.clicked.connect(self._open_deliverables_dir)
+        deliv_dir_layout.addWidget(self.deliverables_dir_label)
+        deliv_dir_layout.addWidget(self.deliverables_dir_input, 1)
+        deliv_dir_layout.addWidget(self.btn_browse_deliverables)
+        deliv_dir_layout.addWidget(self.btn_open_deliverables)
+        self.deliverables_dir_row.setVisible(False)
+        output_layout.addWidget(self.deliverables_dir_row)
 
         def _make_badge():
             lbl = CaptionLabel("")
@@ -779,7 +800,7 @@ class UnifiedWorkflowView(QWidget):
             widget.setVisible(show_extra)
 
         self.btn_export_project = PushButton(tr("Export from project..."), icon=FluentIcon.SHARE)
-        self.btn_export_project.setToolTip(tr("Write PCD, LAZ/LAS, georeferenced cloud, GPS track or trajectory from an existing project."))
+        self.btn_export_project.setToolTip(tr("Write PCD, LAZ/LAS, georeferenced cloud, GPS track, trajectory, LichtFeld Studio LiDAR dataset or .MCAP from an existing project."))
         self.btn_export_project.clicked.connect(self._action_export_from_project)
         output_layout.addWidget(self.btn_export_project)
 
@@ -915,6 +936,46 @@ class UnifiedWorkflowView(QWidget):
         else:
             self.out_label.setText(tr("Output Directory:"))
 
+    def _sync_deliverables_dir_for_project(self, proj: Optional[Path]) -> None:
+        if proj is None:
+            self.deliverables_dir_row.setVisible(False)
+            if self.deliverables_dir_input.text().strip() == self._last_auto_deliverables_dir:
+                self.deliverables_dir_input.clear()
+            self._last_auto_deliverables_dir = ""
+            return
+        from raven_app.project_archive import default_deliverables_dir_for_archive
+        auto_dir = str(default_deliverables_dir_for_archive(proj))
+        cur = self.deliverables_dir_input.text().strip()
+        self.deliverables_dir_input.setPlaceholderText(auto_dir)
+        if not cur or cur == self._last_auto_deliverables_dir:
+            self.deliverables_dir_input.setText(auto_dir)
+        self._last_auto_deliverables_dir = auto_dir
+        self.deliverables_dir_row.setVisible(True)
+
+    def _browse_deliverables_dir(self) -> None:
+        start = self.deliverables_dir_input.text().strip()
+        if not start and self.active_project_file is not None:
+            start = str(self.active_project_file.parent)
+        chosen = QFileDialog.getExistingDirectory(self, tr("Select Deliverables Folder"), start)
+        if chosen:
+            self.deliverables_dir_input.setText(chosen)
+
+    def _open_deliverables_dir(self) -> None:
+        raw = self.deliverables_dir_input.text().strip()
+        target = Path(raw) if raw else None
+        if target is None and self.active_project_file is not None:
+            from raven_app.project_archive import default_deliverables_dir_for_archive
+            target = default_deliverables_dir_for_archive(self.active_project_file)
+        if target is None or not target.exists():
+            InfoBar.info(
+                title=tr("No deliverables folder yet"),
+                content=tr("Run a workflow or export deliverables first."),
+                parent=self,
+            )
+            return
+        if hasattr(os, "startfile"):
+            os.startfile(str(target))
+
     def set_project_destination(
         self,
         *,
@@ -933,6 +994,7 @@ class UnifiedWorkflowView(QWidget):
         self.active_project_file = proj
         self._workspace_dir = work
         self._update_out_label()
+        self._sync_deliverables_dir_for_project(proj)
         self._updating_out_input = True
         try:
             if self.out_input.text() != display:
@@ -965,6 +1027,7 @@ class UnifiedWorkflowView(QWidget):
                 self.active_project_file = None
                 self._workspace_dir = p
         self._update_out_label()
+        self._sync_deliverables_dir_for_project(self.active_project_file)
         win = self.window()
         if hasattr(win, "current_project_file"):
             win.current_project_file = self.active_project_file
@@ -991,6 +1054,7 @@ class UnifiedWorkflowView(QWidget):
             "dual_insv": bool(self.dual_insv_chk.isChecked()),
             "secondary_insv": self.secondary_insv_input.text().strip(),
             "output_dir": str(ws) if ws is not None else "",
+            "deliverables_dir": self.deliverables_dir_input.text().strip(),
             "third_cameras": [cfg.to_dict() for cfg in self.third_camera_configs],
             "scanner_index": int(self.scanner_combo.currentIndex()),
             "lio": bool(self.lio_switch.isChecked()),
@@ -1059,6 +1123,9 @@ class UnifiedWorkflowView(QWidget):
         self.insv_input.setText(str(state.get("insv", "") or ""))
         ws_target = project_dir if project_dir is not None else (state.get("output_dir", "") or None)
         self.set_project_destination(workspace_dir=ws_target, project_file=project_file)
+        saved_deliv = str(state.get("deliverables_dir") or "").strip()
+        if saved_deliv:
+            self.deliverables_dir_input.setText(saved_deliv)
 
         raw_aux = state.get("third_cameras")
         self.third_camera_configs = []
@@ -1522,12 +1589,13 @@ class UnifiedWorkflowView(QWidget):
             InfoBar.error(title=tr("Chunking Failed"), content=str(e), parent=self, duration=6000)
 
     def _action_export_from_project(self, project_dir=None):
-        from PyQt6.QtWidgets import QFileDialog, QDialog, QDialogButtonBox, QScrollArea, QWidget, QVBoxLayout as _V
+        from PyQt6.QtWidgets import QFileDialog, QDialog, QDialogButtonBox, QScrollArea, QWidget, QVBoxLayout as _V, QHBoxLayout as _H
+        from raven_app.lichtfeld_mcap_export import inspect_lichtfeld_mcap_sources
         from raven_app.project import (
             EXPORT_FORMATS, EXPORT_LABELS, PROJECT_FILE, audit_workspace, cleanup_workspace,
             export_from_project, is_project_path,
         )
-        from raven_app.project_archive import is_lc360_archive
+        from raven_app.project_archive import is_lc360_archive, resolve_deliverables_dir
 
         target_path: Optional[Path] = None
         if isinstance(project_dir, (str, Path)) and str(project_dir).strip():
@@ -1574,9 +1642,22 @@ class UnifiedWorkflowView(QWidget):
             return
 
         artifacts = inspect_project_artifacts(target_path)
+        has_colmap_or_poses = bool(
+            artifacts.get('has_colmap') or (artifacts.get('has_poses') and artifacts.get('has_frames'))
+        )
+        openmvs_bin = get_openmvs_bin()
+        has_openmvs_dense = bool(openmvs_bin and Path(openmvs_bin).is_file())
+        has_openmvs_mesh = bool(has_openmvs_dense and has_programs(openmvs_bin))
+        can_build_dense = bool(has_colmap_or_poses and has_openmvs_dense)
+        can_build_mesh = bool(has_colmap_or_poses and has_openmvs_mesh)
+        try:
+            mcap_info = inspect_lichtfeld_mcap_sources(target_path)
+        except Exception:
+            mcap_info = {'ready': False, 'bag_path': None, 'calib_path': None, 'has_frames_or_insv': False, 'reason': ''}
+
         dialog = QDialog(self)
         dialog.setWindowTitle(tr("Export from project"))
-        dialog.setMinimumWidth(460)
+        dialog.setMinimumWidth(560)
         box = _V(dialog)
         scroll = QScrollArea(dialog)
         scroll.setWidgetResizable(True)
@@ -1584,6 +1665,7 @@ class UnifiedWorkflowView(QWidget):
         inner = QWidget(scroll)
         inner_box = _V(inner)
         checks = {}
+        extra_steps: dict[str, Optional[str]] = {}
         availability = {
             'ply': artifacts.get('has_colored_cloud', False),
             'pcd': artifacts.get('has_colored_cloud', False),
@@ -1594,9 +1676,11 @@ class UnifiedWorkflowView(QWidget):
             'dense_las': artifacts.get('has_dense_cloud', False),
             'dense_pcd': artifacts.get('has_dense_cloud', False),
             'textured_mesh': artifacts.get('has_textured_mesh', False),
-            'colmap': artifacts.get('has_colmap', False) or (artifacts.get('has_poses', False) and artifacts.get('has_frames', False)),
-            'realityscan': artifacts.get('has_colmap', False) or (artifacts.get('has_poses', False) and artifacts.get('has_frames', False)),
-            'metashape': artifacts.get('has_colmap', False) or (artifacts.get('has_poses', False) and artifacts.get('has_frames', False)),
+            'colmap': has_colmap_or_poses,
+            'lichtfeld': has_colmap_or_poses,
+            'lichtfeld_mcap': True,
+            'realityscan': has_colmap_or_poses,
+            'metashape': has_colmap_or_poses,
             'trajectory': artifacts.get('has_trajectory', False),
             'georef': artifacts.get('has_colored_cloud', False),
             'gps': True,
@@ -1604,15 +1688,160 @@ class UnifiedWorkflowView(QWidget):
         for fmt in EXPORT_FORMATS:
             if fmt in ('lc360', 'lc360_archive'):
                 continue
-            cb = CheckBox(tr(EXPORT_LABELS[fmt]))
-            if not availability.get(fmt, True):
+            already_ready = bool(availability.get(fmt, True))
+            extra_kind: Optional[str] = None
+            if not already_ready:
+                if fmt in ('dense_ply', 'dense_laz', 'dense_las', 'dense_pcd') and can_build_dense:
+                    extra_kind = 'dense'
+                elif fmt == 'textured_mesh' and can_build_mesh:
+                    extra_kind = 'mesh' if artifacts.get('has_dense_cloud', False) else 'dense+mesh'
+
+            extra_steps[fmt] = extra_kind
+            base_label = tr(EXPORT_LABELS[fmt])
+            if extra_kind == 'dense':
+                label = f"{base_label}  ({tr('extra step: OpenMVS dense')})"
+            elif extra_kind == 'mesh':
+                label = f"{base_label}  ({tr('extra step: OpenMVS mesh')})"
+            elif extra_kind == 'dense+mesh':
+                label = f"{base_label}  ({tr('extra step: OpenMVS dense + mesh')})"
+            else:
+                label = base_label
+
+            cb = CheckBox(label)
+            if extra_kind is not None:
+                cb.setToolTip(
+                    tr("Not yet built in this project. Selecting it will run only the required OpenMVS step automatically (reusing SLAM, poses, and images) before exporting.")
+                )
+            elif not already_ready:
                 cb.setEnabled(False)
-                cb.setToolTip(tr("Not yet generated in this project. Enable it in Deliverables and run the workflow to build it without repeating completed stages."))
+                if fmt in ('dense_ply', 'dense_laz', 'dense_las', 'dense_pcd', 'textured_mesh') and not has_openmvs_dense:
+                    cb.setToolTip(tr("OpenMVS (fisheye build) was not found. Set its folder in Settings > External Tools to build dense clouds or meshes."))
+                elif fmt in ('dense_ply', 'dense_laz', 'dense_las', 'dense_pcd', 'textured_mesh') and not has_colmap_or_poses:
+                    cb.setToolTip(tr("Camera poses and frames are required before OpenMVS dense or mesh generation can run."))
+                else:
+                    cb.setToolTip(tr("Not yet generated in this project."))
             checks[fmt] = cb
             inner_box.addWidget(cb)
         inner_box.addStretch(1)
         scroll.setWidget(inner)
         box.addWidget(scroll)
+
+        build_opts_box = QWidget(dialog)
+        build_opts_layout = _V(build_opts_box)
+        build_opts_layout.setContentsMargins(4, 6, 4, 2)
+        build_opts_layout.setSpacing(6)
+
+        qual_row = _H()
+        qual_lbl = BodyLabel(tr("OpenMVS quality:"))
+        qual_combo = ComboBox(build_opts_box)
+        for q_label, q_val in DENSE_QUALITY_CHOICES:
+            qual_combo.addItem(tr(q_label), userData=q_val)
+        qual_combo.setCurrentIndex(self.dense_quality_combo.currentIndex())
+        qual_row.addWidget(qual_lbl)
+        qual_row.addWidget(qual_combo)
+        qual_row.addStretch(1)
+        build_opts_layout.addLayout(qual_row)
+
+        mesh_row_widget = QWidget(build_opts_box)
+        mesh_row = _H(mesh_row_widget)
+        mesh_row.setContentsMargins(0, 0, 0, 0)
+        mesh_fmt_lbl = BodyLabel(tr("Mesh format:"))
+        mesh_fmt_combo = ComboBox(mesh_row_widget)
+        mesh_fmt_combo.addItem("GLB", userData="glb")
+        mesh_fmt_combo.addItem("OBJ", userData="obj")
+        chk_opt_glb = CheckBox(tr("Optimize GLB (Web/Draco)"))
+        chk_opt_glb.setChecked(self.chk_dense_mesh_opt.isChecked())
+        mesh_row.addWidget(mesh_fmt_lbl)
+        mesh_row.addWidget(mesh_fmt_combo)
+        mesh_row.addWidget(chk_opt_glb)
+        mesh_row.addStretch(1)
+        build_opts_layout.addWidget(mesh_row_widget)
+
+        extra_notice_lbl = CaptionLabel("")
+        extra_notice_lbl.setWordWrap(True)
+        extra_notice_lbl.setStyleSheet("color: #fbbf24;")
+        build_opts_layout.addWidget(extra_notice_lbl)
+        build_opts_box.setVisible(False)
+        box.addWidget(build_opts_box)
+
+        lichtfeld_opts_box = QWidget(dialog)
+        lichtfeld_opts_layout = _V(lichtfeld_opts_box)
+        lichtfeld_opts_layout.setContentsMargins(4, 4, 4, 2)
+        lichtfeld_opts_layout.setSpacing(6)
+        lf_pts_row = _H()
+        lf_pts_lbl = BodyLabel(tr("Max LiDAR surfels (LichtFeld):"))
+        lf_pts_combo = ComboBox(lichtfeld_opts_box)
+        for lp_label, lp_val in (
+            ("2,000,000 (Recommended)", 2_000_000),
+            ("3,500,000 (Large scene)", 3_500_000),
+            ("1,000,000 (Low VRAM)", 1_000_000),
+            ("Unlimited", 0),
+        ):
+            lf_pts_combo.addItem(tr(lp_label), userData=lp_val)
+        lf_pts_row.addWidget(lf_pts_lbl)
+        lf_pts_row.addWidget(lf_pts_combo)
+        lf_pts_row.addStretch(1)
+        lichtfeld_opts_layout.addLayout(lf_pts_row)
+        lichtfeld_opts_box.setVisible(False)
+        box.addWidget(lichtfeld_opts_box)
+
+        mcap_opts_box = QWidget(dialog)
+        mcap_opts_layout = _V(mcap_opts_box)
+        mcap_opts_layout.setContentsMargins(4, 4, 4, 2)
+        mcap_opts_layout.setSpacing(6)
+
+        mcap_bag_row = _H()
+        mcap_bag_lbl = BodyLabel(tr("LiDAR .bag:"))
+        mcap_bag_input = LineEdit(mcap_opts_box)
+        mcap_bag_input.setPlaceholderText(tr("Auto-detected or select .bag..."))
+        if mcap_info.get('bag_path'):
+            mcap_bag_input.setText(str(mcap_info['bag_path']))
+        mcap_bag_btn = PushButton(tr("Browse"), mcap_opts_box)
+
+        def _browse_mcap_bag():
+            bag_start = mcap_bag_input.text().strip() or str(target_path.parent if is_archive else target_path)
+            picked, _ = QFileDialog.getOpenFileName(
+                dialog, tr("Select LiDAR ROS Bag (.bag)"), bag_start, tr("ROS Bag (*.bag);;All files (*.*)")
+            )
+            if picked:
+                mcap_bag_input.setText(picked)
+
+        mcap_bag_btn.clicked.connect(_browse_mcap_bag)
+        mcap_bag_row.addWidget(mcap_bag_lbl)
+        mcap_bag_row.addWidget(mcap_bag_input, 1)
+        mcap_bag_row.addWidget(mcap_bag_btn)
+        mcap_opts_layout.addLayout(mcap_bag_row)
+
+        mcap_cfg_row = _H()
+        mcap_fps_lbl = BodyLabel(tr("Frames:"))
+        mcap_fps_combo = ComboBox(mcap_opts_box)
+        for fps_label, fps_val in (
+            ("Reuse extracted frames (default)", None),
+            ("1.0 fps (from INSV)", 1.0),
+            ("2.0 fps (from INSV)", 2.0),
+            ("3.0 fps (from INSV)", 3.0),
+        ):
+            mcap_fps_combo.addItem(tr(fps_label), userData=fps_val)
+        mcap_rot_lbl = BodyLabel(tr("Orientation:"))
+        mcap_rot_combo = ComboBox(mcap_opts_box)
+        for rot_label, rot_val in (
+            ("Auto (from IMU gravity)", "auto"),
+            ("Always rotate 180°", "always"),
+            ("Never rotate", "never"),
+        ):
+            mcap_rot_combo.addItem(tr(rot_label), userData=rot_val)
+        mcap_cfg_row.addWidget(mcap_fps_lbl)
+        mcap_cfg_row.addWidget(mcap_fps_combo)
+        mcap_cfg_row.addWidget(mcap_rot_lbl)
+        mcap_cfg_row.addWidget(mcap_rot_combo)
+        mcap_opts_layout.addLayout(mcap_cfg_row)
+
+        mcap_warn_lbl = CaptionLabel("")
+        mcap_warn_lbl.setWordWrap(True)
+        mcap_warn_lbl.setStyleSheet("color: #fbbf24;")
+        mcap_opts_layout.addWidget(mcap_warn_lbl)
+        mcap_opts_box.setVisible(False)
+        box.addWidget(mcap_opts_box)
 
         cache_bytes = 0 if is_archive else audit_workspace(target_path)['totals_bytes']['caches']
         chk_clean = CheckBox(
@@ -1622,25 +1851,163 @@ class UnifiedWorkflowView(QWidget):
         chk_clean.setVisible(not is_archive)
         box.addWidget(chk_clean)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         box.addWidget(buttons)
+
+        def _update_export_dialog_state(*_args):
+            checked_extra = {
+                extra_steps[f] for f, cb in checks.items()
+                if cb.isChecked() and extra_steps.get(f) is not None
+            }
+            need_mesh_build = bool(checks['textured_mesh'].isChecked() and extra_steps.get('textured_mesh') is not None)
+            build_opts_box.setVisible(bool(checked_extra))
+            mesh_row_widget.setVisible(need_mesh_build)
+            chk_opt_glb.setEnabled(need_mesh_build and str(mesh_fmt_combo.currentData()) == "glb")
+            if 'dense+mesh' in checked_extra or ('dense' in checked_extra and 'mesh' in checked_extra):
+                extra_notice_lbl.setText(
+                    tr("Extra step required: OpenMVS will build the dense cloud and textured mesh (reusing existing SLAM, poses, and images) before exporting.")
+                )
+            elif 'mesh' in checked_extra:
+                extra_notice_lbl.setText(
+                    tr("Extra step required: OpenMVS will build the textured mesh from your cached dense cloud (no dense re-run) before exporting.")
+                )
+            elif 'dense' in checked_extra:
+                extra_notice_lbl.setText(
+                    tr("Extra step required: OpenMVS will build the dense cloud (reusing existing SLAM, poses, and images) before exporting.")
+                )
+            else:
+                extra_notice_lbl.setText("")
+
+            lf_checked = bool('lichtfeld' in checks and checks['lichtfeld'].isChecked())
+            lichtfeld_opts_box.setVisible(lf_checked)
+            mcap_checked = bool('lichtfeld_mcap' in checks and checks['lichtfeld_mcap'].isChecked())
+            mcap_opts_box.setVisible(mcap_checked)
+            bag_text = mcap_bag_input.text().strip()
+            bag_missing = mcap_checked and (not bag_text or not Path(bag_text).is_file())
+            if mcap_checked and bag_missing:
+                mcap_warn_lbl.setText(tr("Select an existing LiDAR .bag file to export the .MCAP package."))
+            elif mcap_checked and not mcap_info.get('calib_path'):
+                mcap_warn_lbl.setText(tr("Warning: rig calibration JSON was not detected; export may require calibration."))
+            else:
+                mcap_warn_lbl.setText("")
+            mcap_warn_lbl.setVisible(bool(mcap_warn_lbl.text()))
+
+            if ok_btn is not None:
+                ok_btn.setText(tr("Build & Export") if checked_extra else tr("Export"))
+                ok_btn.setEnabled(not bag_missing)
+
+        for cb in checks.values():
+            cb.stateChanged.connect(_update_export_dialog_state)
+        mesh_fmt_combo.currentIndexChanged.connect(_update_export_dialog_state)
+        mcap_bag_input.textChanged.connect(_update_export_dialog_state)
+        _update_export_dialog_state()
+
         if not dialog.exec():
             return
         chosen = [f for f, c in checks.items() if c.isChecked()]
         do_clean = chk_clean.isChecked() and not is_archive
         if not chosen and not do_clean:
             return
+
+        needs_build = any(extra_steps.get(f) is not None for f in chosen)
+        needs_async_export = needs_build or any(f in ('lichtfeld', 'lichtfeld_mcap') for f in chosen)
+        chosen_quality = str(qual_combo.currentData() or "balanced")
+        chosen_mesh_fmt = str(mesh_fmt_combo.currentData() or "glb")
+        chosen_opt_glb = bool(chk_opt_glb.isChecked() and chosen_mesh_fmt == "glb")
+        chosen_lf_max_pts = int(lf_pts_combo.currentData() if lf_pts_combo.currentData() is not None else 2_000_000)
+        chosen_mcap_bag = mcap_bag_input.text().strip()
+        chosen_mcap_fps = mcap_fps_combo.currentData()
+        chosen_mcap_rot = str(mcap_rot_combo.currentData() or "auto")
+
         errors, written = [], 0
         dest = ""
         if chosen:
-            default_export_dest = (
-                str(target_path.parent / f"{target_path.stem}_exports")
-                if is_archive else str(target_path / 'exports')
-            )
+            if is_archive:
+                if self.active_project_file is not None and target_path.resolve() == self.active_project_file and self.deliverables_dir_input.text().strip():
+                    default_export_dest = self.deliverables_dir_input.text().strip()
+                else:
+                    default_export_dest = str(resolve_deliverables_dir(target_path))
+            else:
+                default_export_dest = str(target_path / 'exports')
             dest = QFileDialog.getExistingDirectory(self, tr("Destination folder"), default_export_dest)
             if not dest:
                 return
+
+        if needs_async_export:
+            if self.runner.is_busy:
+                InfoBar.warning(
+                    title=tr("Workflow busy"),
+                    content=tr("Wait for the active job to finish before starting an on-demand build & export."),
+                    parent=self, duration=5000,
+                )
+                return
+            args = [
+                "export",
+                "--project", str(target_path),
+                "--formats", *chosen,
+                "--dest", str(dest),
+            ]
+            if needs_build:
+                args.extend([
+                    "--build-missing",
+                    "--dense-quality", chosen_quality,
+                    "--mesh-format", chosen_mesh_fmt,
+                ])
+                if chosen_opt_glb:
+                    args.append("--optimize-glb")
+            if 'lichtfeld' in chosen:
+                args.extend(["--lichtfeld-max-points", str(chosen_lf_max_pts)])
+            if 'lichtfeld_mcap' in chosen:
+                if chosen_mcap_bag:
+                    args.extend(["--mcap-bag", chosen_mcap_bag])
+                if chosen_mcap_fps is not None:
+                    args.extend(["--mcap-fps", str(chosen_mcap_fps)])
+                args.extend(["--mcap-rotate-180", chosen_mcap_rot])
+            if do_clean:
+                args.append("--clean-caches")
+
+            self._pending_export_job = {
+                "dest": str(dest),
+                "formats": list(chosen),
+                "target": str(target_path),
+            }
+            self._dynamic_stages = []
+            self._rebuild_dynamic_step_rows([])
+            self.overall_progress_bar.setValue(0)
+            self.overall_progress_label.setText(tr("Overall progress: 0%"))
+            self.eta_label.setText(tr("Building & exporting...") if needs_build else tr("Exporting LichtFeld Studio package..."))
+            self.log_console.clear()
+            log_path = make_run_log_path(str(dest), f"{target_path.stem}_export")
+            initial_msg = (
+                f">>> Building & Exporting Deliverables: {' '.join(args)}"
+                if needs_build
+                else f">>> Exporting LichtFeld Studio Package: {' '.join(args)}"
+            )
+            if self.runner.start_job(
+                args,
+                log_path=log_path,
+                initial_log=initial_msg,
+            ):
+                self._current_log_path = log_path
+                InfoBar.info(
+                    title=tr("Building & Exporting") if needs_build else tr("Exporting LichtFeld Studio"),
+                    content=(
+                        tr("Running only the required extra OpenMVS step(s); existing stages are reused.")
+                        if needs_build
+                        else tr("Packaging LichtFeld Studio output(s) in background. See progress in console.")
+                    ),
+                    orient=Qt.Orientation.Horizontal,
+                    position=InfoBarPosition.TOP,
+                    duration=5000,
+                    parent=self,
+                )
+            else:
+                self._pending_export_job = None
+            return
+
+        if chosen:
             groups: list[list[str]] = []
             for group_keys in (('ply', 'pcd', 'laz', 'las'), ('dense_ply', 'dense_laz', 'dense_las', 'dense_pcd')):
                 batch = [f for f in chosen if f in group_keys]
@@ -2365,9 +2732,22 @@ class UnifiedWorkflowView(QWidget):
             else:
                 lbl.setVisible(False)
 
-        _set_badge(self.badge_ply, artifacts.get("has_colored_ply", False))
-        _set_badge(self.badge_pcd, artifacts.get("has_colored_pcd", False))
-        _set_badge(self.badge_colmap, artifacts.get("has_colmap", False))
+        ext_info = artifacts.get("external_deliverables") or {}
+        _set_badge(
+            self.badge_ply,
+            artifacts.get("has_colored_ply", False),
+            tr("✓ Exported") if ext_info.get("has_ply") else tr("✓ In project"),
+        )
+        _set_badge(
+            self.badge_pcd,
+            artifacts.get("has_colored_pcd", False),
+            tr("✓ Exported") if ext_info.get("has_pcd") else tr("✓ In project"),
+        )
+        _set_badge(
+            self.badge_colmap,
+            artifacts.get("has_colmap", False),
+            tr("✓ Exported") if ext_info.get("has_colmap") else tr("✓ In project"),
+        )
         dq = artifacts.get("dense_quality")
         _set_badge(
             self.badge_dense,
@@ -2377,11 +2757,18 @@ class UnifiedWorkflowView(QWidget):
         mesh_label = tr("✓ In project")
         if artifacts.get("has_textured_mesh"):
             ext = str(artifacts.get("textured_mesh_ext") or "glb").upper()
-            mesh_label = (
-                tr("✓ In project ({ext} · Draco)").format(ext=ext)
-                if artifacts.get("has_optimized_glb")
-                else tr("✓ In project ({ext})").format(ext=ext)
-            )
+            if ext_info.get("has_textured_mesh"):
+                mesh_label = (
+                    tr("✓ Exported ({ext} · Draco)").format(ext=ext)
+                    if artifacts.get("has_optimized_glb")
+                    else tr("✓ Exported ({ext})").format(ext=ext)
+                )
+            else:
+                mesh_label = (
+                    tr("✓ In project ({ext} · Draco)").format(ext=ext)
+                    if artifacts.get("has_optimized_glb")
+                    else tr("✓ In project ({ext})").format(ext=ext)
+                )
         _set_badge(self.badge_mesh, artifacts.get("has_textured_mesh", False), mesh_label)
 
         # Update active project banner in Section 1
@@ -2662,6 +3049,9 @@ class UnifiedWorkflowView(QWidget):
             args.extend(["--output", out])
         if self.active_project_file is not None:
             args.extend(["--project", str(self.active_project_file)])
+            deliv_override = self.deliverables_dir_input.text().strip()
+            if deliv_override:
+                args.extend(["--deliverables-dir", deliv_override])
 
         if insv and Path(insv).is_file():
             args.extend(["--insv", insv])
@@ -2807,8 +3197,12 @@ class UnifiedWorkflowView(QWidget):
     def _on_job_started(self):
         self.btn_run.setEnabled(False)
         self.btn_cancel.setEnabled(True)
-        self.status_title.setText(tr("Status: Workflow Running"))
-        self.status_desc.setText(tr("Executing active pipeline steps and reusing cached project stages."))
+        if self._pending_export_job is not None:
+            self.status_title.setText(tr("Status: Building & Exporting Deliverables"))
+            self.status_desc.setText(tr("Running only the required extra step(s) and exporting to the destination folder."))
+        else:
+            self.status_title.setText(tr("Status: Workflow Running"))
+            self.status_desc.setText(tr("Executing active pipeline steps and reusing cached project stages."))
         self._workflow_started_at = time.monotonic()
         self._stage_started_at = None
         self._current_stage = 0
@@ -2830,6 +3224,9 @@ class UnifiedWorkflowView(QWidget):
         self.btn_run.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self._progress_timer.stop()
+
+        export_job = self._pending_export_job
+        self._pending_export_job = None
 
         if code == 0:
             if self._active_step_id:
@@ -2853,6 +3250,26 @@ class UnifiedWorkflowView(QWidget):
                 )
             else:
                 self.current_step_label.setText(tr("All workflow steps completed"))
+
+            if export_job is not None:
+                self.status_title.setText(tr("Status: Export Completed"))
+                msg = tr("Exported {n} deliverable type(s) to {dest}").format(
+                    n=len(export_job["formats"]), dest=export_job["dest"]
+                )
+                self.status_desc.setText(msg)
+                InfoBar.success(
+                    title=tr("Export finished"),
+                    content=msg,
+                    orient=Qt.Orientation.Horizontal,
+                    position=InfoBarPosition.TOP,
+                    duration=6000,
+                    parent=self,
+                )
+                self._refresh_execution_plan_preview()
+                ws = self.active_workspace_dir()
+                self.project_run_completed.emit(str(self.active_project_file or (ws if ws is not None else "")))
+                return
+
             self.status_title.setText(tr("Status: Completed Successfully"))
             if self.active_project_file is not None:
                 msg = tr("Project '{name}' updated with all deliverables.").format(name=self.active_project_file.name)
@@ -2884,7 +3301,7 @@ class UnifiedWorkflowView(QWidget):
             current = tr(active_s['label']) if active_s else tr("preparation")
             self.status_desc.setText(tr("Failed during {step}. Check the saved log below.").format(step=current))
             InfoBar.error(
-                title=tr("Workflow Failed"),
+                title=tr("Export failed") if export_job is not None else tr("Workflow Failed"),
                 content=tr("Execution exited with code {code}.", code=code),
                 orient=Qt.Orientation.Horizontal,
                 position=InfoBarPosition.TOP,
@@ -3409,7 +3826,12 @@ class UnifiedWorkflowView(QWidget):
         self.vulkan_chk.setToolTip(tr("This setting accelerates point-cloud colorization. Choose the RF-DETR mask backend separately above."))
         self.process_gps_chk.setText(tr("Automatically georeference using INSV GPS (when available)"))
         self.output_title.setText(tr("3. Deliverables of this run"))
-        self.output_subtitle.setText(tr("Completed stages and deliverables are stored in your .lc360 project file and reused automatically on future runs."))
+        self.output_subtitle.setText(tr("Reusable project data is saved inside your .lc360 file. Final deliverables (PLY/PCD, 3DGS dataset, dense cloud, mesh) are written to the deliverables folder next to it."))
+        self.deliverables_dir_label.setText(tr("Deliverables folder:"))
+        if self.active_project_file is None:
+            self.deliverables_dir_input.setPlaceholderText(tr("Folder where final PLY, 3DGS, dense cloud, and mesh are written..."))
+        self.btn_browse_deliverables.setText(tr("Browse"))
+        self.btn_open_deliverables.setToolTip(tr("Open deliverables folder"))
         self.chk_ply.setText(tr("Export Colored Point Cloud (.PLY)"))
         self.chk_pcd.setText(tr("Export Colored Point Cloud (.PCD)"))
         self.chk_colmap.setText(tr("Metric-Scaled 3DGS COLMAP Dataset"))
@@ -3430,6 +3852,8 @@ class UnifiedWorkflowView(QWidget):
         self.chk_gps_geojson.setText(tr("GeoJSON"))
         self.chk_gps_gpx.setText(tr("GPX"))
         self.chk_gps_csv.setText(tr("CSV"))
+        self.btn_export_project.setText(tr("Export from project..."))
+        self.btn_export_project.setToolTip(tr("Write PCD, LAZ/LAS, georeferenced cloud, GPS track, trajectory, LichtFeld Studio LiDAR dataset or .MCAP from an existing project."))
         self.btn_run.setText(tr("Start Unified Workflow"))
         self.btn_cancel.setText(tr_button("Cancel & Save"))
         self.log_title.setText(tr("Live Workflow Execution Console"))

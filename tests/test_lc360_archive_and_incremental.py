@@ -112,13 +112,20 @@ def test_single_file_lc360_archive_deduplicates_media_and_validates(tmp_path, mo
         decoded = cv2.imdecode(img_buf, cv2.IMREAD_COLOR)
         assert float(decoded.mean()) > 180.0
 
-        # Verify smart compression: JPEGs and PLYs stored uncompressed, JSON deflated
+        # Verify smart compression: JPEGs/thumbnail stored uncompressed, PLYs & JSON deflated
         assert zf.getinfo("images/cam0/frame_000001.jpg").compress_type == zipfile.ZIP_STORED
-        assert zf.getinfo("cloud/cloud_colorized.ply").compress_type == zipfile.ZIP_STORED
+        assert zf.getinfo("cloud/cloud_colorized.ply").compress_type == zipfile.ZIP_DEFLATED
         assert zf.getinfo("project.json").compress_type == zipfile.ZIP_DEFLATED
+        assert "thumbnail.png" in names
+        assert zf.getinfo("thumbnail.png").compress_type == zipfile.ZIP_STORED
+
+    # Read embedded thumbnail without unpacking
+    thumb = pa.read_lc360_thumbnail(archive)
+    assert thumb is not None and thumb.startswith(b"\x89PNG")
 
     # Inspect archive without extracting
     info = pa.inspect_lc360_archive(archive)
+    assert info["artifacts"]["has_thumbnail"]
     assert info["artifacts"]["has_colored_ply"]
     assert info["artifacts"]["has_colmap"]
     assert info["artifacts"]["has_frames"]
@@ -267,8 +274,9 @@ def test_day1_ply_3dgs_then_day2_dense_mesh_reuses_all_stages_even_without_raw_i
     monkeypatch.setattr(glb_opt, "optimize_glb", fake_glb_opt)
 
     project_file = tmp_path / "RiverMall.lc360"
+    ext_deliv = tmp_path / "RiverMall_deliverables"
 
-    # DAY 1: Only PLY + 3DGS dataset
+    # DAY 1: Only PLY + 3DGS dataset -> final outputs go OUTSIDE .lc360 in RiverMall_deliverables/
     rc1 = workflow.execute_unified_workflow(
         bag, video, output,
         project_file=project_file,
@@ -281,6 +289,12 @@ def test_day1_ply_3dgs_then_day2_dense_mesh_reuses_all_stages_even_without_raw_i
     assert project_file.is_file() and pa.is_lc360_archive(project_file)
     assert calls == {"sync": 1, "colorize": 1, "colmap": 1, "openmvs": 0, "glb_opt": 0}
     assert not list(output.glob("colmap_3dgs.previous-*"))
+    assert (ext_deliv / "cloud_colorized.ply").is_file()
+    assert (ext_deliv / "colmap_3dgs" / "sparse" / "0" / "images.txt").is_file()
+    with zipfile.ZipFile(project_file, "r") as zf:
+        z1 = set(zf.namelist())
+        assert not any(n.startswith(("mesh/", "georef/")) for n in z1)
+        assert not any(n.startswith("cloud/") and n.endswith(".pcd") for n in z1)
 
     # DAY 2A (with raw inputs still present): Add Dense + Unoptimized GLB Mesh -> ZERO upstream re-runs!
     rc2 = workflow.execute_unified_workflow(
@@ -295,6 +309,13 @@ def test_day1_ply_3dgs_then_day2_dense_mesh_reuses_all_stages_even_without_raw_i
     assert calls == {"sync": 1, "colorize": 1, "colmap": 1, "openmvs": 1, "glb_opt": 0}
     art2 = pa.inspect_lc360_archive(project_file)["artifacts"]
     assert art2["has_dense_cloud"] and art2["has_textured_mesh"] and not art2["has_optimized_glb"]
+    assert (ext_deliv / "dense" / "dense_fused.ply").is_file()
+    assert (ext_deliv / "mesh" / "mesh_textured.glb").is_file()
+    with zipfile.ZipFile(project_file, "r") as zf:
+        z2 = set(zf.namelist())
+        assert "cloud/dense_fused.ply" in z2
+        assert "cloud/dense_photo.ply" not in z2  # no redundant duplicate dense cloud
+        assert not any(n.startswith("mesh/") for n in z2)  # final mesh stays external!
 
     # DAY 2B: Turn on ONLY Optimize GLB -> OpenMVS is NOT re-run, ONLY glb_optimize runs!
     rc3 = workflow.execute_unified_workflow(
@@ -308,6 +329,7 @@ def test_day1_ply_3dgs_then_day2_dense_mesh_reuses_all_stages_even_without_raw_i
     assert rc3 == 0
     assert calls == {"sync": 1, "colorize": 1, "colmap": 1, "openmvs": 1, "glb_opt": 1}
     assert pa.inspect_lc360_archive(project_file)["artifacts"]["has_optimized_glb"]
+    assert (ext_deliv / "mesh" / "mesh_textured.glb").read_bytes() == b"glTF-draco-optimized"
 
     # DAY 2C: Delete raw bag, raw video, and workspace folder -> open ONLY the .lc360 file and build High Dense + PCD!
     import shutil
@@ -325,9 +347,14 @@ def test_day1_ply_3dgs_then_day2_dense_mesh_reuses_all_stages_even_without_raw_i
     assert calls["sync"] == 1 and calls["colorize"] == 1 and calls["openmvs"] == 2
     art4 = pa.inspect_lc360_archive(project_file)["artifacts"]
     assert art4["has_colored_pcd"] and art4["has_dense_cloud"] and art4["dense_quality"] == "high"
+    assert (ext_deliv / "cloud_colorized.pcd").is_file()
     assert validate_project(project_file).ok
+    with zipfile.ZipFile(project_file, "r") as zf:
+        z4 = set(zf.namelist())
+        assert not any(n.startswith("cloud/") and n.endswith(".pcd") for n in z4)
+        assert not any(n.startswith("mesh/") for n in z4)
 
-    # Extract dense_ply and textured_mesh directly from the updated .lc360 archive
+    # Extract dense_ply and textured_mesh via export_from_project (resolves external mesh seamlessly)
     exp = lc_project.export_from_project(project_file, ["dense_ply", "textured_mesh"], dest=tmp_path / "day2_out", log=lambda *_: None)
     assert Path(exp["dense_ply"][0]).is_file()
     assert Path(exp["textured_mesh"][0]).name == "mesh_textured.glb"
@@ -733,15 +760,25 @@ def test_archive_preserves_gps_georef_dynamic_filter_colmap_report_and_dt_sync(t
         encoding="utf-8",
     )
 
+    # Default pack keeps reusable GPS/dynamic_filter/COLMAP/thumbnail and excludes redundant LAZ/PCD/mesh bakes
     archive = pa.pack_lc360_archive(ws, tmp_path / "Complete.lc360", log=lambda *_: None)
     with zipfile.ZipFile(archive, "r") as zf:
         znames = set(zf.namelist())
         assert "cameras/colmap_sparse/points3D.bin" in znames
         assert "cameras/colmap_sparse/points3D.txt" not in znames
+        assert "thumbnail.png" in znames
+        assert "georef/cloud_georef.laz" not in znames
     info = pa.inspect_lc360_archive(archive)
     assert info["artifacts"]["has_gps"]
 
-    unpacked = pa.open_lc360_workspace(archive, force_refresh=True)
+    # Legacy opt-in pack preserves deliverable bakes too
+    archive_full = pa.pack_lc360_archive(
+        ws, tmp_path / "CompleteWithBakes.lc360", include_deliverable_bakes=True, include_mesh=True, log=lambda *_: None
+    )
+    with zipfile.ZipFile(archive_full, "r") as zf:
+        assert "georef/cloud_georef.laz" in set(zf.namelist())
+
+    unpacked = pa.open_lc360_workspace(archive_full, force_refresh=True)
     assert (unpacked / "deliverables" / "gps" / "track.gpx").is_file()
     assert (unpacked / "deliverables" / "cloud_georef.laz").is_file()
     assert (unpacked / "dynamic_filter" / "report.json").is_file()
@@ -834,3 +871,203 @@ def test_mesh_from_dense_cloud_reuses_dense_ply_without_densify_binary(tmp_path,
     assert report["mesh"]["optimized"] is True
     assert (dense_dir / "mesh_textured.glb").is_file()
     assert not (dense_dir / "work").exists()
+
+
+def test_fast_metadata_only_save_noop_and_update(tmp_path, monkeypatch):
+    """Verify Ctrl+S metadata-only updates skip no-ops and patch JSON without repacking media/clouds."""
+    monkeypatch.setenv("LC360_WORKSPACE_CACHE", str(tmp_path / "cache"))
+    ws = _build_rich_workspace(tmp_path / "meta_ws")
+    archive = pa.pack_lc360_archive(ws, tmp_path / "MetaProject.lc360", workspace_state={"fps": 2.0}, log=lambda *_: None)
+    unpacked = pa.open_lc360_workspace(archive)
+
+    # Identical state -> no-op, archive mtime untouched
+    mtime_before = archive.stat().st_mtime_ns
+    _, changed_noop = pa.update_lc360_metadata(
+        archive, workspace_state={"fps": 2.0, "output_dir": str(unpacked)}, workspace_dir=unpacked
+    )
+    assert not changed_noop
+    assert archive.stat().st_mtime_ns == mtime_before
+
+    # Changed state -> patches workspace.json & project.json metadata while preserving all binary assets
+    _, changed_real = pa.update_lc360_metadata(
+        archive,
+        workspace_state={"fps": 1.25, "output_dir": str(unpacked)},
+        manifest_updates={"dt_sync_seconds": 0.75},
+        workspace_dir=unpacked,
+    )
+    assert changed_real
+    assert pa.is_workspace_synced_to_archive(unpacked, archive)
+    assert lc_project.load_workspace_state(archive)["fps"] == 1.25
+    info = pa.inspect_lc360_archive(archive)
+    assert info["manifest"]["dt_sync_seconds"] == pytest.approx(0.75)
+    assert info["artifacts"]["has_colored_ply"] and info["artifacts"]["image_count"] == 2
+    assert validate_project(archive).ok
+
+
+def test_project_storage_stats_and_reduce_size(tmp_path, monkeypatch):
+    """Verify LichtFeld-inspired storage breakdown, cleanup planning, and archive compaction."""
+    monkeypatch.setenv("LC360_WORKSPACE_CACHE", str(tmp_path / "cache"))
+    ws = _build_rich_workspace(tmp_path / "bloated_ws")
+    # Add large repetitive PLY cloud + redundant PCD + georef + dense + mesh so compaction savings are real
+    rng = np.random.default_rng(7)
+    big_pts = np.zeros((25000, 3), dtype=np.float32)
+    big_pts[:, 0] = np.arange(25000, dtype=np.float32) * 0.001
+    big_rgb = np.full((25000, 3), 128, dtype=np.uint8)
+    write_ply(ws / "deliverables" / "cloud_colorized.ply", big_pts, big_rgb)
+    (ws / "deliverables" / "cloud_colorized.pcd").write_bytes(b"PCD_DATA" * 4000)
+    (ws / "deliverables" / "cloud_georef.laz").write_bytes(b"LAZ_DATA" * 4000)
+    dense_dir = ws / "colmap_3dgs" / "dense_openmvs"
+    dense_dir.mkdir(parents=True, exist_ok=True)
+    write_ply(dense_dir / "dense_fused.ply", big_pts[:5000], big_rgb[:5000])
+    (dense_dir / "mesh.ply").write_bytes(b"MESH_PLY" * 3000)
+    (dense_dir / "mesh_textured.glb").write_bytes(b"GLB_DATA" * 3000)
+    (dense_dir / "report.json").write_text(json.dumps({"quality": "balanced"}), encoding="utf-8")
+
+    # Simulate a legacy bloated archive (uncompressed PLY + embedded bakes + embedded mesh)
+    bloated = pa.pack_lc360_archive(
+        ws,
+        tmp_path / "Bloated.lc360",
+        include_mesh=True,
+        include_deliverable_bakes=True,
+        compress_clouds=False,
+        log=lambda *_: None,
+    )
+    stats = pa.project_storage_stats(bloated)
+    assert stats["stored_ply_bytes"] > 0
+    assert stats["categories"]["redundant_bakes"]["file_count"] == 2
+    assert stats["categories"]["mesh"]["file_count"] == 2
+    assert stats["categories"]["dense"]["file_count"] >= 2
+
+    plan = pa.plan_reduce_lc360_size(bloated)
+    assert plan["recommended_savings_bytes"] > 0
+    assert plan["options"]["drop_redundant_bakes"]["recommended"]
+    assert plan["options"]["drop_mesh"]["recommended"]
+    assert plan["options"]["recompress_clouds"]["recommended"]
+
+    # Compact to copy keeping dense/slam/images/masks
+    compact_copy = tmp_path / "Bloated-compact.lc360"
+    res = pa.reduce_lc360_size(
+        bloated,
+        dest_archive=compact_copy,
+        drop_redundant_bakes=True,
+        drop_mesh=True,
+        recompress_clouds=True,
+        log=lambda *_: None,
+    )
+    assert res["after_bytes"] < res["before_bytes"]
+    assert res["freed_bytes"] > 0
+    assert validate_project(compact_copy).ok
+    with zipfile.ZipFile(compact_copy, "r") as zf:
+        cnames = set(zf.namelist())
+        assert not any(n.startswith(("mesh/", "georef/")) for n in cnames)
+        assert not any(n.startswith("cloud/") and n.endswith(".pcd") for n in cnames)
+        assert zf.getinfo("cloud/cloud_colorized.ply").compress_type == zipfile.ZIP_DEFLATED
+        assert "cloud/dense_fused.ply" in cnames
+
+    # Compact in place also dropping dense + slam
+    res2 = pa.reduce_lc360_size(
+        compact_copy,
+        drop_redundant_bakes=True,
+        drop_mesh=True,
+        drop_dense=True,
+        drop_slam=True,
+        recompress_clouds=True,
+        log=lambda *_: None,
+    )
+    assert res2["after_bytes"] < res["after_bytes"]
+    rep2 = validate_project(compact_copy)
+    assert rep2.ok and rep2.level == 2
+
+
+def test_export_from_project_builds_missing_dense_and_mesh_on_demand(tmp_path, monkeypatch):
+    """Verify export_from_project(..., build_missing=True) runs ONLY missing OpenMVS dense/mesh steps."""
+    import raven_app.openmvs_dense as od
+    import raven_app.glb_optimize as glb_opt
+
+    monkeypatch.setenv("LC360_WORKSPACE_CACHE", str(tmp_path / "ws_cache"))
+    ws = _build_rich_workspace(tmp_path / "day1_ws")
+    archive = pa.pack_lc360_archive(ws, tmp_path / "Day1Only.lc360", log=lambda *_: None)
+    assert not pa.inspect_lc360_archive(archive)["artifacts"]["has_dense_cloud"]
+
+    fake_bin = tmp_path / "DensifyPointCloud.exe"
+    fake_bin.write_bytes(b"exe")
+    monkeypatch.setattr("raven_app.config.get_openmvs_bin", lambda: fake_bin)
+
+    calls = {"dense": 0, "mesh_only": 0, "glb_opt": 0}
+
+    def fake_densify(colmap_dir, binary, *, quality="balanced", mesh=None, optimize_glb=False, **kwargs):
+        calls["dense"] += 1
+        out = Path(colmap_dir) / "dense_openmvs"
+        out.mkdir(parents=True, exist_ok=True)
+        pts = np.array([[0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 2.0, 1.0]])
+        rgb = np.full((3, 3), 180, np.uint8)
+        write_ply(out / "dense_fused.ply", pts, rgb)
+        rep = {"quality": quality, "mode": "fused"}
+        if mesh:
+            (out / "mesh.ply").write_bytes(b"ply\n")
+            (out / f"mesh_textured.{mesh}").write_bytes(b"glTF-raw")
+            rep["mesh"] = {"faces": 16, "area_m2": 2.0, "optimized": bool(optimize_glb)}
+        (out / "report.json").write_text(json.dumps(rep), encoding="utf-8")
+        return rep
+
+    def fake_mesh_only(colmap_dir, binary, *, quality="balanced", mesh="glb", optimize_glb=False, **kwargs):
+        calls["mesh_only"] += 1
+        out = Path(colmap_dir) / "dense_openmvs"
+        (out / "mesh.ply").write_bytes(b"ply\n")
+        (out / f"mesh_textured.{mesh}").write_bytes(b"OBJ-mesh-content" if mesh == "obj" else b"glTF-raw")
+        if mesh == "obj":
+            (out / "mesh_textured.mtl").write_text("newmtl mat\n", encoding="utf-8")
+        rep = json.loads((out / "report.json").read_text(encoding="utf-8"))
+        rep["reused_dense_cloud"] = True
+        rep["mesh"] = {"faces": 20, "area_m2": 2.5, "optimized": bool(optimize_glb)}
+        (out / "report.json").write_text(json.dumps(rep), encoding="utf-8")
+        return rep
+
+    def fake_glb_opt(path, **kwargs):
+        calls["glb_opt"] += 1
+        Path(path).write_bytes(b"glTF-draco-optimized")
+        return {"optimized": True}
+
+    monkeypatch.setattr(od, "densify_openmvs", fake_densify)
+    monkeypatch.setattr(od, "mesh_from_dense_cloud", fake_mesh_only)
+    monkeypatch.setattr(glb_opt, "optimize_glb", fake_glb_opt)
+
+    # First export: builds dense cloud + GLB mesh + Draco optimization, exports to out1, syncs dense cache to .lc360
+    out1 = tmp_path / "export_out_1"
+    made1 = lc_project.export_from_project(
+        archive,
+        ["dense_ply", "textured_mesh"],
+        dest=out1,
+        build_missing=True,
+        dense_quality="balanced",
+        mesh_format="glb",
+        optimize_glb=True,
+        log=lambda *_: None,
+    )
+    assert calls == {"dense": 1, "mesh_only": 0, "glb_opt": 0}  # fake_densify handled mesh+opt inline
+    assert (out1 / "dense_fused.ply").is_file()
+    assert (out1 / "mesh_textured.glb").is_file()
+    assert Path(made1["textured_mesh"][0]).name == "mesh_textured.glb"
+    with zipfile.ZipFile(archive, "r") as zf:
+        znames = set(zf.namelist())
+        assert "cloud/dense_fused.ply" in znames
+        assert not any(n.startswith("mesh/") for n in znames)
+    assert validate_project(archive).ok
+
+    # Second export (OBJ mesh + dense PCD after clearing cache): reuses cached dense_fused.ply, ZERO densify re-runs!
+    pa.clean_workspace_cache()
+    out2 = tmp_path / "export_out_2"
+    made2 = lc_project.export_from_project(
+        archive,
+        ["dense_pcd", "textured_mesh"],
+        dest=out2,
+        build_missing=True,
+        dense_quality="balanced",
+        mesh_format="obj",
+        log=lambda *_: None,
+    )
+    assert calls == {"dense": 1, "mesh_only": 1, "glb_opt": 0}
+    assert (out2 / "dense_fused.pcd").is_file()
+    assert (out2 / "mesh_textured.obj").is_file()
+    assert (out2 / "mesh_textured.mtl").is_file()
+    assert len(made2["textured_mesh"]) >= 2

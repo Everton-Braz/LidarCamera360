@@ -348,6 +348,7 @@ def parse(argv=None):
     wf.add_argument('--secondary-insv', dest='secondary_insv', type=optional_path, nargs='?', const=None, default=None, help='Optional secondary .insv file for dual-file cameras (Insta360 ONE RS 360)')
     wf.add_argument('--output',type=optional_path,default=None,help='Output directory for deliverables (optional when --project is given)')
     wf.add_argument('--project',dest='project_file',type=optional_path,default=None,help='Single-file .lc360 project archive to load and update')
+    wf.add_argument('--deliverables-dir',dest='deliverables_dir',type=optional_path,default=None,help='External folder for final deliverables when using --project (default: <project_stem>_deliverables)')
     wf.add_argument('--scanner', '--preset', choices=['auto', 'raven', 'eagle'], default='auto', help='Scanner preset (auto, raven, eagle)')
     wf.add_argument('--lidar-topic', default=None, help='LiDAR topic (default: auto-detected)')
     wf.add_argument('--imu-topic', default=None, help='IMU topic (default: auto-detected)')
@@ -435,13 +436,31 @@ def parse(argv=None):
     feedback.add_argument('--export-bundle', type=Path, default=None, help='Export diagnostic zip bundle to file')
 
     # Project export & workspace cleanup
-    exp = sub.add_parser('export', help='Export extra formats (.lc360 package, PCD, LAZ/LAS, dense, COLMAP, RealityScan, Metashape, georef, GPS, trajectory) from a project')
-    exp.add_argument('--project', type=Path, required=True, help='Output folder of a workflow run (contains project.json)')
+    exp = sub.add_parser('export', help='Export extra formats (.lc360 package, PCD, LAZ/LAS, dense, COLMAP, LichtFeld, RealityScan, Metashape, georef, GPS, trajectory) from a project')
+    exp.add_argument('--project', type=Path, required=True, help='Single-file .lc360 project or workspace folder (contains project.json)')
     exp.add_argument('--formats', nargs='+', required=True,
-                     help='lc360 pcd laz las dense_laz dense_las dense_pcd colmap realityscan metashape georef gps trajectory')
+                     help='lc360 pcd laz las dense_ply dense_laz dense_las dense_pcd textured_mesh colmap lichtfeld lichtfeld_mcap realityscan metashape georef gps trajectory')
     exp.add_argument('--dest', type=Path, default=None, help='Destination folder (default: <project>/exports)')
     exp.add_argument('--camera-selection', type=Path, default=None,
                      help='Optional camera_selection.json to filter exported COLMAP/3DGS images')
+    exp.add_argument('--build-missing', action='store_true', default=False,
+                     help='Automatically run only the missing OpenMVS dense/mesh step(s) needed for the requested formats')
+    exp.add_argument('--dense-quality', choices=('draft', 'balanced', 'high', 'full'), default='balanced',
+                     help='OpenMVS quality when --build-missing builds dense cloud or mesh (default: balanced)')
+    exp.add_argument('--mesh-format', choices=('glb', 'obj'), default='glb',
+                     help='Textured mesh format when building or exporting textured_mesh (default: glb)')
+    exp.add_argument('--optimize-glb', action='store_true', default=False,
+                     help='Compress exported/built GLB mesh with Draco geometry and WebP textures')
+    exp.add_argument('--lichtfeld-max-points', type=int, default=2_000_000,
+                     help='Maximum LiDAR seed surfels for lichtfeld export (0 = unlimited, default: 2000000)')
+    exp.add_argument('--mcap-bag', type=Path, default=None,
+                     help='Override input .bag path for lichtfeld_mcap export')
+    exp.add_argument('--mcap-fps', type=float, default=None,
+                     help='Optional INSV frame extraction FPS for lichtfeld_mcap export (default: reuse existing frames)')
+    exp.add_argument('--mcap-rotate-180', choices=('auto', 'always', 'never'), default='auto',
+                     help='Rotate upside-down fisheye frames by 180 deg for lichtfeld_mcap export (default: auto)')
+    exp.add_argument('--clean-caches', action='store_true', default=False,
+                     help='Prune intermediate caches from a folder workspace after export')
     clean = sub.add_parser('clean', help='Audit or prune intermediate processing caches from a workflow output folder while keeping core .lc360 assets')
     clean.add_argument('--project', type=Path, required=True, help='Output folder of a workflow run')
     clean.add_argument('--dry-run', action='store_true', help='Report what would be removed and disk space freed without deleting anything')
@@ -518,6 +537,65 @@ def parse(argv=None):
     photo.add_argument('--output', type=Path, default=None, help='Default: <colmap>/<program>')
     photo.add_argument('--open', action='store_true', help='Open the result in the installed program')
 
+    lfs = sub.add_parser('lichtfeld-export',
+                         help='Export a COLMAP dataset tailored for LichtFeld Studio (--profile lidar)')
+    lfs.add_argument('--colmap', type=Path, required=True, help='The colmap_3dgs folder of a run')
+    lfs.add_argument('--output', type=Path, default=None, help='Default: <colmap>/lichtfeld')
+    lfs.add_argument('--max-points', type=int, default=2_000_000,
+                     help='Maximum LiDAR seed points via voxel downsampling (0 disables, default: 2000000)')
+    lfs.add_argument('--voxel-size', type=float, default=None,
+                     help='Optional explicit voxel size in meters before capping')
+    lfs.add_argument('--no-visual-anchors', action='store_true',
+                     help='Skip exporting sparse/0/points3D_visual.ply Zone-B visual landmarks')
+    lfs.add_argument('--no-masks', action='store_true',
+                     help='Skip copying/linking image masks')
+
+    lfs_mcap = sub.add_parser(
+        'lichtfeld-mcap-export',
+        help='Export Raven .bag + synced 360 frames as a Tersus-compatible MCAP for LichtFeld Studio LiDAR SLAM',
+    )
+    lfs_mcap.add_argument('--project', type=Path, required=True,
+                          help='LidarCamera360 project folder (or path to .bag)')
+    lfs_mcap.add_argument('--bag', type=Path, default=None, help='Override input .bag path')
+    lfs_mcap.add_argument('--calib', type=Path, default=None, help='Override calibration JSON path')
+    lfs_mcap.add_argument('--images', type=Path, default=None, help='Override images/ directory (with frames.json)')
+    lfs_mcap.add_argument('--dt-sync', type=float, default=None, help='Override dt_sync_seconds')
+    lfs_mcap.add_argument('--masks-dir', type=Path, default=None,
+                          help='Override masks/ directory containing cam0/ and cam1/ PNG masks')
+    lfs_mcap.add_argument('--insv', type=Path, default=None,
+                          help='Optional .insv video path to extract frames directly')
+    lfs_mcap.add_argument('--insv-secondary', type=Path, default=None,
+                          help='Optional secondary _10_.insv file for dual-file Insta360 rigs')
+    lfs_mcap.add_argument('--fps', type=float, default=None,
+                          help='Extract frames directly from .insv at this FPS (e.g. 2.0 or 3.0) instead of reusing images/frames.json')
+    lfs_mcap.add_argument('--sharp-window', type=int, default=5,
+                          help='Sharp-frame selection window when extracting from .insv (default: 5)')
+    lfs_mcap.add_argument('--jpeg-quality', type=int, default=98,
+                          help='JPEG quality for rotated/extracted frames (default: 98)')
+    lfs_mcap.add_argument('--no-masks', action='store_true',
+                          help='Do not export per-frame masks alongside the MCAP')
+    lfs_mcap.add_argument('--rotate-180', choices=('auto', 'always', 'never'), default='auto',
+                          help='Rotate upside-down fisheye frames & calibration by 180 deg (default: auto from IMU gravity)')
+    lfs_mcap.add_argument('--output', type=Path, default=None, help='Default: <project>/lichtfeld_mcap')
+    lfs_mcap.add_argument('--max-pairs', type=int, default=0, help='Optional limit on stereo pairs (0 = all)')
+
+    lfs_calib = sub.add_parser(
+        'lichtfeld-apply-slam-calib',
+        help='Recover refined rigid extrinsics from LichtFeld SLAM COLMAP output and update rig calibration JSON',
+    )
+    lfs_calib.add_argument('--slam-dir', type=Path, required=True,
+                           help='LichtFeld SLAM COLMAP output folder containing sparse/0/images.bin')
+    lfs_calib.add_argument('--mcap-dir', type=Path, required=True,
+                           help='MCAP export folder containing info/calibration.json and mcap_export_report.json')
+    lfs_calib.add_argument('--calib', type=Path, default=None,
+                           help='Source LidarCamera360 calibration JSON (default: from mcap_export_report.json)')
+    lfs_calib.add_argument('--trajectory', type=Path, default=None,
+                           help='Optional LiDAR trajectory .txt for Hand-Eye LiDAR-to-camera alignment')
+    lfs_calib.add_argument('--output', type=Path, default=None,
+                           help='Output calibration JSON path (default: <project>/rig_calibration_lfs_refined.json)')
+    lfs_calib.add_argument('--in-place', action='store_true',
+                           help='Overwrite source calibration JSON (saving a .pre_lfs_slam.bak.json backup first)')
+
     opt_glb = sub.add_parser('optimize-glb', help='Compress a .glb mesh with Draco geometry and WebP textures')
     opt_glb.add_argument('input', type=Path, help='Input .glb file')
     opt_glb.add_argument('-o', '--output', type=Path, default=None, help='Output .glb path (default: overwrite input)')
@@ -556,6 +634,20 @@ def parse(argv=None):
 
     for command_parser in (color, wf):
         command_parser.add_argument('--no-vulkan', action='store_true', help='Use CPU colorization')
+
+    cmp = sub.add_parser('compact', help='Inspect storage breakdown or compact a .lc360 project file')
+    cmp.add_argument('--project', required=True, type=Path, help='Path to .lc360 project archive')
+    cmp.add_argument('--dest', type=Path, default=None, help='Optional destination .lc360 path (default: compact in place)')
+    cmp.add_argument('--dry-run', action='store_true', help='Show storage breakdown and projected savings without modifying the file')
+    cmp.add_argument('--drop-dense', action='store_true', help='Remove cached dense_fused.ply / dense_photo.ply')
+    cmp.add_argument('--drop-slam', action='store_true', help='Remove raw SLAM point cloud and logs')
+    cmp.add_argument('--drop-sfm', action='store_true', help='Remove SfM sparse cache')
+    cmp.add_argument('--drop-masks', action='store_true', help='Remove person/sky masks')
+    cmp.add_argument('--drop-images', action='store_true', help='Remove canonical camera frames')
+    cmp.add_argument('--keep-mesh', action='store_true', help='Keep embedded mesh/* files inside .lc360')
+    cmp.add_argument('--keep-bakes', action='store_true', help='Keep embedded .pcd and georef/* bakes inside .lc360')
+    cmp.add_argument('--no-recompress', action='store_true', help='Do not recompress uncompressed stored .ply clouds')
+
     a=p.parse_args(argv)
     if hasattr(a, 'method'):
         if a.method == 'trajectory': a.method = 'direct'
@@ -691,13 +783,48 @@ def run(a):
         print(json.dumps({key: value for key, value in report.items() if key != 'views'},
                          indent=2, ensure_ascii=False, allow_nan=False))
         return 0
+    if a.command=='compact':
+        from raven_app.project_archive import plan_reduce_lc360_size, reduce_lc360_size
+        plan = plan_reduce_lc360_size(a.project)
+        if a.dry_run:
+            print(json.dumps(plan, indent=2))
+            return 0
+        res = reduce_lc360_size(
+            a.project,
+            dest_archive=a.dest,
+            drop_redundant_bakes=not a.keep_bakes,
+            drop_mesh=not a.keep_mesh,
+            drop_dense=a.drop_dense,
+            drop_slam=a.drop_slam,
+            drop_sfm=a.drop_sfm,
+            drop_masks=a.drop_masks,
+            drop_images=a.drop_images,
+            recompress_clouds=not a.no_recompress,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
     if a.command=='export':
-        from raven_app.project import export_from_project
+        from raven_app.project import cleanup_workspace, export_from_project
         include_images = None
         if getattr(a, 'camera_selection', None) is not None:
             from raven_app.camera_selector import load_camera_selection
             include_images = load_camera_selection(a.camera_selection)['selected_images']
-        made = export_from_project(a.project, a.formats, a.dest, include_images=include_images)
+        made = export_from_project(
+            a.project,
+            a.formats,
+            a.dest,
+            include_images=include_images,
+            build_missing=bool(a.build_missing),
+            dense_quality=a.dense_quality,
+            mesh_format=a.mesh_format,
+            optimize_glb=bool(a.optimize_glb),
+            lichtfeld_max_points=int(a.lichtfeld_max_points),
+            mcap_bag=a.mcap_bag.resolve() if getattr(a, 'mcap_bag', None) else None,
+            mcap_fps=getattr(a, 'mcap_fps', None),
+            mcap_rotate_180=str(getattr(a, 'mcap_rotate_180', 'auto')),
+        )
+        if a.clean_caches and Path(a.project).is_dir():
+            cleanup_workspace(a.project)
         print(json.dumps(made, indent=2))
         return 0
     if a.command=='select-cameras':
@@ -1054,6 +1181,7 @@ def run(a):
         return execute_unified_workflow(
             a.bag, a.insv, a.output,
             project_file=getattr(a, 'project_file', None),
+            deliverables_out_dir=getattr(a, 'deliverables_dir', None),
             secondary_insv_path=getattr(a, 'secondary_insv', None),
             lio=a.lio,
             threads=a.threads,
@@ -1157,6 +1285,52 @@ def run(a):
         folder = export_for(a.program, a.colmap.resolve(), out_dir=a.output)
         if a.open:
             open_in(a.program, folder, str(load_config().get(f'{a.program}_path', '') or ''))
+        return 0
+    if a.command == 'lichtfeld-export':
+        from raven_app.lichtfeld_export import export_lichtfeld
+        folder = export_lichtfeld(
+            a.colmap.resolve(),
+            out_dir=a.output.resolve() if a.output else None,
+            max_points=a.max_points,
+            voxel_size=a.voxel_size,
+            include_visual_anchors=not a.no_visual_anchors,
+            include_masks=not a.no_masks,
+        )
+        print(str(folder))
+        return 0
+    if a.command == 'lichtfeld-mcap-export':
+        from raven_app.lichtfeld_mcap_export import export_lichtfeld_mcap
+        folder = export_lichtfeld_mcap(
+            a.project.resolve(),
+            out_dir=a.output.resolve() if a.output else None,
+            bag_path=a.bag.resolve() if a.bag else None,
+            calib_path=a.calib.resolve() if a.calib else None,
+            images_dir=a.images.resolve() if a.images else None,
+            masks_dir=a.masks_dir.resolve() if a.masks_dir else None,
+            insv_path=a.insv.resolve() if a.insv else None,
+            secondary_insv_path=a.insv_secondary.resolve() if a.insv_secondary else None,
+            fps=a.fps,
+            sharp_window=a.sharp_window,
+            include_masks=not a.no_masks,
+            rotate_180=a.rotate_180,
+            jpeg_quality=a.jpeg_quality,
+            dt_sync=a.dt_sync,
+            max_pairs=a.max_pairs,
+        )
+        print(str(folder))
+        return 0
+    if a.command == 'lichtfeld-apply-slam-calib':
+        from raven_app.lichtfeld_mcap_export import update_calibration_from_lfs_slam
+        written_path, summary = update_calibration_from_lfs_slam(
+            a.slam_dir.resolve(),
+            a.mcap_dir.resolve(),
+            source_calib=a.calib.resolve() if a.calib else None,
+            output_calib=a.output.resolve() if a.output else None,
+            trajectory_path=a.trajectory.resolve() if a.trajectory else None,
+            in_place=bool(a.in_place),
+        )
+        print(str(written_path))
+        print(json.dumps(summary, indent=2))
         return 0
     if a.command == 'optimize-glb':
         from raven_app.glb_optimize import optimize_glb
