@@ -9,7 +9,8 @@ from raven_app.georeference import apply_transform_adjustment, calculate_insv_gp
 from raven_app.insv_gps import read_gps_sidecar, write_gps_sidecar
 from raven_app.true_north import (
     EdgeMap, angle_diff_deg, edge_orientation, grid_convergence_deg, load_timed_trajectory,
-    match_fixes_to_trajectory, rotation_2d, solve_north, true_bearing_of_axis,
+    match_fixes_to_trajectory, register_walls, rotation_2d, solve_north, true_bearing_of_axis,
+    wall_directions,
 )
 
 YAW = 118.0
@@ -241,6 +242,76 @@ class SolveNorthTests(unittest.TestCase):
             north = self.solve(gps_info([ORIGIN]), points=scan_points(), edges=edges, local_xy=np.zeros((1, 2)),
                                output_dir=d)
             self.assertTrue(Path(north['review_image']).is_file())
+
+    def test_gps_spatial_prior_prefers_nearby_building_over_distant_stronger_decoy(self):
+        pts_outline = block_outline()
+        walls_xy, wall_dirs = wall_directions(pts_outline)
+        true_shift = np.array([2.5, -1.5])
+        decoy_shift = np.array([-2.0, -16.0])
+        gps_anchor = ORIGIN
+        # Build an EdgeMap with a nearby building at true_shift (moderate contrast) and a high-contrast decoy 16m away.
+        half = 60.0
+        size = int(2 * half / GSD)
+        east_min, north_max = gps_anchor[0] - half, gps_anchor[1] + half
+        east, north = np.meshgrid(east_min + (np.arange(size) + 0.5) * GSD,
+                                  north_max - (np.arange(size) + 0.5) * GSD)
+        gray = np.zeros(east.shape, dtype=np.float64)
+        for shift, intensity in ((true_shift, 140.0), (decoy_shift, 255.0)):
+            local = (np.c_[east.ravel(), north.ravel()] - (gps_anchor + shift)) @ rotation_2d(YAW)
+            for x, y, w, h in BLOCKS:
+                inside = (local[:, 0] >= x) & (local[:, 0] <= x + w) & (local[:, 1] >= y) & (local[:, 1] <= y + h)
+                gray[inside.reshape(gray.shape)] = np.maximum(gray[inside.reshape(gray.shape)], intensity)
+        edges = EdgeMap(edge_orientation(gray), east_min, north_max, GSD)
+
+        # Without spatial prior, unweighted search can jump 16m to the brighter decoy.
+        unweighted = register_walls(walls_xy, wall_dirs, np.zeros(2), gps_anchor, edges, search_m=20.0)
+        self.assertGreater(unweighted['offset_from_gps_m'], 10.0)
+
+        # With GPS spatial prior, the solver stays on the nearby true building (~2.9m from GPS).
+        weighted = register_walls(walls_xy, wall_dirs, np.zeros(2), gps_anchor, edges,
+                                  search_m=20.0, pos_sigma_m=8.0)
+        self.assertTrue(weighted['accepted'])
+        self.assertLess(angle_diff_deg(weighted['yaw_grid_deg'], YAW), 1.5)
+        self.assertLess(np.linalg.norm(np.subtract(weighted['shift_en_m'], true_shift)), 1.5)
+
+    def test_short_synced_gps_track_guides_imagery_and_requests_review(self):
+        # Square room rotated to YAW: 4-fold 90 deg symmetry cannot resolve without a heading prior.
+        s = 10.0
+        xs = np.arange(-s, s, 0.1)
+        plan = np.vstack([
+            np.c_[xs, np.full_like(xs, -s)], np.c_[xs, np.full_like(xs, s)],
+            np.c_[np.full_like(xs, -s), xs], np.c_[np.full_like(xs, s), xs],
+        ])
+        pts = np.vstack([np.c_[plan, np.full(len(plan), z)] for z in (0.0, 1.5, 2.5)])
+        half = 50.0
+        size = int(2 * half / GSD)
+        east_min, north_max = ORIGIN[0] - half, ORIGIN[1] + half
+        east, north = np.meshgrid(east_min + (np.arange(size) + 0.5) * GSD,
+                                  north_max - (np.arange(size) + 0.5) * GSD)
+        local_grid = (np.c_[east.ravel(), north.ravel()] - ORIGIN) @ rotation_2d(YAW)
+        inside = (np.abs(local_grid[:, 0]) <= s) & (np.abs(local_grid[:, 1]) <= s)
+        edges = EdgeMap(edge_orientation(np.where(inside.reshape(east.shape), 220.0, 20.0)), east_min, north_max, GSD)
+
+        # 4 synced fixes spanning ~2.6 m (< MIN_GPS_EXTENT_M=10 m) -> GPS alone stays unresolved,
+        # but synced short track guides imagery to break the 90 deg ambiguity cleanly.
+        gps, trajectory = walk_case(yaw=YAW, count=4, step_m=0.85)
+        without_img = self.solve(gps, trajectory=trajectory, dt_sync=0.0)
+        self.assertEqual(without_img['status'], 'unresolved')
+
+        with_img = self.solve(gps, points=pts, edges=edges, trajectory=trajectory, dt_sync=0.0)
+        self.assertEqual(with_img['method'], 'gps_and_aerial_imagery')
+        self.assertEqual(with_img['evidence']['imagery'].get('prior_source'), 'gps_short')
+        self.assertLess(angle_diff_deg(with_img['yaw_grid_deg'], YAW), 1.5)
+
+    def test_noisy_short_gps_track_does_not_act_as_prior(self):
+        # Excessive RMS (>2.0 m) on a 4-fix track must not qualify as gps_short prior.
+        noise = np.array([[0.0, 2.5], [0.0, -2.5], [0.0, 2.5], [0.0, -2.5]])
+        gps, trajectory = walk_case(yaw=YAW, count=4, step_m=0.85, noise=noise)
+        north = self.solve(gps, trajectory=trajectory, dt_sync=0.0)
+        self.assertEqual(north['status'], 'unresolved')
+        from raven_app.true_north import _choose_heading_prior
+        prior = _choose_heading_prior(None, north['evidence']['gps_fit'], synced=True)
+        self.assertEqual(prior, (None, None, None, None))
 
 
 class AdjustmentTests(unittest.TestCase):

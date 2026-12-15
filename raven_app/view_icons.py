@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import math
 from PyQt6.QtCore import Qt, QPointF
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 
 PRESETS = ('iso', 'top', 'bottom', 'front', 'back', 'left', 'right')
 _ICON_CACHE: dict[tuple[str, int], QIcon] = {}
+_HISTORY_ICON_CACHE: dict[tuple[str, int, bool], QIcon] = {}
 
 
 def create_cube_icon(view: str, size: int = 36) -> QIcon:
@@ -121,4 +122,49 @@ def create_cube_icon(view: str, size: int = 36) -> QIcon:
     p.end()
     icon = QIcon(pix)
     _ICON_CACHE[key] = icon
+    return icon
+
+
+def create_history_icon(kind: str, size: int = 24, dark: bool = True) -> QIcon:
+    """Generate crisp anti-aliased vector Undo/Redo curved arrow icons."""
+    kind = kind.lower()
+    if kind not in ('undo', 'redo'):
+        raise ValueError(f"Unsupported history icon kind: {kind}")
+    cache_key = (kind, int(size), bool(dark))
+    if cache_key in _HISTORY_ICON_CACHE:
+        return _HISTORY_ICON_CACHE[cache_key]
+
+    pix = QPixmap(size, size)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+    color = QColor('#e6edf3' if dark else '#1f2328')
+    pen_w = max(1.6, size * 0.085)
+    p.setPen(QPen(color, pen_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    if kind == 'redo':
+        p.translate(size, 0)
+        p.scale(-1.0, 1.0)
+
+    # Curved undo arc sweeping counter-clockwise from bottom-right up to top-left arrow tip
+    s = float(size)
+    path = QPainterPath()
+    path.moveTo(s * 0.24, s * 0.36)
+    path.lineTo(s * 0.56, s * 0.36)
+    path.cubicTo(s * 0.78, s * 0.36, s * 0.80, s * 0.74, s * 0.54, s * 0.74)
+    path.lineTo(s * 0.36, s * 0.74)
+    p.drawPath(path)
+
+    # Arrowhead pointing left at (0.24, 0.36)
+    head = QPainterPath()
+    head.moveTo(s * 0.37, s * 0.21)
+    head.lineTo(s * 0.21, s * 0.36)
+    head.lineTo(s * 0.37, s * 0.51)
+    p.drawPath(head)
+
+    p.end()
+    icon = QIcon(pix)
+    _HISTORY_ICON_CACHE[cache_key] = icon
     return icon

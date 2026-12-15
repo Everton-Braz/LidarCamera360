@@ -52,13 +52,22 @@ RIVAL_EXCLUSION_DEG = 12.0
 # Gates for prior-guided image registration (when solar compass or synced GPS bounds the heading).
 MIN_PRIOR_TRANS_Z = 4.0
 MIN_PRIOR_PEAK_Z = 1.5
+MIN_BROAD_PRIOR_PEAK_Z = 2.5
 PRIOR_TRANS_EXCLUSION_M = 3.5
+# Adaptive wall-linearity relaxation when short/enclosed scans yield too few high-linearity voxels.
+MIN_STRAIGHT_WALL_POINTS = 250
+RELAXED_WALL_LINEARITY = 4.0
 # Placements this close to the best one count as equally good. Long straight walls
 # leave a ridge of them, and GPS decides where along the ridge the scan sits.
 PLATEAU_FRACTION = 0.9
 # GPS alone needs this much baseline to mean anything for heading.
 MIN_GPS_INLIERS = 6
 MIN_GPS_EXTENT_M = 10.0
+# Short synced tracks with a coherent path can still bound the quadrant for imagery registration.
+MIN_SHORT_GPS_INLIERS = 3
+MIN_SHORT_GPS_EXTENT_M = 2.0
+MAX_SHORT_GPS_RMS_M = 2.0
+MAX_SHORT_GPS_RMS_RATIO = 0.65
 # A GPS heading this uncertain may still back up another one; only below the second value does it stand alone.
 MAX_GPS_SUPPORT_SIGMA_DEG = 20.0
 MAX_GPS_ALONE_SIGMA_DEG = 10.0
@@ -401,7 +410,7 @@ def fetch_edge_map(center_en: np.ndarray, half_size_m: float, crs: Any, *, timeo
 class _Correlator:
     """Best plan shift for a set of rotated wall segments, via FFT correlation."""
 
-    def __init__(self, edges: EdgeMap, search_m: float):
+    def __init__(self, edges: EdgeMap, search_m: float, pos_sigma_m: Optional[float] = None):
         self.edges = edges
         self.spectrum = np.fft.fft2(edges.image)
         h, w = edges.image.shape
@@ -409,6 +418,13 @@ class _Correlator:
         self.cols = np.fft.fftfreq(w, 1.0 / w)
         limit = search_m / edges.gsd_m
         self.window = (self.rows[:, None] ** 2 + self.cols[None, :] ** 2) <= limit * limit
+        if pos_sigma_m is not None and float(pos_sigma_m) > 0.0:
+            de = self.cols[None, :] * edges.gsd_m
+            dn = -self.rows[:, None] * edges.gsd_m
+            dist2 = de * de + dn * dn
+            self.spatial_weight = np.exp(-0.5 * dist2 / (float(pos_sigma_m) ** 2)).astype(np.float32)
+        else:
+            self.spatial_weight = None
 
     def surface(self, en: np.ndarray, angle_rad: np.ndarray) -> Optional[np.ndarray]:
         h, w = self.edges.image.shape
@@ -423,6 +439,8 @@ class _Correlator:
         if occupied == 0:
             return None
         correlation = np.fft.ifft2(self.spectrum * np.conj(np.fft.fft2(raster))).real / occupied
+        if self.spatial_weight is not None:
+            correlation = np.where(correlation > 0.0, correlation * self.spatial_weight, correlation)
         correlation[~self.window] = -np.inf
         return correlation
 
@@ -468,18 +486,21 @@ def register_walls(walls_xy: np.ndarray, directions_rad: np.ndarray, anchor_loca
                    edges: EdgeMap, *, search_m: float = GPS_SEARCH_M,
                    yaw_prior_deg: Optional[float] = None,
                    yaw_prior_half_deg: Optional[float] = None,
-                   yaw_prior_sigma_deg: Optional[float] = None) -> Dict[str, Any]:
+                   yaw_prior_sigma_deg: Optional[float] = None,
+                   pos_sigma_m: Optional[float] = None) -> Dict[str, Any]:
     """Scan headings for the placement that lays the walls along imagery edges.
 
     When ``yaw_prior_deg`` and ``yaw_prior_half_deg`` are provided (e.g. from solar compass
     or a synced GPS track), the search stays inside that angular window with a gentle
     Gaussian heading prior so symmetric street grids or tail noise cannot hijack the match.
+    When ``pos_sigma_m`` is provided, positive correlations decay smoothly away from the
+    GPS anchor so distant decoy buildings do not outscore nearby alignments.
     Acceptance still checks the unweighted translation peak sharpness and its margin above
     random full-360 background headings.
     """
     walls = np.asarray(walls_xy, dtype=np.float64) - np.asarray(anchor_local, dtype=np.float64)[:2]
     anchor = np.asarray(anchor_en, dtype=np.float64)[:2]
-    correlator = _Correlator(edges, search_m)
+    correlator = _Correlator(edges, search_m, pos_sigma_m=pos_sigma_m)
 
     def surface(yaw: float) -> Optional[np.ndarray]:
         return correlator.surface(walls @ rotation_2d(yaw).T + anchor, directions_rad + math.radians(yaw))
@@ -540,10 +561,11 @@ def register_walls(walls_xy: np.ndarray, directions_rad: np.ndarray, anchor_loca
         width_deg = 0.5 * sum(1 for s in scores if s >= half_height)
         at_boundary = angle_diff_deg(yaw, float(yaw_prior_deg)) >= max(float(yaw_prior_half_deg) - 0.5, 0.5)
         at_trans_boundary = offset_m >= max(float(search_m) - 1.0, 1.0)
+        min_peak_z = MIN_BROAD_PRIOR_PEAK_Z if float(yaw_prior_half_deg) > 25.0 else MIN_PRIOR_PEAK_Z
         accepted = bool(
             score > 0.0
             and trans_z >= MIN_PRIOR_TRANS_Z
-            and peak_z >= MIN_PRIOR_PEAK_Z
+            and peak_z >= min_peak_z
             and not at_boundary
             and not at_trans_boundary
         )
@@ -684,6 +706,15 @@ def _choose_heading_prior(
     if gps_ok:
         s = float(gps_fit['sigma_deg'])
         return float(gps_fit['yaw_grid_deg']), float(min(22.0, max(12.0, 2.0 * s))), s, 'gps_weak'
+    if (
+        gps_fit
+        and synced
+        and int(gps_fit.get('inliers', 0)) >= MIN_SHORT_GPS_INLIERS
+        and float(gps_fit.get('extent_m', 0.0)) >= MIN_SHORT_GPS_EXTENT_M
+        and float(gps_fit.get('rms_m', 999.0)) <= MAX_SHORT_GPS_RMS_M
+        and float(gps_fit.get('rms_m', 999.0)) <= MAX_SHORT_GPS_RMS_RATIO * float(gps_fit.get('extent_m', 0.0))
+    ):
+        return float(gps_fit['yaw_grid_deg']), 45.0, 45.0, 'gps_short'
     return None, None, None, None
 
 
@@ -767,11 +798,17 @@ def solve_north(gps_info: Dict[str, Any], *, points: Optional[np.ndarray] = None
             log('[north] Aerial imagery is unavailable here; continuing without it.')
     if wants_imagery and edges is not None:
         straight, directions = wall_directions(walls)
+        if len(straight) < MIN_STRAIGHT_WALL_POINTS:
+            relaxed_pts, relaxed_dirs = wall_directions(walls, min_linearity=RELAXED_WALL_LINEARITY)
+            if len(relaxed_pts) > len(straight):
+                straight, directions = relaxed_pts, relaxed_dirs
+        pos_sigma_m = max(2.0 * float(anchor['sigma_m']), 8.0)
         registration = register_walls(straight, directions, anchor['local'], anchor['en'], edges,
                                       search_m=search_m,
                                       yaw_prior_deg=prior_yaw,
                                       yaw_prior_half_deg=prior_half,
-                                      yaw_prior_sigma_deg=prior_sigma)
+                                      yaw_prior_sigma_deg=prior_sigma,
+                                      pos_sigma_m=pos_sigma_m)
         registration['source'] = edges.source
         registration['zoom'] = edges.zoom
         if prior_source is not None:
@@ -858,7 +895,7 @@ def solve_north(gps_info: Dict[str, Any], *, points: Optional[np.ndarray] = None
     elif method == 'solar_and_aerial_imagery' and not solar.get('strong') and registration['peak_z'] < 4.0:
         status = 'needs_review'
         log('[north] Heading rests on a weak solar compass match and moderate imagery peak. Check north_alignment_review.jpg.')
-    elif method == 'gps_and_aerial_imagery' and prior_source == 'gps_weak' and registration['peak_z'] < 4.0:
+    elif method == 'gps_and_aerial_imagery' and prior_source in ('gps_weak', 'gps_short') and registration['peak_z'] < 4.0:
         status = 'needs_review'
         log('[north] Heading rests on a short GPS track and moderate imagery peak. Check north_alignment_review.jpg.')
     elif method == 'aerial_imagery_registration':

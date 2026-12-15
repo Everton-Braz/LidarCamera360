@@ -4,10 +4,11 @@ import numpy as np
 from pathlib import Path
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtGui import QIcon
-from raven_app.view_icons import create_cube_icon, PRESETS
+from raven_app.view_icons import create_cube_icon, create_history_icon, PRESETS
 from raven_app.clipping_panel import ClippingBoxDialog
 from raven_app.cloud_io import CloudData
 from raven_app.cloud_view import CloudView
+from raven_app.viewer_window import PointCloudViewerWindow
 
 app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
 
@@ -197,6 +198,115 @@ class ViewerFeaturesTests(unittest.TestCase):
         view.reset_cloud_adjustment(0)
         np.testing.assert_allclose(view.clouds[0].points[0], [1.0, 0.0, 0.0], atol=1e-5)
         view.deleteLater()
+
+    def test_history_icons(self):
+        for kind in ('undo', 'redo'):
+            for dark in (True, False):
+                icon = create_history_icon(kind, size=22, dark=dark)
+                self.assertIsInstance(icon, QIcon)
+                self.assertFalse(icon.isNull())
+                pix = icon.pixmap(22, 22)
+                self.assertFalse(pix.isNull())
+                self.assertEqual(pix.width(), 22)
+                self.assertEqual(pix.height(), 22)
+
+    def test_cloud_view_undo_redo_transforms_clipping_and_measurements(self):
+        view = CloudView()
+        pts = np.array([
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 2.0, 1.0],
+        ], dtype=np.float64)
+        cloud = CloudData(path=Path("undo_test.ply"), points=pts, colors=np.ones((3, 3), dtype=np.float32), original_count=3)
+        view.set_cloud(0, cloud)
+        self.assertFalse(view.can_undo())
+        self.assertFalse(view.can_redo())
+
+        # 1. Transform apply + reset undo/redo (coalesced spinbox edits become 1 undo step)
+        view.apply_cloud_adjustment(0, 15.0, (1.0, 0.0, 0.0), is_preview=False, coalesce_key="spin_0")
+        view.apply_cloud_adjustment(0, 45.0, (2.0, -1.0, 0.5), is_preview=False, coalesce_key="spin_0")
+        self.assertTrue(view.can_undo())
+        self.assertAlmostEqual(view._adjustments[0][0], 45.0)
+        view.reset_cloud_adjustment(0)
+        self.assertAlmostEqual(view._adjustments[0][0], 0.0)
+
+        # Undo reset -> back to (45.0, [2, -1, 0.5])
+        self.assertIsNotNone(view.undo())
+        self.assertAlmostEqual(view._adjustments[0][0], 45.0)
+        np.testing.assert_allclose(view._adjustments[0][1], [2.0, -1.0, 0.5])
+        self.assertTrue(view.can_redo())
+
+        # Undo coalesced transform -> back to identity (0, [0, 0, 0])
+        self.assertIsNotNone(view.undo())
+        self.assertAlmostEqual(view._adjustments[0][0], 0.0)
+        np.testing.assert_allclose(view.clouds[0].points[0], [1.0, 0.0, 0.0], atol=1e-6)
+        self.assertFalse(view.can_undo())
+
+        # Redo transform -> restores 45.0 deg again
+        self.assertIsNotNone(view.redo())
+        self.assertAlmostEqual(view._adjustments[0][0], 45.0)
+
+        # 2. Clipping box undo/redo
+        view.set_clip_box(np.array([0.0, 0.0, 0.0]), np.array([2.0, 2.0, 2.0]), yaw_deg=10.0, enabled=True)
+        view.set_clip_yaw(35.0)
+        view.set_clip_invert(True)
+        self.assertTrue(view.clip_invert)
+        view.undo()  # undo invert
+        self.assertFalse(view.clip_invert)
+        view.undo()  # undo yaw 35 -> 10
+        self.assertAlmostEqual(view.clip_yaw, 10.0)
+        view.redo()
+        self.assertAlmostEqual(view.clip_yaw, 35.0)
+
+        # 3. Measurements undo/redo & redo stack clearing on new edit
+        view.set_mode('distance')
+        view._add_pick({'source': 'undo_test.ply', 'cloud': 'A', 'index': 0, 'xyz': [1.0, 0.0, 0.0]})
+        self.assertFalse(view.can_redo())  # new edit clears redo stack
+        self.assertEqual(len(view.pending), 1)
+        view._add_pick({'source': 'undo_test.ply', 'cloud': 'A', 'index': 1, 'xyz': [-1.0, 0.0, 0.0]})
+        self.assertEqual(len(view.measurements), 1)
+        view.clear_measurements(record_history=True)
+        self.assertEqual(len(view.measurements), 0)
+        view.undo()  # restore cleared measurement
+        self.assertEqual(len(view.measurements), 1)
+        view.undo()  # undo second pick -> back to pending=1
+        self.assertEqual(len(view.measurements), 0)
+        self.assertEqual(len(view.pending), 1)
+        view.redo()  # redo second pick -> finished measurement again
+        self.assertEqual(len(view.measurements), 1)
+        view.deleteLater()
+
+    def test_viewer_window_undo_redo_buttons_and_edit_panel_sync(self):
+        win = PointCloudViewerWindow()
+        self.assertFalse(win.viewer_undo_button.isEnabled())
+        self.assertFalse(win.viewer_redo_button.isEnabled())
+
+        pts = np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], dtype=np.float64)
+        cloud = CloudData(path=Path("win_undo.ply"), points=pts, colors=np.ones((2, 3), dtype=np.float32), original_count=2)
+        win.renderer.set_cloud(0, cloud)
+
+        # Edit via edit_panel spinbox / Apply
+        win.edit_panel.yaw.setValue(90.0)
+        win.edit_panel._apply()
+        self.assertTrue(win.viewer_undo_button.isEnabled())
+        self.assertFalse(win.viewer_redo_button.isEnabled())
+        self.assertAlmostEqual(win.renderer._adjustments[0][0], 90.0)
+
+        # Trigger Undo button on toolbar -> renderer + edit_panel spinbox revert
+        win.viewer_undo_button.click()
+        self.assertAlmostEqual(win.renderer._adjustments[0][0], 0.0)
+        self.assertAlmostEqual(win.edit_panel.yaw.value(), 0.0)
+        self.assertFalse(win.viewer_undo_button.isEnabled())
+        self.assertTrue(win.viewer_redo_button.isEnabled())
+
+        # Trigger Redo button on toolbar -> renderer + edit_panel spinbox restore
+        win.viewer_redo_button.click()
+        self.assertAlmostEqual(win.renderer._adjustments[0][0], 90.0)
+        self.assertAlmostEqual(win.edit_panel.yaw.value(), 90.0)
+        self.assertTrue(win.viewer_undo_button.isEnabled())
+        self.assertFalse(win.viewer_redo_button.isEnabled())
+        win.close()
+        win.deleteLater()
 
 
 if __name__ == '__main__':

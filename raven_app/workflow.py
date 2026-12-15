@@ -3227,6 +3227,7 @@ def _run_openmvs_deliverables(
     keep_dense_work: bool,
     rebuild: set[str],
     run_record: dict,
+    deliverables_out_dir: Optional[Path] = None,
 ) -> dict | None:
     """Run or reuse OpenMVS dense cloud, mesh reconstruction/texturing, and GLB Draco optimization."""
     from raven_app.config import get_openmvs_bin
@@ -3271,6 +3272,13 @@ def _run_openmvs_deliverables(
         else (dense_dir / f'mesh_textured.{mesh_fmt}') if mesh_fmt
         else None
     )
+    if mesh_fmt and mesh_target is not None and not mesh_target.is_file() and deliverables_out_dir is not None:
+        ext_mesh = Path(deliverables_out_dir) / 'mesh' / mesh_target.name
+        if ext_mesh.is_file():
+            mesh_target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ext_mesh, mesh_target)
+            if not (dense_dir / 'report.json').is_file() and (Path(deliverables_out_dir) / 'dense' / 'report.json').is_file():
+                shutil.copy2(Path(deliverables_out_dir) / 'dense' / 'report.json', dense_dir / 'report.json')
     mesh_sig = compute_mesh_signature(
         dense_dir, quality=dense_quality, mesh_fmt=mesh_fmt, optimize_glb=bool(optimize_glb)
     ) if mesh_fmt else ''
@@ -3416,6 +3424,7 @@ def _run_incremental_project_deliverables(
     output_dir: Path,
     *,
     project_file: Optional[Path] = None,
+    deliverables_out_dir: Optional[Path] = None,
     insv_path: Optional[Path] = None,
     export_ply: bool = True,
     export_pcd: bool = False,
@@ -3559,6 +3568,13 @@ def _run_incremental_project_deliverables(
         run_record['densification'] = densify_colmap_export(colmap_dir, get_spirula_bin(), preset=densify_preset)
         emit_step_done('dense_roma', 'RoMa v2 densification complete')
     elif densify == 'openmvs':
+        ext_dir_hint = None
+        if project_file is not None:
+            from raven_app.project import load_workspace_state
+            from raven_app.project_archive import resolve_deliverables_dir
+            ext_dir_hint = resolve_deliverables_dir(
+                project_file, deliverables_out_dir, workspace_state=load_workspace_state(output_dir)
+            )
         run_record['densification'] = _run_openmvs_deliverables(
             output_dir, colmap_dir,
             dense_quality=dense_quality,
@@ -3567,7 +3583,28 @@ def _run_incremental_project_deliverables(
             keep_dense_work=keep_dense_work,
             rebuild=rebuild,
             run_record=run_record,
+            deliverables_out_dir=ext_dir_hint,
         )
+
+    ext_deliv_dir: Optional[Path] = None
+    if project_file is not None:
+        from raven_app.project import load_workspace_state
+        from raven_app.project_archive import materialize_project_deliverables, resolve_deliverables_dir
+        ext_deliv_dir = resolve_deliverables_dir(
+            project_file, deliverables_out_dir, workspace_state=load_workspace_state(output_dir)
+        )
+        emit_step_start('export_deliverables', 'Export final deliverables')
+        materialize_project_deliverables(
+            output_dir,
+            ext_deliv_dir,
+            export_ply=export_ply,
+            export_pcd=export_pcd,
+            export_colmap=export_colmap,
+            process_gps=process_gps,
+            densify=densify,
+            dense_mesh=dense_mesh,
+        )
+        emit_step_done('export_deliverables', ext_deliv_dir.name)
 
     emit_step_start('project_save', 'Save .lc360 project' if project_file else 'Update project manifest')
     try:
@@ -3595,6 +3632,10 @@ def _run_incremental_project_deliverables(
     elapsed = time.time() - t_start
     print("\n" + "=" * 80)
     print(f" [SUCCESS] Unified Workflow Complete in {elapsed:.1f}s!")
+    if project_file is not None:
+        print(f" Project file saved:  {project_file}")
+    if ext_deliv_dir is not None:
+        print(f" Deliverables folder: {ext_deliv_dir}")
     print("=" * 80)
     return 0
 
@@ -3605,6 +3646,7 @@ def execute_unified_workflow(
     output_dir: Optional[Path],
     *,
     project_file: Optional[Path] = None,
+    deliverables_out_dir: Optional[Path] = None,
     secondary_insv_path: Optional[Path] = None,
     lio: bool = True,
     threads: int = 4,
@@ -3749,6 +3791,7 @@ def execute_unified_workflow(
             return _run_incremental_project_deliverables(
                 output_dir,
                 project_file=resolved_project_file,
+                deliverables_out_dir=deliverables_out_dir,
                 insv_path=insv_path,
                 export_ply=export_ply,
                 export_pcd=export_pcd,
@@ -5275,6 +5318,13 @@ def execute_unified_workflow(
                 emit_step_skipped('dense_roma', str(exc))
             _persist_workflow_run(output_dir, run_record)
         elif densify == 'openmvs':
+            ext_dir_hint = None
+            if resolved_project_file is not None:
+                from raven_app.project import load_workspace_state
+                from raven_app.project_archive import resolve_deliverables_dir
+                ext_dir_hint = resolve_deliverables_dir(
+                    resolved_project_file, deliverables_out_dir, workspace_state=load_workspace_state(output_dir)
+                )
             run_record['densification'] = _run_openmvs_deliverables(
                 output_dir, colmap_dir,
                 dense_quality=dense_quality,
@@ -5283,8 +5333,29 @@ def execute_unified_workflow(
                 keep_dense_work=keep_dense_work,
                 rebuild=rebuild,
                 run_record=run_record,
+                deliverables_out_dir=ext_dir_hint,
             )
             _persist_workflow_run(output_dir, run_record)
+
+    ext_deliv_dir: Optional[Path] = None
+    if resolved_project_file is not None:
+        from raven_app.project import load_workspace_state
+        from raven_app.project_archive import materialize_project_deliverables, resolve_deliverables_dir
+        ext_deliv_dir = resolve_deliverables_dir(
+            resolved_project_file, deliverables_out_dir, workspace_state=load_workspace_state(output_dir)
+        )
+        emit_step_start('export_deliverables', 'Export final deliverables')
+        materialize_project_deliverables(
+            output_dir,
+            ext_deliv_dir,
+            export_ply=export_ply,
+            export_pcd=export_pcd,
+            export_colmap=export_colmap,
+            process_gps=process_gps,
+            densify=densify,
+            dense_mesh=dense_mesh,
+        )
+        emit_step_done('export_deliverables', ext_deliv_dir.name)
 
     # Update project manifest and (when working on a single-file .lc360 archive) repack atomically
     emit_step_start('project_save', 'Save .lc360 project' if resolved_project_file else 'Update project manifest')
@@ -5329,6 +5400,11 @@ def execute_unified_workflow(
     _persist_workflow_run(output_dir, run_record)
     print("\n" + "=" * 80)
     print(f" [SUCCESS] Unified Workflow Complete in {elapsed:.1f}s!")
-    print(f" Deliverables saved in: {resolved_project_file or deliverables_dir}")
+    if resolved_project_file is not None:
+        print(f" Project file saved:  {resolved_project_file}")
+    if ext_deliv_dir is not None:
+        print(f" Deliverables folder: {ext_deliv_dir}")
+    if resolved_project_file is None:
+        print(f" Deliverables saved in: {deliverables_dir}")
     print("=" * 80)
     return 0

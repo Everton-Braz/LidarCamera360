@@ -712,8 +712,16 @@ def plan_workflow_stages(
             est=60.0 + 0.4 * img_count, legacy_index=6,
         )
 
-    # 10. Save / pack .lc360 project archive when working on a .lc360 file
+    # 10. Export final deliverables + save/pack .lc360 project archive when working on a .lc360 file
     any_pending = any(s['status'] == 'pending' for s in stages)
+    if project_file and any_pending:
+        add_stage(
+            'export_deliverables',
+            'Export final deliverables',
+            cached=False,
+            est=3.0,
+            legacy_index=None,
+        )
     if project_file or any_pending:
         add_stage(
             'project_save',

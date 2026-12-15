@@ -14,7 +14,7 @@ from qfluentwidgets import (BodyLabel, CardWidget, CaptionLabel, ComboBox, Fluen
     DoubleSpinBox, ListWidget, Slider, SubtitleLabel, ToolButton,
     ToggleToolButton, RoundMenu, Action, MenuAnimationType, qconfig, isDarkTheme)
 from raven_app.i18n import tr
-from raven_app.view_icons import create_cube_icon
+from raven_app.view_icons import create_cube_icon, create_history_icon
 from raven_app.clipping_panel import ClippingBoxDialog
 
 
@@ -190,6 +190,20 @@ class PointCloudViewerWindow(QMainWindow):
 
         row1.addStretch(1)
 
+        # Undo / Redo Tools
+        self.viewer_undo_button = self._tool(create_history_icon('undo', 22, dark=isDarkTheme()), tr("Undo (Ctrl+Z)"), tools)
+        self.viewer_undo_button.setEnabled(False)
+        self.viewer_undo_button.clicked.connect(self._undo)
+        row1.addWidget(self.viewer_undo_button)
+
+        self.viewer_redo_button = self._tool(create_history_icon('redo', 22, dark=isDarkTheme()), tr("Redo (Ctrl+Y)"), tools)
+        self.viewer_redo_button.setEnabled(False)
+        self.viewer_redo_button.clicked.connect(self._redo)
+        row1.addWidget(self.viewer_redo_button)
+        self.redo_button = self.viewer_redo_button
+
+        row1.addSpacing(8)
+
         # Export Tools
         self.save_button = self._tool(FluentIcon.SAVE, tr("Save image or PDF (Ctrl+S)"), tools)
         self.save_button.clicked.connect(self._save_view)
@@ -356,7 +370,7 @@ class PointCloudViewerWindow(QMainWindow):
         self.clear_button = self._tool(FluentIcon.DELETE, tr("Clear measurements"), measure_card)
         self.export_csv = self._tool(FluentIcon.SAVE, tr("Export measurements as CSV"), measure_card)
         self.undo_button.clicked.connect(self.renderer.undo_measurement)
-        self.clear_button.clicked.connect(self.renderer.clear_measurements)
+        self.clear_button.clicked.connect(lambda: self.renderer.clear_measurements(record_history=True))
         self.export_csv.clicked.connect(self._export_measurements)
         for button in (self.undo_button, self.clear_button, self.export_csv):
             action_row.addWidget(button)
@@ -367,7 +381,7 @@ class PointCloudViewerWindow(QMainWindow):
         self.status.setWordWrap(True)
         measure_layout.addWidget(self.status)
 
-        hints = CaptionLabel(tr("Left drag: orbit  •  Right/middle drag: pan  •  Wheel: zoom  •  F: fit  •  1-7: views  •  +/-: point size  •  C: color  •  Enter: polyline  •  Esc: cancel"), measure_card)
+        hints = CaptionLabel(tr("Left drag: orbit  •  Right/middle drag: pan  •  Wheel: zoom  •  Ctrl+Z/Y: undo/redo  •  F: fit  •  1-7: views  •  +/-: point size  •  C: color  •  Enter: polyline  •  Esc: cancel"), measure_card)
         hints.setWordWrap(True)
         measure_layout.addWidget(hints)
 
@@ -397,10 +411,11 @@ class PointCloudViewerWindow(QMainWindow):
         self.renderer.measurement_added.connect(self._replace_measurements)
         self.renderer.status_changed.connect(self.status.setText)
 
-        # Clipping Box & Transform signals
+        # Clipping Box, History & Transform signals
         self.renderer.clipping_box_mode_changed.connect(self._on_clipping_box_mode_changed)
         self.renderer.transform_mode_changed.connect(self._on_transform_mode_changed)
         self.renderer.export_clipped_requested.connect(self._export_clipped_cloud)
+        self.renderer.history_changed.connect(self._sync_history_buttons)
 
         # Retain clipping dialog instance for headless/legacy compatibility
         self.clip_dialog = ClippingBoxDialog(self)
@@ -424,6 +439,33 @@ class PointCloudViewerWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+S"), self, self._save_view)
         QShortcut(QKeySequence("Ctrl+C"), self, self._copy_view)
         QShortcut(QKeySequence("Ctrl+P"), self, self._print_view)
+        QShortcut(QKeySequence.StandardKey.Undo, self, self._undo)
+        QShortcut(QKeySequence.StandardKey.Redo, self, self._redo)
+        QShortcut(QKeySequence("Ctrl+Shift+Z"), self, self._redo)
+
+    def _sync_history_buttons(self, can_undo: bool, can_redo: bool, undo_label: str, redo_label: str):
+        self.viewer_undo_button.setEnabled(bool(can_undo))
+        self.viewer_redo_button.setEnabled(bool(can_redo))
+        self.viewer_undo_button.setToolTip(
+            tr("Undo: {action} (Ctrl+Z)").format(action=undo_label) if can_undo and undo_label else tr("Undo (Ctrl+Z)")
+        )
+        self.viewer_redo_button.setToolTip(
+            tr("Redo: {action} (Ctrl+Y)").format(action=redo_label) if can_redo and redo_label else tr("Redo (Ctrl+Y)")
+        )
+
+    def _undo(self):
+        label = self.renderer.undo()
+        if label:
+            self.status.setText(tr("Undone: {action}").format(action=label))
+        else:
+            self.status.setText(tr("Nothing to undo."))
+
+    def _redo(self):
+        label = self.renderer.redo()
+        if label:
+            self.status.setText(tr("Redone: {action}").format(action=label))
+        else:
+            self.status.setText(tr("Nothing to redo."))
 
     def _on_color_combo_changed(self, slot: int, index: int):
         if 0 <= index < len(COLOR_MODES):
@@ -644,6 +686,10 @@ class PointCloudViewerWindow(QMainWindow):
             if cw is not None:
                 cw.setAutoFillBackground(True)
                 cw.setPalette(palette)
+            if hasattr(self, 'viewer_undo_button') and self.viewer_undo_button is not None:
+                self.viewer_undo_button.setIcon(create_history_icon('undo', 22, dark=isDarkTheme()))
+            if hasattr(self, 'viewer_redo_button') and self.viewer_redo_button is not None:
+                self.viewer_redo_button.setIcon(create_history_icon('redo', 22, dark=isDarkTheme()))
             if hasattr(self, 'renderer') and self.renderer is not None:
                 self.renderer.update()
         except Exception:

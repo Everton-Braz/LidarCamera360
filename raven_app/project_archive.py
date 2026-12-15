@@ -49,14 +49,17 @@ ARCHIVE_SYNC_MARKER = ".lc360_archive_sync.json"
 _UUID4 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 
 # Already-compressed media/binary formats are stored without re-compression for fast SSD I/O.
+# Note: `.ply` clouds compress significantly with Deflate level 1 (~35-55% smaller) and are NOT stored raw.
 _STORED_EXTENSIONS = frozenset({
     ".jpg", ".jpeg", ".png", ".webp", ".glb", ".laz", ".mp4", ".insv",
-    ".zip", ".gz", ".zst", ".7z", ".bz2", ".xz", ".ply",
+    ".zip", ".gz", ".zst", ".7z", ".bz2", ".xz",
 })
 
 
-def _compression_for(path: Path | str) -> tuple[int, int | None]:
+def _compression_for(path: Path | str, *, compress_clouds: bool = True) -> tuple[int, int | None]:
     ext = Path(path).suffix.lower()
+    if not compress_clouds and ext == ".ply":
+        return zipfile.ZIP_STORED, None
     if ext in _STORED_EXTENSIONS:
         return zipfile.ZIP_STORED, None
     return zipfile.ZIP_DEFLATED, 1
@@ -107,6 +110,328 @@ def workspace_dir_for_archive(archive_path: Path | str) -> Path:
     key = hashlib.sha1(os.path.normcase(str(resolved)).encode("utf-8")).hexdigest()[:12]
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", resolved.stem).strip("._") or "project"
     return get_workspace_cache_dir() / f"{stem}_{key}"
+
+
+def default_deliverables_dir_for_archive(archive_path: Path | str) -> Path:
+    """Default external deliverables folder placed alongside a `.lc360` project file."""
+    resolved = Path(archive_path).resolve()
+    return resolved.parent / f"{resolved.stem}_deliverables"
+
+
+def resolve_deliverables_dir(
+    archive_path: Path | str,
+    explicit_dir: Path | str | None = None,
+    *,
+    workspace_state: dict | None = None,
+    stage_cache: dict | None = None,
+) -> Path:
+    """Resolve external deliverables directory (explicit -> saved state -> `<stem>_deliverables`)."""
+    if explicit_dir is not None and str(explicit_dir).strip():
+        return Path(explicit_dir).resolve()
+    if isinstance(workspace_state, dict):
+        saved = str(workspace_state.get("deliverables_dir") or "").strip()
+        if saved:
+            return Path(saved).resolve()
+    if isinstance(stage_cache, dict):
+        meta_dir = str(((stage_cache.get("meta") or {}).get("deliverables_dir")) or "").strip()
+        if meta_dir:
+            return Path(meta_dir).resolve()
+    return default_deliverables_dir_for_archive(archive_path)
+
+
+def _sync_file(src: Path, dst: Path, *, allow_hardlink: bool = False) -> bool:
+    """Copy or hardlink `src` to `dst`, skipping when `dst` already matches size and mtime."""
+    if not src.is_file():
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        try:
+            if allow_hardlink and os.path.samefile(src, dst):
+                return True
+        except OSError:
+            pass
+        try:
+            s_st = src.stat()
+            d_st = dst.stat()
+            if s_st.st_size == d_st.st_size and s_st.st_mtime_ns == d_st.st_mtime_ns:
+                return True
+        except OSError:
+            pass
+        try:
+            dst.unlink()
+        except OSError:
+            pass
+    if allow_hardlink:
+        try:
+            os.link(src, dst)
+            return True
+        except OSError:
+            pass
+    shutil.copy2(src, dst)
+    return True
+
+
+def _sync_tree(src_dir: Path, dst_dir: Path, *, allow_hardlink: bool = False, exts: set[str] | None = None) -> list[str]:
+    copied: list[str] = []
+    if not src_dir.is_dir():
+        return copied
+    for item in sorted(src_dir.rglob("*")):
+        if not item.is_file():
+            continue
+        if exts is not None and item.suffix.lower() not in exts:
+            continue
+        rel = item.relative_to(src_dir).as_posix()
+        if _sync_file(item, dst_dir / rel, allow_hardlink=allow_hardlink):
+            copied.append(rel)
+    return copied
+
+
+def _inspect_external_deliverables_dir(ext_dir: Path) -> dict:
+    """Inspect external deliverables directory produced alongside a `.lc360` project."""
+    empty = {
+        "exists": False,
+        "has_ply": False,
+        "has_pcd": False,
+        "has_colmap": False,
+        "has_dense": False,
+        "has_mesh": False,
+        "has_textured_mesh": False,
+        "textured_mesh_ext": None,
+        "has_optimized_glb": False,
+        "has_georef": False,
+        "has_gps": False,
+        "dense_quality": None,
+    }
+    if not ext_dir.is_dir():
+        return empty
+
+    has_ply = any(
+        f.is_file() and f.suffix.lower() == ".ply" and not f.name.startswith("dense_")
+        for f in ext_dir.iterdir()
+    )
+    has_pcd = any(
+        f.is_file() and f.suffix.lower() == ".pcd" and not f.name.startswith("dense_")
+        for f in ext_dir.iterdir()
+    )
+    has_colmap = (
+        (ext_dir / "colmap_3dgs" / "sparse" / "0" / "images.txt").is_file()
+        and (ext_dir / "colmap_3dgs" / "sparse" / "0" / "cameras.txt").is_file()
+    )
+    dense_dir = ext_dir / "dense"
+    has_dense = (dense_dir / "dense_fused.ply").is_file()
+    dense_report = {}
+    if (dense_dir / "report.json").is_file():
+        try:
+            data = json.loads((dense_dir / "report.json").read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                dense_report = data
+        except (OSError, ValueError):
+            dense_report = {}
+
+    mesh_dir = ext_dir / "mesh"
+    has_mesh = (mesh_dir / "mesh.ply").is_file()
+    textured_ext = None
+    for ext in ("glb", "obj"):
+        if (mesh_dir / f"mesh_textured.{ext}").is_file():
+            textured_ext = ext
+            break
+    mesh_rep = dense_report.get("mesh") if isinstance(dense_report.get("mesh"), dict) else {}
+    has_optimized_glb = bool(
+        textured_ext == "glb" and (mesh_rep.get("optimized") or mesh_rep.get("glb_optimized"))
+    )
+    has_georef = (ext_dir / "georeferenced").is_dir() and any((ext_dir / "georeferenced").rglob("*"))
+    has_gps = (ext_dir / "gps").is_dir() and any((ext_dir / "gps").rglob("*"))
+    return {
+        "exists": True,
+        "has_ply": has_ply,
+        "has_pcd": has_pcd,
+        "has_colmap": has_colmap,
+        "has_dense": has_dense,
+        "has_mesh": has_mesh,
+        "has_textured_mesh": textured_ext is not None,
+        "textured_mesh_ext": textured_ext,
+        "has_optimized_glb": has_optimized_glb,
+        "has_georef": has_georef,
+        "has_gps": has_gps,
+        "dense_quality": dense_report.get("quality"),
+    }
+
+
+def materialize_project_deliverables(
+    workspace_dir: Path | str,
+    dest_dir: Path | str,
+    *,
+    export_ply: bool = True,
+    export_pcd: bool = False,
+    export_colmap: bool = True,
+    process_gps: bool = False,
+    densify: str = "off",
+    dense_mesh: str | None = None,
+    log=print,
+) -> dict:
+    """Write selected final one-way deliverables from `workspace_dir` to external `dest_dir`."""
+    from raven_app.project import find_colored_cloud, find_dense_cloud
+
+    root = Path(workspace_dir).resolve()
+    dest = Path(dest_dir).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    summary: dict[str, list[str]] = {}
+
+    cloud = find_colored_cloud(root)
+    deliv_dir = root / "deliverables"
+
+    # 1. Final colored point cloud (.PLY / .PCD)
+    if export_ply and cloud is not None and cloud.is_file():
+        if cloud.suffix.lower() == ".ply":
+            if _sync_file(cloud, dest / cloud.name):
+                summary["ply"] = [cloud.name]
+        else:
+            from raven_app.cloud_export import save_cloud
+            from raven_app.cloud_io import load_cloud
+            ply_out = dest / f"{cloud.stem}.ply"
+            save_cloud(load_cloud(cloud), ply_out, formats="ply", overwrite=True)
+            summary["ply"] = [ply_out.name]
+
+    if export_pcd:
+        pcd_copied: list[str] = []
+        if deliv_dir.is_dir():
+            for pcd_file in sorted(deliv_dir.glob("*.pcd")):
+                if pcd_file.is_file() and _sync_file(pcd_file, dest / pcd_file.name):
+                    pcd_copied.append(pcd_file.name)
+        if not pcd_copied and cloud is not None and cloud.is_file():
+            from raven_app.cloud_export import save_cloud
+            from raven_app.cloud_io import load_cloud
+            pcd_out = dest / f"{cloud.stem}.pcd"
+            save_cloud(load_cloud(cloud), pcd_out, formats="pcd", overwrite=True)
+            pcd_copied.append(pcd_out.name)
+        if pcd_copied:
+            summary["pcd"] = pcd_copied
+
+    # 2. GPS & georeferenced deliverables
+    if process_gps or (deliv_dir / "gps").is_dir():
+        gps_copied = _sync_tree(deliv_dir / "gps", dest / "gps")
+        if gps_copied:
+            summary["gps"] = [f"gps/{rel}" for rel in gps_copied]
+
+    if deliv_dir.is_dir():
+        geo_copied: list[str] = []
+        seen_geo: set[Path] = set()
+        for pattern in ("*.laz", "*.las", "*_georef.*"):
+            for geo_file in sorted(deliv_dir.glob(pattern)):
+                if geo_file.is_file() and geo_file not in seen_geo:
+                    seen_geo.add(geo_file)
+                    if _sync_file(geo_file, dest / "georeferenced" / geo_file.name):
+                        geo_copied.append(f"georeferenced/{geo_file.name}")
+        if geo_copied:
+            summary["georeferenced"] = geo_copied
+
+    # 3. Metric-scaled 3DGS / COLMAP dataset ready for external trainers (LichtFeld Studio, Postshot, etc.)
+    colmap_src = root / "colmap_3dgs"
+    if export_colmap and (colmap_src / "sparse" / "0" / "images.txt").is_file():
+        colmap_dest = dest / "colmap_3dgs"
+        colmap_files: list[str] = []
+        for sub_dir, dst_sub in (
+            (colmap_src / "sparse" / "0", colmap_dest / "sparse" / "0"),
+            (colmap_src / "sparse", colmap_dest / "sparse"),
+        ):
+            if sub_dir.is_dir():
+                for fname in ("cameras.txt", "images.txt", "points3D.txt", "cameras.bin", "images.bin", "points3D.bin"):
+                    src_f = sub_dir / fname
+                    if src_f.is_file() and _sync_file(src_f, dst_sub / fname):
+                        colmap_files.append(f"colmap_3dgs/{dst_sub.relative_to(colmap_dest).as_posix()}/{fname}")
+
+        imgs_src = (colmap_src / "images") if (colmap_src / "images").is_dir() else (root / "images")
+        for rel in _sync_tree(imgs_src, colmap_dest / "images", allow_hardlink=True, exts={".jpg", ".jpeg", ".png"}):
+            colmap_files.append(f"colmap_3dgs/images/{rel}")
+
+        masks_src = (colmap_src / "masks") if (colmap_src / "masks").is_dir() else (root / "masks")
+        if masks_src.is_dir():
+            for rel in _sync_tree(masks_src, colmap_dest / "masks", allow_hardlink=True, exts={".png"}):
+                colmap_files.append(f"colmap_3dgs/masks/{rel}")
+
+        seed_src = (colmap_src / "points3D.ply") if (colmap_src / "points3D.ply").is_file() else (
+            cloud if (cloud is not None and cloud.suffix.lower() == ".ply") else None
+        )
+        if seed_src is not None and seed_src.is_file():
+            for rel_seed in ("points3D.ply", "sparse/0/points3D.ply"):
+                if _sync_file(seed_src, colmap_dest / rel_seed, allow_hardlink=True):
+                    colmap_files.append(f"colmap_3dgs/{rel_seed}")
+
+        for rep_name in ("colmap_export_report.json", "export_report.json"):
+            if (colmap_src / rep_name).is_file() and _sync_file(colmap_src / rep_name, colmap_dest / rep_name):
+                colmap_files.append(f"colmap_3dgs/{rep_name}")
+                break
+
+        if densify == "roma" and (colmap_src / "densify").is_dir():
+            for rel in _sync_tree(colmap_src / "densify", colmap_dest / "densify"):
+                colmap_files.append(f"colmap_3dgs/densify/{rel}")
+
+        if colmap_files:
+            summary["colmap_3dgs"] = colmap_files
+
+    # 4. OpenMVS dense cloud & final baked mesh deliverables
+    dense_src_dir = colmap_src / "dense_openmvs"
+    if densify in ("openmvs", "roma") or dense_mesh:
+        if dense_src_dir.is_dir():
+            dense_files: list[str] = []
+            dense_fused = find_dense_cloud(root) or (dense_src_dir / "dense_fused.ply")
+            if dense_fused is not None and dense_fused.is_file():
+                if _sync_file(dense_fused, dest / "dense" / "dense_fused.ply"):
+                    dense_files.append("dense/dense_fused.ply")
+            if (dense_src_dir / "report.json").is_file():
+                if _sync_file(dense_src_dir / "report.json", dest / "dense" / "report.json"):
+                    dense_files.append("dense/report.json")
+            if dense_files:
+                summary["dense"] = dense_files
+
+            mesh_files: list[str] = []
+            if (dense_src_dir / "mesh.ply").is_file() and (dense_mesh == "ply" or dense_mesh is None):
+                if _sync_file(dense_src_dir / "mesh.ply", dest / "mesh" / "mesh.ply"):
+                    mesh_files.append("mesh/mesh.ply")
+            elif (dense_src_dir / "mesh.ply").is_file():
+                if _sync_file(dense_src_dir / "mesh.ply", dest / "mesh" / "mesh.ply"):
+                    mesh_files.append("mesh/mesh.ply")
+
+            for ext in ("glb", "obj"):
+                tm = dense_src_dir / f"mesh_textured.{ext}"
+                if tm.is_file():
+                    if _sync_file(tm, dest / "mesh" / tm.name):
+                        mesh_files.append(f"mesh/{tm.name}")
+                    if ext == "obj":
+                        for companion in sorted(tm.parent.iterdir()):
+                            if (
+                                companion.is_file()
+                                and companion != tm
+                                and companion.stem.startswith(tm.stem)
+                                and companion.suffix.lower() in {".mtl", ".png", ".jpg", ".jpeg"}
+                            ):
+                                if _sync_file(companion, dest / "mesh" / companion.name):
+                                    mesh_files.append(f"mesh/{companion.name}")
+            if mesh_files:
+                summary["mesh"] = mesh_files
+
+    # Record deliverables location inside workspace stage_cache.json
+    stage_cache_path = root / STAGE_CACHE_FILE
+    try:
+        cache_doc = json.loads(stage_cache_path.read_text(encoding="utf-8")) if stage_cache_path.is_file() else {}
+        if not isinstance(cache_doc, dict):
+            cache_doc = {}
+    except (OSError, ValueError):
+        cache_doc = {}
+    cache_doc.setdefault("version", STAGE_CACHE_VERSION)
+    cache_doc.setdefault("stages", {})
+    meta = cache_doc.setdefault("meta", {})
+    meta["deliverables_dir"] = str(dest)
+    meta["exported_deliverables"] = summary
+    tmp_cache = stage_cache_path.with_name(f".{stage_cache_path.name}.{os.getpid()}.tmp")
+    try:
+        tmp_cache.write_text(json.dumps(cache_doc, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_cache, stage_cache_path)
+    finally:
+        tmp_cache.unlink(missing_ok=True)
+
+    log(f"[+] Deliverables materialized in: {dest}")
+    return {"deliverables_dir": str(dest), "files": summary}
 
 
 def is_lc360_archive(path: Path | str | None) -> bool:
@@ -188,10 +513,15 @@ def inspect_lc360_archive(archive_path: Path | str) -> dict:
             break
     mesh_rep = dense_report.get("mesh") if isinstance(dense_report.get("mesh"), dict) else {}
     stages = stage_cache.get("stages") or {}
+    ws_ui = workspace_doc.get("ui_state") if isinstance(workspace_doc.get("ui_state"), dict) else {}
+    ext_dir = resolve_deliverables_dir(p, workspace_state=ws_ui, stage_cache=stage_cache)
+    ext_info = _inspect_external_deliverables_dir(ext_dir)
+
     has_optimized_glb = bool(
         mesh_rep.get("optimized")
         or mesh_rep.get("glb_optimized")
         or ((stages.get("mesh_openmvs") or {}).get("meta") or {}).get("optimized")
+        or ext_info.get("has_optimized_glb")
     )
     has_traj = "trajectory/trajectory.txt" in name_set or any(
         n.startswith("slam/result/") and n.lower().endswith(".txt") for n in names
@@ -211,10 +541,12 @@ def inspect_lc360_archive(archive_path: Path | str) -> dict:
         or "cameras/colmap_to_lidar_alignment.json" in name_set
     )
     can_incremental = bool(has_colored_cloud and (has_colmap or (has_poses and img_count >= 2)))
+    final_textured_ext = textured_ext or ext_info.get("textured_mesh_ext")
 
     artifacts = {
         "exists": True,
         "is_archive": True,
+        "has_thumbnail": "thumbnail.png" in name_set,
         "has_frames": img_count >= 2,
         "image_count": img_count,
         "has_sync": has_sync,
@@ -223,19 +555,22 @@ def inspect_lc360_archive(archive_path: Path | str) -> dict:
         "has_masks": mask_count >= 2,
         "mask_count": mask_count,
         "has_colored_ply": has_ply,
-        "has_colored_pcd": has_pcd,
+        "has_colored_pcd": bool(has_pcd or ext_info.get("has_pcd")),
         "has_colored_cloud": has_colored_cloud,
         "has_poses": has_poses,
         "has_colmap": has_colmap,
         "has_dense_cloud": has_dense,
-        "dense_quality": dense_report.get("quality"),
-        "has_mesh": has_mesh,
-        "has_textured_mesh": textured_ext is not None,
-        "textured_mesh_ext": textured_ext,
+        "dense_quality": dense_report.get("quality") or ext_info.get("dense_quality"),
+        "has_mesh": bool(has_mesh or ext_info.get("has_mesh")),
+        "has_textured_mesh": final_textured_ext is not None,
+        "textured_mesh_ext": final_textured_ext,
         "has_optimized_glb": has_optimized_glb,
         "has_trajectory": has_traj,
-        "has_gps": any(n.startswith("gps/") for n in names),
+        "has_gps": any(n.startswith("gps/") for n in names) or bool(ext_info.get("has_gps")),
         "can_run_incremental_deliverables": can_incremental,
+        "deliverables_dir": str(ext_dir),
+        "deliverables_dir_exists": bool(ext_info.get("exists")),
+        "external_deliverables": ext_info,
     }
 
     return {
@@ -245,7 +580,7 @@ def inspect_lc360_archive(archive_path: Path | str) -> dict:
         "uncompressed_bytes": total_uncompressed,
         "compressed_bytes": total_compressed,
         "manifest": manifest,
-        "workspace_state": workspace_doc.get("ui_state") if isinstance(workspace_doc.get("ui_state"), dict) else {},
+        "workspace_state": ws_ui,
         "stage_cache": stage_cache,
         "artifacts": artifacts,
     }
@@ -394,6 +729,60 @@ def _choose_canonical_media(root: Path, src_assets: dict) -> tuple[Path | None, 
     return images_src, masks_src, False
 
 
+def _generate_thumbnail_png(
+    images_dir: Path | None,
+    *,
+    existing_thumb: Path | None = None,
+    max_width: int = 512,
+) -> bytes | None:
+    """Return PNG bytes for an embedded preview thumbnail (`thumbnail.png`), or None if unavailable."""
+    if existing_thumb is not None and existing_thumb.is_file():
+        try:
+            data = existing_thumb.read_bytes()
+            if data:
+                return data
+        except OSError:
+            pass
+    if images_dir is None or not images_dir.is_dir():
+        return None
+    try:
+        candidates = sorted(
+            p for p in images_dir.rglob("*")
+            if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}
+        )
+        if not candidates:
+            return None
+        sample = candidates[len(candidates) // 2]
+        import cv2
+        img = cv2.imread(str(sample), cv2.IMREAD_COLOR)
+        if img is None or img.size == 0:
+            return None
+        h, w = img.shape[:2]
+        if w > max_width:
+            scale = float(max_width) / float(w)
+            img = cv2.resize(img, (max_width, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".png", img)
+        if ok:
+            return bytes(buf)
+    except Exception:
+        return None
+    return None
+
+
+def read_lc360_thumbnail(archive_path: Path | str) -> bytes | None:
+    """Read embedded `thumbnail.png` bytes directly from a `.lc360` archive without unpacking."""
+    p = Path(archive_path)
+    if not p.is_file():
+        return None
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            if "thumbnail.png" in set(zf.namelist()):
+                return zf.read("thumbnail.png")
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return None
+    return None
+
+
 def pack_lc360_archive(
     workspace_dir: Path | str,
     dest_archive: Path | str,
@@ -402,18 +791,20 @@ def pack_lc360_archive(
     include_images: bool = True,
     include_masks: bool = True,
     include_dense: bool = True,
-    include_mesh: bool = True,
+    include_mesh: bool = False,
+    include_deliverable_bakes: bool = False,
     include_slam: bool = True,
     include_sfm: bool = True,
+    compress_clouds: bool = True,
     log=print,
 ) -> Path:
     """Pack a workspace directory (or legacy `.lc360` folder) into a single `.lc360` ZIP64 file.
 
-    Deduplicates images/masks into a single canonical store, strips all intermediate caches
-    (`photo_alignment`, `sfm_masks`, `features`, superseded SLAM dirs, `colmap_3dgs.previous-*`,
-    duplicate `colmap_3dgs/images`), and preserves every artifact needed to incrementally build
-    missing deliverables (3DGS, OpenMVS dense cloud, textured mesh, Draco GLB, PCD/LAZ, etc.)
-    later without repeating any completed stage.
+    Stores reusable canonical project state (manifest, UI state, stage cache, thumbnail,
+    deduplicated images/masks, active SLAM, SfM sparse, camera poses/calibration, canonical
+    colored cloud, and optional dense cloud cache) while keeping one-way final bakes (`.pcd`,
+    georeferenced `.las/.laz`, baked `.glb/.obj` meshes, external `colmap_3dgs/`) outside the
+    project file unless explicitly opted in.
     """
     from raven_app.project import (
         SCHEMA,
@@ -474,7 +865,7 @@ def pack_lc360_archive(
                 arcname = _safe_archive_rel(arcname.replace("\\", "/"))
                 if arcname in written_members:
                     return True
-                comp, level = _compression_for(src)
+                comp, level = _compression_for(src, compress_clouds=compress_clouds)
                 if level is not None:
                     zf.write(src, arcname, compress_type=comp, compresslevel=level)
                 else:
@@ -484,7 +875,7 @@ def pack_lc360_archive(
 
             def add_bytes(data: bytes, arcname: str) -> None:
                 arcname = _safe_archive_rel(arcname.replace("\\", "/"))
-                comp, level = _compression_for(arcname)
+                comp, level = _compression_for(arcname, compress_clouds=compress_clouds)
                 if level is not None:
                     zf.writestr(arcname, data, compress_type=comp, compresslevel=level)
                 else:
@@ -505,22 +896,23 @@ def pack_lc360_archive(
                         added_any = True
                 return added_any
 
-            # 1. Core clouds, GPS & georeferenced deliverables
+            # 1. Canonical colored cloud & compact GPS tracks (final bakes opt-in only)
             cloud = find_colored_cloud(root)
             if cloud is not None and add_file(cloud, f"cloud/{cloud.name}"):
                 new_assets["cloud"] = f"cloud/{cloud.name}"
             deliv_dir = root / "deliverables"
             if deliv_dir.is_dir():
-                for pcd_file in sorted(deliv_dir.glob("*.pcd")):
-                    if pcd_file.is_file():
-                        add_file(pcd_file, f"cloud/{pcd_file.name}")
-                for geo_ext in ("*.laz", "*.las"):
-                    for geo_file in sorted(deliv_dir.glob(geo_ext)):
-                        if geo_file.is_file():
-                            add_file(geo_file, f"georef/{geo_file.name}")
-                for geo_extra in sorted(deliv_dir.glob("*_georef.*")):
-                    if geo_extra.is_file():
-                        add_file(geo_extra, f"georef/{geo_extra.name}")
+                if include_deliverable_bakes:
+                    for pcd_file in sorted(deliv_dir.glob("*.pcd")):
+                        if pcd_file.is_file():
+                            add_file(pcd_file, f"cloud/{pcd_file.name}")
+                    for geo_ext in ("*.laz", "*.las"):
+                        for geo_file in sorted(deliv_dir.glob(geo_ext)):
+                            if geo_file.is_file():
+                                add_file(geo_file, f"georef/{geo_file.name}")
+                    for geo_extra in sorted(deliv_dir.glob("*_georef.*")):
+                        if geo_extra.is_file():
+                            add_file(geo_extra, f"georef/{geo_extra.name}")
                 if (deliv_dir / "gps").is_dir():
                     add_tree(deliv_dir / "gps", "gps")
             elif (root / "gps").is_dir():
@@ -621,15 +1013,16 @@ def pack_lc360_archive(
                 dense_fused = find_dense_cloud(root)
                 if dense_fused is not None and add_file(dense_fused, "cloud/dense_fused.ply"):
                     new_assets["dense_cloud"] = "cloud/dense_fused.ply"
-                for dp in (
-                    (root / src_assets["dense_photo_cloud"]) if src_assets.get("dense_photo_cloud") else None,
-                    dense_dir / "dense_photo.ply",
-                    root / "cloud" / "dense_photo.ply",
-                ):
-                    if dp is not None and dp.is_file():
-                        if add_file(dp, "cloud/dense_photo.ply"):
-                            new_assets["dense_photo_cloud"] = "cloud/dense_photo.ply"
-                        break
+                else:
+                    for dp in (
+                        (root / src_assets["dense_photo_cloud"]) if src_assets.get("dense_photo_cloud") else None,
+                        dense_dir / "dense_photo.ply",
+                        root / "cloud" / "dense_photo.ply",
+                    ):
+                        if dp is not None and dp.is_file():
+                            if add_file(dp, "cloud/dense_photo.ply"):
+                                new_assets["dense_photo_cloud"] = "cloud/dense_photo.ply"
+                            break
                 for rep in (dense_dir / "report.json", root / "cloud" / "dense_report.json"):
                     if rep.is_file():
                         add_file(rep, "cloud/dense_report.json")
@@ -717,9 +1110,12 @@ def pack_lc360_archive(
                     add_file(tf_src, f"crs/{tf_src.name}")
                     crs_out["transform"] = f"crs/{tf_src.name}"
 
-            # 7. Workspace state & stage cache
+            # 7. Workspace state, stage cache & preview thumbnail
             add_bytes(json.dumps(ws_payload, indent=2, ensure_ascii=False).encode("utf-8"), WORKSPACE_FILE)
             add_bytes(json.dumps(stage_cache_doc, indent=2, ensure_ascii=False).encode("utf-8"), STAGE_CACHE_FILE)
+            thumb_bytes = _generate_thumbnail_png(images_src, existing_thumb=root / "thumbnail.png")
+            if thumb_bytes:
+                add_bytes(thumb_bytes, "thumbnail.png")
 
             # 8. Validated project.json (when a colored cloud exists)
             if "cloud" in new_assets:
@@ -1095,3 +1491,429 @@ def clean_workspace_cache(exclude: Path | str | None = None) -> dict:
         removed.append(item.name)
         reclaimed += size
     return {"removed": removed, "reclaimed_bytes": reclaimed}
+
+
+def _copy_zip_entry(
+    src_zf: zipfile.ZipFile,
+    dst_zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    compress_type: int | None = None,
+) -> None:
+    """Stream one ZIP member sequentially from `src_zf` into `dst_zf` without buffering whole files."""
+    dst_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
+    dst_info.compress_type = compress_type if compress_type is not None else info.compress_type
+    dst_info.external_attr = info.external_attr
+    with src_zf.open(info, "r") as src, dst_zf.open(dst_info, "w", force_zip64=True) as dst:
+        shutil.copyfileobj(src, dst, length=1024 * 1024)
+
+
+def update_lc360_metadata(
+    archive_path: Path | str,
+    *,
+    workspace_state: dict | None = None,
+    manifest_updates: dict | None = None,
+    stage_cache_doc: dict | None = None,
+    workspace_dir: Path | str | None = None,
+) -> tuple[Path, bool]:
+    """Update lightweight JSON metadata inside `.lc360` without re-packing heavy binary assets.
+
+    Returns ``(archive_path, changed)``. When nothing changed, the `.lc360` file is untouched.
+    """
+    from raven_app.project import WORKSPACE_FILE
+
+    archive = Path(archive_path).resolve()
+    if not archive.is_file() or not is_lc360_archive(archive):
+        raise ValueError(f"Not a valid .lc360 project archive: {archive}")
+
+    with zipfile.ZipFile(archive, "r") as src_zf:
+        names = set(src_zf.namelist())
+        existing_ws_doc = _read_zip_json(src_zf, WORKSPACE_FILE) if WORKSPACE_FILE in names else {}
+        existing_manifest = _read_zip_json(src_zf, PROJECT_FILE) if PROJECT_FILE in names else {}
+        existing_cache = _read_zip_json(src_zf, STAGE_CACHE_FILE) if STAGE_CACHE_FILE in names else {}
+
+        new_ws_doc: dict | None = None
+        if workspace_state is not None:
+            clean_ui = dict(workspace_state)
+            clean_ui.pop("output_dir", None)
+            if existing_ws_doc.get("ui_state") != clean_ui:
+                new_ws_doc = {
+                    "schema": "lc360-workspace",
+                    "version": "1.0",
+                    "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "ui_state": clean_ui,
+                }
+
+        new_manifest: dict | None = None
+        if manifest_updates and existing_manifest:
+            candidate = json.loads(json.dumps(existing_manifest))
+            if "dt_sync_seconds" in manifest_updates and manifest_updates["dt_sync_seconds"] is not None:
+                candidate["dt_sync_seconds"] = float(manifest_updates["dt_sync_seconds"])
+            if isinstance(manifest_updates.get("capture"), dict):
+                cap = dict(candidate.get("capture") or {})
+                for k, v in manifest_updates["capture"].items():
+                    if k == "rig_profile":
+                        continue
+                    if v not in ("", None):
+                        cap[k] = v
+                candidate["capture"] = cap
+            # Compare without updated_utc so identical metadata stays a no-op
+            cmp_old = {k: v for k, v in existing_manifest.items() if k != "updated_utc"}
+            cmp_new = {k: v for k, v in candidate.items() if k != "updated_utc"}
+            if cmp_old != cmp_new:
+                candidate["updated_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                new_manifest = candidate
+
+        new_cache: dict | None = None
+        if stage_cache_doc is not None and stage_cache_doc != existing_cache:
+            new_cache = dict(stage_cache_doc)
+
+        if new_ws_doc is None and new_manifest is None and new_cache is None:
+            return archive, False
+
+        replacements: dict[str, bytes] = {}
+        if new_ws_doc is not None:
+            replacements[WORKSPACE_FILE] = json.dumps(new_ws_doc, indent=2, ensure_ascii=False).encode("utf-8")
+        if new_manifest is not None:
+            replacements[PROJECT_FILE] = json.dumps(new_manifest, indent=2, ensure_ascii=False).encode("utf-8")
+        if new_cache is not None:
+            replacements[STAGE_CACHE_FILE] = json.dumps(new_cache, indent=2, ensure_ascii=False).encode("utf-8")
+
+        tmp = archive.with_name(f".{archive.name}.{os.getpid()}.meta.tmp")
+        try:
+            with zipfile.ZipFile(
+                tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True
+            ) as dst_zf:
+                written: set[str] = set()
+                for info in src_zf.infolist():
+                    if info.is_dir():
+                        continue
+                    rel = info.filename
+                    if rel in replacements:
+                        dst_zf.writestr(rel, replacements[rel], compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
+                        written.add(rel)
+                    else:
+                        _copy_zip_entry(src_zf, dst_zf, info)
+                        written.add(rel)
+                for rel, data in replacements.items():
+                    if rel not in written:
+                        dst_zf.writestr(rel, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
+
+            if PROJECT_FILE in replacements:
+                report = validate_lc360_archive(tmp)
+                if not report.ok:
+                    from raven_app.project import ManifestError
+                    raise ManifestError(report.errors)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    try:
+        os.replace(tmp, archive)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    if workspace_dir is not None and Path(workspace_dir).is_dir():
+        write_archive_sync_marker(workspace_dir, archive)
+    return archive, True
+
+
+_ARCHIVE_CATEGORY_REMOVABLE = {
+    "redundant_bakes": True,
+    "mesh": True,
+    "dense": True,
+    "slam": True,
+    "sfm": True,
+    "masks": True,
+    "images": True,
+    "cloud": False,
+    "metadata": False,
+    "other": False,
+}
+
+
+def _classify_archive_member(name: str) -> str:
+    """Map an archive member path to its storage accounting category."""
+    norm = name.replace("\\", "/")
+    if norm in ("images/frames.json", "masks/mask_settings.json", "masks/manifest.json"):
+        return "metadata"
+    if norm.startswith("images/"):
+        return "images"
+    if norm.startswith(("masks/", "sky_masks/")):
+        return "masks"
+    if norm.startswith("slam/"):
+        return "slam"
+    if norm.startswith("sfm_sparse/"):
+        return "sfm"
+    if norm in ("cloud/dense_fused.ply", "cloud/dense_photo.ply", "cloud/dense_report.json"):
+        return "dense"
+    if norm.startswith("mesh/"):
+        return "mesh"
+    if norm.startswith("georef/") or (norm.startswith("cloud/") and norm.lower().endswith(".pcd")):
+        return "redundant_bakes"
+    if norm.startswith("cloud/"):
+        return "cloud"
+    if (
+        norm in (PROJECT_FILE, "workspace.json", STAGE_CACHE_FILE, "thumbnail.png")
+        or norm.startswith(("cameras/", "trajectory/", "gps/", "crs/", "rig_profile/", "dynamic_filter/", "photometric/"))
+    ):
+        return "metadata"
+    return "other"
+
+
+def project_storage_stats(archive_path: Path | str) -> dict:
+    """Return per-category byte accounting and compression statistics for a `.lc360` archive."""
+    p = Path(archive_path).resolve()
+    if not p.is_file() or not zipfile.is_zipfile(p):
+        raise ValueError(f"Not a valid .lc360 archive file: {p}")
+
+    categories: dict[str, dict[str, Any]] = {
+        cat: {"file_count": 0, "uncompressed_bytes": 0, "compressed_bytes": 0, "removable": removable}
+        for cat, removable in _ARCHIVE_CATEGORY_REMOVABLE.items()
+    }
+    total_files = 0
+    total_uncompressed = 0
+    total_compressed = 0
+    stored_ply_bytes = 0
+
+    with zipfile.ZipFile(p, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            total_files += 1
+            total_uncompressed += int(info.file_size)
+            total_compressed += int(info.compress_size)
+            cat = _classify_archive_member(info.filename)
+            bucket = categories[cat]
+            bucket["file_count"] += 1
+            bucket["uncompressed_bytes"] += int(info.file_size)
+            bucket["compressed_bytes"] += int(info.compress_size)
+            if info.filename.lower().endswith(".ply") and info.compress_type == zipfile.ZIP_STORED:
+                stored_ply_bytes += int(info.compress_size)
+
+    return {
+        "path": str(p),
+        "file_bytes": p.stat().st_size,
+        "total_files": total_files,
+        "total_uncompressed_bytes": total_uncompressed,
+        "total_compressed_bytes": total_compressed,
+        "stored_ply_bytes": stored_ply_bytes,
+        "categories": categories,
+    }
+
+
+def plan_reduce_lc360_size(archive_path: Path | str) -> dict:
+    """Inspect a `.lc360` archive and estimate space savings per cleanup option without modifying it."""
+    stats = project_storage_stats(archive_path)
+    cats = stats["categories"]
+    stored_ply = int(stats["stored_ply_bytes"])
+    # Binary PLY files compressed with Deflate level 1 typically shrink ~30-50%; use a conservative 35% estimate.
+    est_ply_recompress_savings = int(round(stored_ply * 0.35))
+    options = {
+        "drop_redundant_bakes": {
+            "bytes": cats["redundant_bakes"]["compressed_bytes"],
+            "files": cats["redundant_bakes"]["file_count"],
+            "recommended": True,
+        },
+        "drop_mesh": {
+            "bytes": cats["mesh"]["compressed_bytes"],
+            "files": cats["mesh"]["file_count"],
+            "recommended": True,
+        },
+        "recompress_clouds": {
+            "bytes": est_ply_recompress_savings,
+            "files": 1 if stored_ply > 0 else 0,
+            "recommended": stored_ply > 0,
+        },
+        "drop_dense": {
+            "bytes": cats["dense"]["compressed_bytes"],
+            "files": cats["dense"]["file_count"],
+            "recommended": False,
+        },
+        "drop_slam": {
+            "bytes": cats["slam"]["compressed_bytes"],
+            "files": cats["slam"]["file_count"],
+            "recommended": False,
+        },
+        "drop_sfm": {
+            "bytes": cats["sfm"]["compressed_bytes"],
+            "files": cats["sfm"]["file_count"],
+            "recommended": False,
+        },
+        "drop_masks": {
+            "bytes": cats["masks"]["compressed_bytes"],
+            "files": cats["masks"]["file_count"],
+            "recommended": False,
+        },
+        "drop_images": {
+            "bytes": cats["images"]["compressed_bytes"],
+            "files": cats["images"]["file_count"],
+            "recommended": False,
+        },
+    }
+    recommended_savings = sum(opt["bytes"] for opt in options.values() if opt["recommended"])
+    return {
+        "path": stats["path"],
+        "file_bytes": stats["file_bytes"],
+        "stats": stats,
+        "options": options,
+        "recommended_savings_bytes": recommended_savings,
+        "projected_recommended_bytes": max(0, stats["file_bytes"] - recommended_savings),
+    }
+
+
+def reduce_lc360_size(
+    archive_path: Path | str,
+    *,
+    dest_archive: Path | str | None = None,
+    drop_redundant_bakes: bool = True,
+    drop_mesh: bool = True,
+    drop_dense: bool = False,
+    drop_slam: bool = False,
+    drop_sfm: bool = False,
+    drop_masks: bool = False,
+    drop_images: bool = False,
+    recompress_clouds: bool = True,
+    log=print,
+) -> dict:
+    """Compact/strip selected heavy caches or bakes from a `.lc360` archive atomically."""
+    src = Path(archive_path).resolve()
+    if not src.is_file() or not is_lc360_archive(src):
+        raise ValueError(f"Not a valid .lc360 project archive: {src}")
+
+    target = Path(dest_archive).resolve() if dest_archive is not None else src
+    if target.suffix.lower() != ARCHIVE_EXT:
+        target = target.with_suffix(ARCHIVE_EXT)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    before_bytes = src.stat().st_size
+
+    drop_cats: set[str] = set()
+    if drop_redundant_bakes:
+        drop_cats.add("redundant_bakes")
+    if drop_mesh:
+        drop_cats.add("mesh")
+    if drop_dense:
+        drop_cats.add("dense")
+    if drop_slam:
+        drop_cats.add("slam")
+    if drop_sfm:
+        drop_cats.add("sfm")
+    if drop_masks:
+        drop_cats.add("masks")
+    if drop_images:
+        drop_cats.add("images")
+
+    removed_files: list[str] = []
+    kept_names: set[str] = set()
+
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.compact.tmp")
+    try:
+        with zipfile.ZipFile(src, "r") as src_zf:
+            src_names = set(src_zf.namelist())
+            manifest = _read_zip_json(src_zf, PROJECT_FILE) if PROJECT_FILE in src_names else {}
+            stage_cache = _read_zip_json(src_zf, STAGE_CACHE_FILE) if STAGE_CACHE_FILE in src_names else {}
+
+            with zipfile.ZipFile(
+                tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True
+            ) as dst_zf:
+                for info in src_zf.infolist():
+                    if info.is_dir():
+                        continue
+                    rel = info.filename
+                    if rel in (PROJECT_FILE, STAGE_CACHE_FILE):
+                        continue
+                    cat = _classify_archive_member(rel)
+                    if cat in drop_cats:
+                        removed_files.append(rel)
+                        continue
+                    force_comp = None
+                    if recompress_clouds and rel.lower().endswith(".ply") and info.compress_type == zipfile.ZIP_STORED:
+                        force_comp = zipfile.ZIP_DEFLATED
+                    _copy_zip_entry(src_zf, dst_zf, info, compress_type=force_comp)
+                    kept_names.add(rel)
+
+                if stage_cache:
+                    stages = stage_cache.get("stages")
+                    if isinstance(stages, dict):
+                        stage_drop_map = {
+                            "dense": ("dense_openmvs", "mesh_openmvs"),
+                            "mesh": ("mesh_openmvs",),
+                            "slam": ("slam",),
+                            "sfm": ("sfm",),
+                            "masks": ("masks",),
+                            "images": ("frames",),
+                        }
+                        for dcat in drop_cats:
+                            for skey in stage_drop_map.get(dcat, ()):
+                                stages.pop(skey, None)
+                    dst_zf.writestr(
+                        STAGE_CACHE_FILE,
+                        json.dumps(stage_cache, indent=2, ensure_ascii=False).encode("utf-8"),
+                        compress_type=zipfile.ZIP_DEFLATED,
+                        compresslevel=1,
+                    )
+                    kept_names.add(STAGE_CACHE_FILE)
+
+                if manifest:
+                    assets = dict(manifest.get("assets") or {})
+                    if "dense" in drop_cats:
+                        assets.pop("dense_cloud", None)
+                        assets.pop("dense_photo_cloud", None)
+                    if "mesh" in drop_cats:
+                        assets.pop("mesh", None)
+                        assets.pop("textured_mesh", None)
+                    if "images" in drop_cats:
+                        assets.pop("images", None)
+                    if "masks" in drop_cats:
+                        assets.pop("masks", None)
+                        assets.pop("sky_masks", None)
+                    # Prune any dangling asset pointer whose target was removed
+                    for akey in list(assets.keys()):
+                        arel = str(assets[akey] or "").rstrip("/")
+                        if not arel:
+                            assets.pop(akey, None)
+                            continue
+                        prefix = arel + "/"
+                        if arel not in kept_names and not any(k.startswith(prefix) for k in kept_names):
+                            assets.pop(akey, None)
+                    manifest["assets"] = assets
+                    manifest["updated_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    dst_zf.writestr(
+                        PROJECT_FILE,
+                        json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8"),
+                        compress_type=zipfile.ZIP_DEFLATED,
+                        compresslevel=1,
+                    )
+                    kept_names.add(PROJECT_FILE)
+
+        if PROJECT_FILE in kept_names:
+            report = validate_lc360_archive(tmp)
+            if not report.ok:
+                from raven_app.project import ManifestError
+                raise ManifestError(report.errors)
+
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    # Clear stale sync marker when compacted in place so cached workspace refreshes cleanly on next open
+    if target == src:
+        ws_cache = workspace_dir_for_archive(src)
+        marker = ws_cache / ARCHIVE_SYNC_MARKER
+        if marker.is_file():
+            marker.unlink(missing_ok=True)
+
+    after_bytes = target.stat().st_size
+    freed_bytes = max(0, before_bytes - after_bytes)
+    log(
+        f"[+] Compacted .lc360 archive: {target.name} "
+        f"({before_bytes / 1e6:.1f} MB -> {after_bytes / 1e6:.1f} MB, freed {freed_bytes / 1e6:.1f} MB)"
+    )
+    return {
+        "path": str(target),
+        "before_bytes": before_bytes,
+        "after_bytes": after_bytes,
+        "freed_bytes": freed_bytes,
+        "removed_files": removed_files,
+        "dropped_categories": sorted(drop_cats),
+    }

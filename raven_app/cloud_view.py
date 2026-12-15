@@ -1,6 +1,8 @@
 """GPU point-cloud swipe comparison with a shared orthographic camera."""
+import copy
 import csv
 import math
+import time
 from itertools import product
 import numpy as np
 from raven_app.i18n import tr
@@ -79,6 +81,7 @@ class CloudView(QOpenGLWidget):
     transform_mode_changed = pyqtSignal(str)
     cloud_transformed = pyqtSignal(int, float, object)
     export_clipped_requested = pyqtSignal()
+    history_changed = pyqtSignal(bool, bool, str, str)
     MAX_DRAW_POINTS = 5_000_000
 
     def __init__(self, parent=None):
@@ -132,6 +135,14 @@ class CloudView(QOpenGLWidget):
         self._dragged = False
         self._original_points = [None, None]
         self._adjustments = [(0.0, np.zeros(3)), (0.0, np.zeros(3))]
+        self._undo_stack: list[dict] = []
+        self._redo_stack: list[dict] = []
+        self._max_history: int = 100
+        self._restoring_history: bool = False
+        self._last_coalesce_key: str | None = None
+        self._last_coalesce_ts: float = 0.0
+        self._clipping_drag_start_state: dict | None = None
+        self._transform_drag_start_measurements: dict | None = None
         self.basemap_enabled = False
         self.basemap_provider = 'satellite'
         from raven_app.basemap_layer import BaseMapLayer, MapTileRenderer
@@ -164,7 +175,8 @@ class CloudView(QOpenGLWidget):
         self._indices[slot] = np.arange(0, len(cloud.points), step, dtype=np.int64)
         self._dirty.update(i for i, c in enumerate(self.clouds) if c is not None)
         if self.measurements or self.pending:
-            self.clear_measurements()
+            self.clear_measurements(record_history=False)
+        self.clear_history(slot=None if first else slot)
         if first: self.fit_all()
         else:
             bounds = np.concatenate([c.points[[np.argmin(c.points[:, j]), np.argmax(c.points[:, j])]] for c in self.clouds if c is not None for j in range(3)])
@@ -190,7 +202,8 @@ class CloudView(QOpenGLWidget):
         self._indices[slot] = None
         self._dirty.add(slot)
         self._scalar_ranges.clear()
-        self.clear_measurements()
+        self.clear_measurements(record_history=False)
+        self.clear_history(slot=slot)
         other = self.clouds[1 - slot]
         if other is not None:
             self.fit_all()
@@ -209,7 +222,186 @@ class CloudView(QOpenGLWidget):
             self.basemap_layer.set_provider(provider)
             self.update()
 
-    def apply_cloud_adjustment(self, slot: int, yaw_deg: float, translation_xyz, is_preview: bool = False, refit: bool = False):
+    def _clipping_state(self) -> dict:
+        return {
+            'enabled': bool(self.clipping_enabled),
+            'box_mode': bool(self.clipping_box_mode),
+            'box_visible': bool(self.clipping_box_visible),
+            'invert': bool(self.clip_invert),
+            'center': tuple(float(x) for x in self.clip_center),
+            'extents': tuple(float(x) for x in self.clip_extents),
+            'yaw': float(self.clip_yaw),
+        }
+
+    @staticmethod
+    def _clipping_states_equal(a: dict, b: dict) -> bool:
+        return (
+            a['enabled'] == b['enabled']
+            and a['box_mode'] == b['box_mode']
+            and a['box_visible'] == b['box_visible']
+            and a['invert'] == b['invert']
+            and abs(a['yaw'] - b['yaw']) <= 1e-6
+            and all(abs(x - y) <= 1e-5 for x, y in zip(a['center'], b['center']))
+            and all(abs(x - y) <= 1e-5 for x, y in zip(a['extents'], b['extents']))
+        )
+
+    def _restore_clipping_state(self, state: dict):
+        self.clipping_enabled = bool(state['enabled'])
+        self.clipping_box_mode = bool(state['box_mode'])
+        self.clipping_box_visible = bool(state['box_visible'])
+        self.clip_invert = bool(state['invert'])
+        self.clip_center = np.asarray(state['center'], dtype=np.float32)
+        self.clip_extents = np.maximum(np.asarray(state['extents'], dtype=np.float32), 0.05)
+        self.clip_yaw = float(state['yaw'])
+        self.clip_min = self.clip_center - self.clip_extents
+        self.clip_max = self.clip_center + self.clip_extents
+        if not self.clipping_box_mode:
+            self._active_clipping_handle = None
+            self._hovered_clipping_handle = None
+        self.clipping_bounds_changed.emit(self.clip_min, self.clip_max, self.clipping_enabled)
+        self.clipping_box_mode_changed.emit(self.clipping_box_mode)
+        self.update()
+
+    def _measurement_state(self) -> dict:
+        return {
+            'measurements': copy.deepcopy(self.measurements),
+            'pending': copy.deepcopy(self.pending),
+        }
+
+    @staticmethod
+    def _measurement_states_equal(a: dict, b: dict) -> bool:
+        return a == b
+
+    def _restore_measurement_state(self, state: dict):
+        self.measurements = copy.deepcopy(state['measurements'])
+        self.pending = copy.deepcopy(state['pending'])
+        self._emit_measurements()
+        self.update()
+
+    def _transform_state(self, slot: int) -> dict:
+        yaw, shift = self._adjustments[slot]
+        return {
+            'yaw': float(yaw),
+            'shift': tuple(float(x) for x in shift),
+        }
+
+    @staticmethod
+    def _transform_states_equal(a: dict, b: dict) -> bool:
+        return (
+            abs(a['yaw'] - b['yaw']) <= 1e-6
+            and all(abs(x - y) <= 1e-6 for x, y in zip(a['shift'], b['shift']))
+        )
+
+    def _restore_transform_state(self, slot: int, state: dict, measurements_state: dict | None = None):
+        if not 0 <= int(slot) < 2 or self.clouds[slot] is None or self._original_points[slot] is None:
+            return
+        self.apply_cloud_adjustment(slot, state['yaw'], state['shift'], is_preview=False, record_history=False)
+        self.cloud_transformed.emit(slot, float(state['yaw']), np.asarray(state['shift'], dtype=np.float64))
+        if measurements_state is not None:
+            self._restore_measurement_state(measurements_state)
+
+    def can_undo(self) -> bool:
+        return bool(self._undo_stack)
+
+    def can_redo(self) -> bool:
+        return bool(self._redo_stack)
+
+    def undo_label(self) -> str:
+        return self._undo_stack[-1]['label'] if self._undo_stack else ''
+
+    def redo_label(self) -> str:
+        return self._redo_stack[-1]['label'] if self._redo_stack else ''
+
+    def _emit_history_changed(self):
+        self.history_changed.emit(self.can_undo(), self.can_redo(), self.undo_label(), self.redo_label())
+
+    def clear_history(self, slot: int | None = None):
+        if slot is None:
+            self._undo_stack.clear()
+            self._redo_stack.clear()
+        else:
+            self._undo_stack = [e for e in self._undo_stack if e.get('slot') != slot]
+            self._redo_stack = [e for e in self._redo_stack if e.get('slot') != slot]
+        self._last_coalesce_key = None
+        self._last_coalesce_ts = 0.0
+        self._emit_history_changed()
+
+    def _push_history(self, entry: dict, coalesce_key: str | None = None):
+        if self._restoring_history:
+            return
+        now = time.monotonic()
+        self._redo_stack.clear()
+        if (
+            coalesce_key is not None
+            and self._undo_stack
+            and self._last_coalesce_key == coalesce_key
+            and (now - self._last_coalesce_ts) <= 0.8
+            and self._undo_stack[-1]['kind'] == entry['kind']
+            and self._undo_stack[-1].get('slot') == entry.get('slot')
+        ):
+            top = self._undo_stack[-1]
+            top['after'] = entry['after']
+            if 'after_measurements' in entry:
+                top['after_measurements'] = entry['after_measurements']
+            self._last_coalesce_ts = now
+            if top['kind'] == 'transform' and self._transform_states_equal(top['before'], top['after']):
+                self._undo_stack.pop()
+                self._last_coalesce_key = None
+            elif top['kind'] == 'clipping' and self._clipping_states_equal(top['before'], top['after']):
+                self._undo_stack.pop()
+                self._last_coalesce_key = None
+            self._emit_history_changed()
+            return
+
+        self._undo_stack.append(entry)
+        if len(self._undo_stack) > self._max_history:
+            del self._undo_stack[:-self._max_history]
+        self._last_coalesce_key = coalesce_key
+        self._last_coalesce_ts = now if coalesce_key is not None else 0.0
+        self._emit_history_changed()
+
+    def _apply_history_entry(self, entry: dict, *, reverse: bool):
+        state_key = 'before' if reverse else 'after'
+        meas_key = 'before_measurements' if reverse else 'after_measurements'
+        kind = entry['kind']
+        if kind == 'transform':
+            self._restore_transform_state(entry['slot'], entry[state_key], entry.get(meas_key))
+        elif kind == 'clipping':
+            self._restore_clipping_state(entry[state_key])
+        elif kind == 'measurements':
+            self._restore_measurement_state(entry[state_key])
+
+    def undo(self) -> str | None:
+        if not self._undo_stack:
+            return None
+        entry = self._undo_stack.pop()
+        self._last_coalesce_key = None
+        self._restoring_history = True
+        try:
+            self._apply_history_entry(entry, reverse=True)
+        finally:
+            self._restoring_history = False
+        self._redo_stack.append(entry)
+        self._emit_history_changed()
+        return entry['label']
+
+    def redo(self) -> str | None:
+        if not self._redo_stack:
+            return None
+        entry = self._redo_stack.pop()
+        self._last_coalesce_key = None
+        self._restoring_history = True
+        try:
+            self._apply_history_entry(entry, reverse=False)
+        finally:
+            self._restoring_history = False
+        self._undo_stack.append(entry)
+        self._emit_history_changed()
+        return entry['label']
+
+    def apply_cloud_adjustment(self, slot: int, yaw_deg: float, translation_xyz, is_preview: bool = False,
+                               refit: bool = False, *, record_history: bool = True,
+                               history_label: str | None = None, coalesce_key: str | None = None):
         """Preview or apply an adjustment relative to the loaded original cloud."""
         if not 0 <= int(slot) < 2 or self.clouds[slot] is None or self._original_points[slot] is None:
             return
@@ -222,6 +414,10 @@ class CloudView(QOpenGLWidget):
         shift = np.asarray(translation_xyz, dtype=np.float64).reshape(3)
         if not np.isfinite([yaw_deg, *shift]).all():
             raise ValueError('Adjustment values must be finite')
+
+        should_record = (not is_preview) and record_history and (not self._restoring_history)
+        before_tf = self._transform_state(slot) if should_record else None
+        before_meas = self._measurement_state() if should_record else None
 
         self._adjustments[slot] = (float(yaw_deg), shift.copy())
 
@@ -238,30 +434,62 @@ class CloudView(QOpenGLWidget):
                 adjusted[start:start+500000] = (original[start:start+500000] - center) @ rot.T + center + shift
             self.clouds[slot].points = adjusted
 
-        self.clear_measurements()
+        self.clear_measurements(record_history=False)
         self._scalar_ranges.clear()
         self._dirty.add(slot)
         if refit:
             self.fit_all()
+
+        if should_record and before_tf is not None:
+            after_tf = self._transform_state(slot)
+            if not self._transform_states_equal(before_tf, after_tf):
+                lbl = history_label or tr("Transform Cloud {slot}").format(slot='AB'[slot])
+                self._push_history({
+                    'kind': 'transform',
+                    'slot': slot,
+                    'before': before_tf,
+                    'after': after_tf,
+                    'before_measurements': before_meas,
+                    'after_measurements': self._measurement_state(),
+                    'label': lbl,
+                }, coalesce_key=coalesce_key)
+
         self.update()
 
-    def reset_cloud_adjustment(self, slot: int):
+    def reset_cloud_adjustment(self, slot: int, *, record_history: bool = True):
         if not 0 <= int(slot) < 2 or self.clouds[int(slot)] is None or self._original_points[int(slot)] is None:
             return
         slot = int(slot)
+        should_record = record_history and (not self._restoring_history)
+        before_tf = self._transform_state(slot)
+        before_meas = self._measurement_state() if should_record else None
         self.clouds[slot].points = self._original_points[slot].copy()
         self._adjustments[slot] = (0.0, np.zeros(3, dtype=np.float64))
-        self.clear_measurements()
+        self.clear_measurements(record_history=False)
         self._scalar_ranges.clear()
         self._dirty.add(slot)
+        after_tf = self._transform_state(slot)
+        if not self._transform_states_equal(before_tf, after_tf):
+            self.cloud_transformed.emit(slot, 0.0, np.zeros(3, dtype=np.float64))
+            if should_record:
+                self._push_history({
+                    'kind': 'transform',
+                    'slot': slot,
+                    'before': before_tf,
+                    'after': after_tf,
+                    'before_measurements': before_meas,
+                    'after_measurements': self._measurement_state(),
+                    'label': tr("Reset Cloud {slot}").format(slot='AB'[slot]),
+                })
         self.update()
 
     def set_background_color(self, color: QColor | str):
         self.bg_color = QColor(color)
         self.update()
 
-    def set_clipping_enabled(self, enabled: bool):
+    def set_clipping_enabled(self, enabled: bool, *, record_history: bool = True):
         """Toggle point cloud clipping shader effect."""
+        before = self._clipping_state() if record_history and not self._restoring_history else None
         self.clipping_enabled = bool(enabled)
         if not self.clipping_enabled:
             self.clipping_box_mode = False
@@ -269,18 +497,28 @@ class CloudView(QOpenGLWidget):
             self._active_clipping_handle = None
             self._hovered_clipping_handle = None
             self.clipping_box_mode_changed.emit(False)
+        if before is not None:
+            after = self._clipping_state()
+            if not self._clipping_states_equal(before, after):
+                self._push_history({'kind': 'clipping', 'before': before, 'after': after, 'label': tr("Clipping box")})
         self.update()
 
-    def set_clipping_bounds(self, c_min: np.ndarray, c_max: np.ndarray, enabled: bool = True):
+    def set_clipping_bounds(self, c_min: np.ndarray, c_max: np.ndarray, enabled: bool = True, *, record_history: bool = True):
+        before = self._clipping_state() if record_history and not self._restoring_history else None
         self.clip_min = np.asarray(c_min, dtype=np.float32)
         self.clip_max = np.asarray(c_max, dtype=np.float32)
         self.clip_center = (self.clip_min + self.clip_max) * 0.5
         self.clip_extents = np.maximum((self.clip_max - self.clip_min) * 0.5, 0.05)
         self.clipping_enabled = bool(enabled)
         self.clipping_bounds_changed.emit(self.clip_min, self.clip_max, self.clipping_enabled)
+        if before is not None:
+            after = self._clipping_state()
+            if not self._clipping_states_equal(before, after):
+                self._push_history({'kind': 'clipping', 'before': before, 'after': after, 'label': tr("Resize clipping box")})
         self.update()
 
-    def set_clip_box(self, center: np.ndarray, extents: np.ndarray, yaw_deg: float = 0.0, enabled: bool | None = None):
+    def set_clip_box(self, center: np.ndarray, extents: np.ndarray, yaw_deg: float = 0.0, enabled: bool | None = None, *, record_history: bool = True):
+        before = self._clipping_state() if record_history and not self._restoring_history else None
         self.clip_center = np.asarray(center, dtype=np.float32)
         self.clip_extents = np.maximum(np.asarray(extents, dtype=np.float32), 0.05)
         self.clip_yaw = float(yaw_deg)
@@ -289,19 +527,29 @@ class CloudView(QOpenGLWidget):
         if enabled is not None:
             self.clipping_enabled = bool(enabled)
         self.clipping_bounds_changed.emit(self.clip_min, self.clip_max, self.clipping_enabled)
+        if before is not None:
+            after = self._clipping_state()
+            if not self._clipping_states_equal(before, after):
+                self._push_history({'kind': 'clipping', 'before': before, 'after': after, 'label': tr("Clipping box")})
         self.update()
 
-    def set_clip_yaw(self, yaw_deg: float):
+    def set_clip_yaw(self, yaw_deg: float, *, record_history: bool = True):
+        before = self._clipping_state() if record_history and not self._restoring_history else None
         self.clip_yaw = float(yaw_deg)
         self.clipping_bounds_changed.emit(self.clip_min, self.clip_max, self.clipping_enabled)
+        if before is not None:
+            after = self._clipping_state()
+            if not self._clipping_states_equal(before, after):
+                self._push_history({'kind': 'clipping', 'before': before, 'after': after, 'label': tr("Rotate clipping box")})
         self.update()
 
-    def set_clipping_box_mode(self, enabled: bool):
+    def set_clipping_box_mode(self, enabled: bool, *, record_history: bool = True):
+        before = self._clipping_state() if record_history and not self._restoring_history else None
         self.clipping_box_mode = bool(enabled)
         self.clipping_box_visible = bool(enabled)
         if self.clipping_box_mode:
             if np.any(self.clip_extents > 1e8) or self.clip_extents[0] <= 0:
-                self.reset_clipping_to_clouds()
+                self.reset_clipping_to_clouds(record_history=False)
             else:
                 self.clipping_enabled = True
             self.status_changed.emit(tr("3D Clipping Box active. Drag arrows to resize, rings to rotate, or center to move."))
@@ -309,30 +557,50 @@ class CloudView(QOpenGLWidget):
             self._active_clipping_handle = None
             self._hovered_clipping_handle = None
         self.clipping_box_mode_changed.emit(self.clipping_box_mode)
+        if before is not None:
+            after = self._clipping_state()
+            if not self._clipping_states_equal(before, after):
+                self._push_history({'kind': 'clipping', 'before': before, 'after': after, 'label': tr("Clipping box")})
         self.update()
 
-    def set_clipping_box_visible(self, visible: bool):
+    def set_clipping_box_visible(self, visible: bool, *, record_history: bool = True):
         """Toggle 3D box wireframe/handles/HUD visibility while keeping shader slice active."""
+        before = self._clipping_state() if record_history and not self._restoring_history else None
         self.clipping_box_visible = bool(visible)
         self.clipping_box_mode = bool(visible)
         self._active_clipping_handle = None
         self._hovered_clipping_handle = None
         self.clipping_box_mode_changed.emit(self.clipping_box_mode)
+        if before is not None:
+            after = self._clipping_state()
+            if not self._clipping_states_equal(before, after):
+                self._push_history({'kind': 'clipping', 'before': before, 'after': after, 'label': tr("Clipping box")})
         self.update()
 
-    def align_clipping_box_to_cloud(self):
+    def align_clipping_box_to_cloud(self, *, record_history: bool = True):
         """Snap clipping box yaw to the active transform cloud's rotation angle."""
         slot = self.active_transform_slot
         if 0 <= slot < len(self._adjustments):
+            before = self._clipping_state() if record_history and not self._restoring_history else None
             yaw, _ = self._adjustments[slot]
-            self.set_clip_yaw(yaw)
+            self.set_clip_yaw(yaw, record_history=False)
             self.status_changed.emit(tr(f"Clipping box aligned to Cloud {'AB'[slot]} (Yaw: {yaw:+.2f}°)."))
+            if before is not None:
+                after = self._clipping_state()
+                if not self._clipping_states_equal(before, after):
+                    self._push_history({'kind': 'clipping', 'before': before, 'after': after, 'label': tr("Align clipping box")})
 
-    def set_clip_invert(self, invert: bool):
+    def set_clip_invert(self, invert: bool, *, record_history: bool = True):
+        before = self._clipping_state() if record_history and not self._restoring_history else None
         self.clip_invert = bool(invert)
+        if before is not None:
+            after = self._clipping_state()
+            if not self._clipping_states_equal(before, after):
+                self._push_history({'kind': 'clipping', 'before': before, 'after': after, 'label': tr("Invert clipping box")})
         self.update()
 
-    def reset_clipping_to_clouds(self):
+    def reset_clipping_to_clouds(self, *, record_history: bool = True):
+        before = self._clipping_state() if record_history and not self._restoring_history else None
         valid = [c for c in self.clouds if c is not None and c.points is not None and len(c.points) > 0]
         if not valid:
             self.clip_center = np.array([0.0, 0.0, 0.0], dtype=np.float32)
@@ -356,6 +624,10 @@ class CloudView(QOpenGLWidget):
         self.clipping_box_mode = True
         self.clipping_bounds_changed.emit(self.clip_min, self.clip_max, True)
         self.clipping_box_mode_changed.emit(True)
+        if before is not None:
+            after = self._clipping_state()
+            if not self._clipping_states_equal(before, after):
+                self._push_history({'kind': 'clipping', 'before': before, 'after': after, 'label': tr("Reset clipping box")})
         self.update()
 
     def get_clipped_points(self, slot: int = 0) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
@@ -541,13 +813,26 @@ class CloudView(QOpenGLWidget):
         hint = {'navigate':'Drag to orbit; right/middle drag to pan; wheel to zoom.', 'point':'Click a cloud point to read its original XYZ coordinates.', 'distance':'Click two points to measure 3D distance and XYZ differences.', 'polyline':'Click vertices; Enter finishes the polyline; Escape cancels.', 'angle':'Click three points; the second point is the angle vertex.'}
         self.status_changed.emit(hint[mode])
 
-    def clear_measurements(self):
+    def clear_measurements(self, *, record_history: bool = False):
+        had_any = bool(self.measurements or self.pending)
+        before = self._measurement_state() if (record_history and had_any and not self._restoring_history) else None
         self.measurements.clear(); self.pending.clear(); self.measurement_added.emit(''); self.update()
+        if before is not None:
+            after = self._measurement_state()
+            if not self._measurement_states_equal(before, after):
+                self._push_history({'kind': 'measurements', 'before': before, 'after': after, 'label': tr("Clear measurements")})
 
     def undo_measurement(self):
+        if not self.pending and not self.measurements:
+            return
+        before = self._measurement_state() if not self._restoring_history else None
         if self.pending: self.pending.pop()
         elif self.measurements: self.measurements.pop()
         self._emit_measurements(); self.update()
+        if before is not None:
+            after = self._measurement_state()
+            if not self._measurement_states_equal(before, after):
+                self._push_history({'kind': 'measurements', 'before': before, 'after': after, 'label': tr("Remove measurement")})
 
     def _emit_measurements(self):
         self.measurement_added.emit('\n'.join(m['label'] for m in self.measurements))
@@ -1410,13 +1695,21 @@ void main(){
     def _add_pick(self, record):
         if record is None:
             self.status_changed.emit('No visible point near the cursor. Zoom in and click the cloud.'); return
+        before = self._measurement_state() if not self._restoring_history else None
+        prev_count = len(self.measurements)
         self.pending.append(record)
         count={'point':1,'distance':2,'angle':3}.get(self.mode)
-        if count is not None and len(self.pending)==count: self._finish_measurement()
+        if count is not None and len(self.pending)==count: self._finish_measurement(record_history=False)
+        if before is not None:
+            after = self._measurement_state()
+            if not self._measurement_states_equal(before, after):
+                lbl = tr("Add measurement") if len(self.measurements) > prev_count else tr("Add measurement point")
+                self._push_history({'kind': 'measurements', 'before': before, 'after': after, 'label': lbl})
         self.update()
 
-    def _finish_measurement(self):
+    def _finish_measurement(self, *, record_history: bool = True):
         if not self.pending or (self.mode=='polyline' and len(self.pending)<2): return
+        before = self._measurement_state() if (record_history and not self._restoring_history) else None
         points=[r['xyz'] for r in self.pending]
         try: value,unit=measurement_value(self.mode,points)
         except ValueError as exc:
@@ -1429,7 +1722,12 @@ void main(){
             d=np.array(points[1])-points[0]; label+=' | Delta XYZ '+', '.join(f'{v:+.6f}' for v in d)+' m'
         label+=' | '+', '.join(r['cloud']+':'+str(r['index']) for r in self.pending)
         self.measurements.append({'type':self.mode,'points':list(self.pending),'value':value,'unit':unit,'label':label})
-        self.pending=[]; self._emit_measurements(); self.update()
+        self.pending=[]; self._emit_measurements()
+        if before is not None:
+            after = self._measurement_state()
+            if not self._measurement_states_equal(before, after):
+                self._push_history({'kind': 'measurements', 'before': before, 'after': after, 'label': tr("Add measurement")})
+        self.update()
 
     def export_measurements(self, path):
         with open(path,'w',newline='',encoding='utf-8-sig') as stream:
@@ -1524,6 +1822,7 @@ void main(){
                 self._clipping_drag_start_center = self.clip_center.copy()
                 self._clipping_drag_start_extents = self.clip_extents.copy()
                 self._clipping_drag_start_yaw = float(self.clip_yaw)
+                self._clipping_drag_start_state = self._clipping_state()
                 self.update()
                 return
 
@@ -1567,6 +1866,7 @@ void main(){
                     self._active_gizmo_axis = hit_gizmo
                     self._transform_drag_start_pos = pos
                     self._transform_drag_start_val = (float(self._adjustments[slot][0]), self._adjustments[slot][1].copy())
+                    self._transform_drag_start_measurements = self._measurement_state()
                     self.update()
                     return
 
@@ -1820,23 +2120,55 @@ void main(){
 
     def mouseReleaseEvent(self, event):
         if self._active_clipping_handle is not None:
+            handle = self._active_clipping_handle
+            before_state = self._clipping_drag_start_state
+            after_state = self._clipping_state()
+            if before_state is not None and not self._clipping_states_equal(before_state, after_state):
+                lbl = (
+                    tr("Rotate clipping box") if handle == 'rot_yaw'
+                    else tr("Move clipping box") if handle == 'center'
+                    else tr("Resize clipping box")
+                )
+                self._push_history({'kind': 'clipping', 'before': before_state, 'after': after_state, 'label': lbl})
             self._active_clipping_handle = None
             self._clipping_drag_start_pos = None
             self._clipping_drag_start_center = None
             self._clipping_drag_start_extents = None
             self._clipping_drag_start_bounds = None
+            self._clipping_drag_start_state = None
             self.setCursor(Qt.CursorShape.ArrowCursor)
             self.update()
             return
 
         if self._active_gizmo_axis is not None:
             slot = self.active_transform_slot
+            axis = self._active_gizmo_axis
+            start_yaw, start_shift = self._transform_drag_start_val
+            before_tf = {'yaw': float(start_yaw), 'shift': tuple(float(x) for x in start_shift)}
+            before_meas = self._transform_drag_start_measurements
             yaw, shift = self._adjustments[slot]
-            self.apply_cloud_adjustment(slot, yaw, shift, is_preview=False)
+            self.apply_cloud_adjustment(slot, yaw, shift, is_preview=False, record_history=False)
             self.cloud_transformed.emit(slot, yaw, shift)
+            after_tf = self._transform_state(slot)
+            if not self._transform_states_equal(before_tf, after_tf):
+                slot_lbl = 'AB'[slot]
+                lbl = (
+                    tr("Rotate Cloud {slot}").format(slot=slot_lbl) if axis == 'yaw'
+                    else tr("Move Cloud {slot}").format(slot=slot_lbl)
+                )
+                self._push_history({
+                    'kind': 'transform',
+                    'slot': slot,
+                    'before': before_tf,
+                    'after': after_tf,
+                    'before_measurements': before_meas,
+                    'after_measurements': self._measurement_state(),
+                    'label': lbl,
+                })
             self._active_gizmo_axis = None
             self._transform_drag_start_pos = None
             self._transform_drag_start_val = None
+            self._transform_drag_start_measurements = None
             self.setCursor(Qt.CursorShape.ArrowCursor)
             self.update()
             return

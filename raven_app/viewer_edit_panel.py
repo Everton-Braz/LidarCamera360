@@ -154,7 +154,10 @@ class ViewerEditPanel(QWidget):
     def _on_spin_value_changed(self, *args):
         if not self._busy:
             yaw, translation = self._values()
-            self.renderer.apply_cloud_adjustment(self.active_slot, yaw, translation, is_preview=False)
+            self.renderer.apply_cloud_adjustment(
+                self.active_slot, yaw, translation, is_preview=False,
+                coalesce_key=f"spin_{self.active_slot}",
+            )
 
     def _sync_adjustment(self, slot=None):
         values = getattr(self.renderer, "_adjustments", [None, None])[self.active_slot]
@@ -172,7 +175,11 @@ class ViewerEditPanel(QWidget):
             self.renderer.apply_cloud_adjustment(self.active_slot, yaw, translation, is_preview=False)
 
     def _apply(self):
-        self._preview()
+        if not self._busy:
+            yaw, translation = self._values()
+            self.renderer.apply_cloud_adjustment(
+                self.active_slot, yaw, translation, is_preview=False, coalesce_key=None,
+            )
 
     def _reset(self):
         self.renderer.reset_cloud_adjustment(self.active_slot)

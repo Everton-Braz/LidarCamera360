@@ -7,8 +7,8 @@ from typing import Optional
 from PyQt6.QtCore import QEventLoop, Qt, QThread, QTimer
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
-    QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QMessageBox, QProgressDialog, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QHBoxLayout, QLabel, QMessageBox, QProgressDialog, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
     Action, FluentIcon, InfoBar, InfoBarPosition, LineEdit, NavigationItemPosition,
@@ -38,8 +38,9 @@ from raven_app.project import (
 from raven_app.project_archive import (
     clean_workspace_cache, create_empty_lc360_archive, inspect_lc360_archive,
     is_lc360_archive, is_workspace_synced_to_archive, open_lc360_workspace,
-    pack_lc360_archive, sync_workspace_to_archive, workspace_dir_for_archive,
-    write_archive_sync_marker,
+    pack_lc360_archive, plan_reduce_lc360_size, reduce_lc360_size,
+    resolve_deliverables_dir, sync_workspace_to_archive, update_lc360_metadata,
+    workspace_dir_for_archive, write_archive_sync_marker,
 )
 from raven_app.project_validate import validate_project
 from raven_app.i18n import (
@@ -260,10 +261,12 @@ class RavenMainWindow(FluentWindow):
         project_menu.addAction(_reg_action(FluentIcon.PLAY, "Start Unified Workflow", self._action_start_workflow, "F5"))
         project_menu.addSeparator()
         project_menu.addAction(_reg_action(FluentIcon.CHECKBOX, "Validate Project (.lc360)...", lambda: self.validate_current_project()))
+        project_menu.addAction(_reg_action(FluentIcon.BROOM, "Reduce Size / Compact Project (.lc360)...", lambda: self.compact_current_project()))
         project_menu.addAction(_reg_action(FluentIcon.BROOM, "Clean Intermediate Caches...", lambda: self.clean_project_caches()))
         project_menu.addAction(_reg_action(FluentIcon.DELETE, "Clean Workspace Cache...", lambda: self.clean_app_workspace_cache()))
         project_menu.addSeparator()
         project_menu.addAction(_reg_action(FluentIcon.FOLDER, "Open Project Location", self._action_open_project_folder))
+        project_menu.addAction(_reg_action(FluentIcon.FOLDER, "Open Deliverables Folder", self._action_open_deliverables_folder))
         project_menu.addAction(_reg_action(FluentIcon.TILES, "Rig Profiles...", lambda: self.switchTo(self.calib_view)))
         title_bar.add_menu("project", tr("Project"), project_menu)
 
@@ -608,7 +611,33 @@ class RavenMainWindow(FluentWindow):
                 )
 
         if archive_target is not None:
-            def _save_archive() -> Path:
+            def _save_archive() -> tuple[Path, bool]:
+                # Fast metadata-only path when workspace binary artifacts are already synced to .lc360
+                if (
+                    archive_target.is_file()
+                    and is_lc360_archive(archive_target)
+                    and is_workspace_synced_to_archive(target, archive_target)
+                ):
+                    _persist_workspace_files(target)
+                    manifest_updates = None
+                    if (target / PROJECT_FILE).is_file():
+                        try:
+                            ws_man = json.loads((target / PROJECT_FILE).read_text(encoding="utf-8"))
+                            manifest_updates = {
+                                "dt_sync_seconds": ws_man.get("dt_sync_seconds"),
+                                "capture": {
+                                    k: v for k, v in (ws_man.get("capture") or {}).items()
+                                    if k in ("scanner", "insv")
+                                },
+                            }
+                        except (OSError, ValueError):
+                            manifest_updates = None
+                    return update_lc360_metadata(
+                        archive_target,
+                        workspace_state=state,
+                        manifest_updates=manifest_updates,
+                        workspace_dir=target,
+                    )
                 # Never overwrite a populated .lc360 archive with an empty/unsynced workspace cache.
                 if (
                     archive_target.is_file()
@@ -618,10 +647,10 @@ class RavenMainWindow(FluentWindow):
                 ):
                     open_lc360_workspace(archive_target, work_dir=target)
                 _persist_workspace_files(target)
-                return sync_workspace_to_archive(target, archive_target, workspace_state=state)
+                return sync_workspace_to_archive(target, archive_target, workspace_state=state), True
 
             try:
-                packed = self._run_archive_task(
+                packed, changed = self._run_archive_task(
                     tr("Save Project"),
                     tr("Saving .lc360 project..."),
                     _save_archive,
@@ -636,9 +665,10 @@ class RavenMainWindow(FluentWindow):
             add_recent_project(packed)
             self._refresh_recent_menu()
             self._update_window_title()
+            content_msg = str(packed) if changed else f"{packed} ({tr('up to date')})"
             InfoBar.success(
                 title=tr("Project saved"),
-                content=str(packed),
+                content=content_msg,
                 orient=Qt.Orientation.Horizontal,
                 position=InfoBarPosition.TOP,
                 duration=3000,
@@ -884,6 +914,182 @@ class RavenMainWindow(FluentWindow):
             return
         if hasattr(os, "startfile"):
             os.startfile(str(target))
+
+    def _action_open_deliverables_folder(self) -> None:
+        target: Optional[Path] = None
+        if self.current_project_file is not None:
+            ws_state = self.workflow_view.get_workspace_state() if hasattr(self.workflow_view, "get_workspace_state") else {}
+            target = resolve_deliverables_dir(self.current_project_file, workspace_state=ws_state)
+        else:
+            ws = self._resolve_active_project_dir()
+            if ws is not None:
+                target = ws / "deliverables"
+        if target is None or not target.exists():
+            InfoBar.info(
+                title=tr("No deliverables folder yet"),
+                content=tr("Run a workflow or export deliverables first."),
+                parent=self,
+            )
+            return
+        if hasattr(os, "startfile"):
+            os.startfile(str(target))
+
+    def compact_current_project(self, archive_path: Optional[Path | str] = None) -> Optional[Path]:
+        """Inspect `.lc360` storage breakdown and optionally compact or strip heavy caches."""
+        if archive_path is not None and not isinstance(archive_path, bool):
+            target = Path(archive_path).resolve()
+        elif self.current_project_file is not None and self.current_project_file.is_file():
+            target = self.current_project_file
+        else:
+            base_ref = self.current_project_file or self.current_project_dir
+            start_dir = str(base_ref.parent) if base_ref else ""
+            chosen, _ = QFileDialog.getOpenFileName(
+                self,
+                tr("Select .lc360 Project File to Compact"),
+                start_dir,
+                tr("LidarCamera360 Project (*.lc360);;All files (*.*)"),
+            )
+            if not chosen:
+                return None
+            target = Path(chosen).resolve()
+
+        if not is_lc360_archive(target):
+            InfoBar.info(
+                title=tr("Not a .lc360 file"),
+                content=tr("Open or select a single-file .lc360 project archive first."),
+                parent=self,
+            )
+            return None
+
+        plan = plan_reduce_lc360_size(target)
+        stats = plan["stats"]
+        cats = stats["categories"]
+        opts = plan["options"]
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(tr("Reduce Size / Compact Project (.lc360)"))
+        dlg.setMinimumWidth(500)
+        layout = QVBoxLayout(dlg)
+
+        header = QLabel(
+            tr("Project: {name} ({mb:.1f} MB across {n} files)").format(
+                name=target.name, mb=plan["file_bytes"] / 1e6, n=stats["total_files"]
+            )
+        )
+        header.setWordWrap(True)
+        layout.addWidget(header)
+
+        breakdown_lines = []
+        cat_labels = [
+            ("cloud", tr("Canonical colored cloud (kept)")),
+            ("images", tr("Canonical camera frames")),
+            ("masks", tr("Person & sky masks")),
+            ("slam", tr("Raw SLAM point cloud & logs")),
+            ("sfm", tr("SfM sparse feature model")),
+            ("dense", tr("OpenMVS dense cloud cache")),
+            ("mesh", tr("Embedded baked meshes")),
+            ("redundant_bakes", tr("Redundant .pcd / georef bakes")),
+            ("metadata", tr("Manifest, poses, trajectory & GPS")),
+        ]
+        for key, label in cat_labels:
+            b = cats.get(key) or {}
+            if b.get("file_count", 0) > 0:
+                breakdown_lines.append(
+                    f"• {label}: {b['compressed_bytes'] / 1e6:.1f} MB ({b['file_count']} files)"
+                )
+        breakdown_lbl = QLabel("\n".join(breakdown_lines))
+        breakdown_lbl.setWordWrap(True)
+        layout.addWidget(breakdown_lbl)
+
+        option_specs = [
+            ("drop_redundant_bakes", tr("Strip redundant .pcd / georef bakes (re-exportable from cloud)")),
+            ("drop_mesh", tr("Strip embedded baked meshes (kept in deliverables folder)")),
+            ("recompress_clouds", tr("Recompress uncompressed .ply clouds (Deflate level 1)")),
+            ("drop_dense", tr("Drop cached dense_fused.ply (re-run OpenMVS if meshing later)")),
+            ("drop_slam", tr("Drop raw SLAM cloud (re-colorize disabled unless re-run)")),
+            ("drop_sfm", tr("Drop SfM sparse cache")),
+            ("drop_masks", tr("Drop person & sky masks")),
+            ("drop_images", tr("Drop canonical camera frames (smallest archive; view/export cloud only)")),
+        ]
+        checks: dict[str, QCheckBox] = {}
+        for key, label in option_specs:
+            info = opts[key]
+            est_mb = info["bytes"] / 1e6
+            cb = QCheckBox(f"{label}  (~{est_mb:.1f} MB)")
+            cb.setChecked(bool(info["recommended"]))
+            cb.setEnabled(info["bytes"] > 0 or info["files"] > 0)
+            checks[key] = cb
+            layout.addWidget(cb)
+
+        projected_lbl = QLabel("")
+        layout.addWidget(projected_lbl)
+
+        def _update_projection() -> None:
+            saved = sum(opts[k]["bytes"] for k, cb in checks.items() if cb.isChecked())
+            proj = max(0, plan["file_bytes"] - saved)
+            projected_lbl.setText(
+                tr("Estimated savings: ~{save:.1f} MB  →  Projected size: ~{proj:.1f} MB").format(
+                    save=saved / 1e6, proj=proj / 1e6
+                )
+            )
+
+        for cb in checks.values():
+            cb.stateChanged.connect(_update_projection)
+        _update_projection()
+
+        buttons = QDialogButtonBox(dlg)
+        btn_inplace = buttons.addButton(tr("Compact In Place"), QDialogButtonBox.ButtonRole.AcceptRole)
+        btn_copy = buttons.addButton(tr("Save Compact Copy..."), QDialogButtonBox.ButtonRole.ActionRole)
+        buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+
+        chosen_mode = {"mode": None}
+        btn_inplace.clicked.connect(lambda: (chosen_mode.__setitem__("mode", "inplace"), dlg.accept()))
+        btn_copy.clicked.connect(lambda: (chosen_mode.__setitem__("mode", "copy"), dlg.accept()))
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+
+        if dlg.exec() != QDialog.DialogCode.Accepted or chosen_mode["mode"] is None:
+            return None
+
+        dest: Optional[Path] = None
+        if chosen_mode["mode"] == "copy":
+            default_copy = target.parent / f"{target.stem}-compact.lc360"
+            chosen_path, _ = QFileDialog.getSaveFileName(
+                self,
+                tr("Save Compact .lc360 Copy"),
+                str(default_copy),
+                tr("LidarCamera360 Project (*.lc360);;All files (*.*)"),
+            )
+            if not chosen_path:
+                return None
+            dest = Path(chosen_path).resolve()
+
+        kwargs = {k: bool(cb.isChecked()) for k, cb in checks.items()}
+        try:
+            res = self._run_archive_task(
+                tr("Compact Project"),
+                tr("Compacting .lc360 project..."),
+                lambda: reduce_lc360_size(target, dest_archive=dest, **kwargs),
+            )
+        except Exception as exc:
+            InfoBar.error(title=tr("Compact failed"), content=str(exc), parent=self, duration=7000)
+            return None
+
+        out_path = Path(res["path"])
+        if self.current_project_file is not None and out_path == self.current_project_file:
+            self.workflow_view._refresh_deliverable_badges()
+        InfoBar.success(
+            title=tr("Project compacted"),
+            content=tr("{name}: {before:.1f} MB → {after:.1f} MB (freed {freed:.1f} MB)").format(
+                name=out_path.name,
+                before=res["before_bytes"] / 1e6,
+                after=res["after_bytes"] / 1e6,
+                freed=res["freed_bytes"] / 1e6,
+            ),
+            parent=self,
+            duration=6000,
+        )
+        return out_path
 
     def _action_about(self) -> None:
         QMessageBox.about(
