@@ -203,9 +203,14 @@ def refine(slam_dir: Path, output: Path, log=print):
     selected, skipped, selection = geo.select_loop_pairs(nodes, max_neighbors=max_loops)
     loops, evidence, rejected = [], [], []
     log(f'Global SLAM refinement: {len(nodes)} submaps, {len(selected)} revisit candidates.')
+    target_ids = sorted({j for _, j, _, _ in selected})
+    node_normals = {j: geo.estimate_point_normals(nodes[j].points) for j in target_ids}
     for number, (i, j, _, _) in enumerate(selected):
         try:
-            rotation, translation, row = geo.propose_loop(nodes[i], nodes[j], 42+31*i+j, *loop_limits(nodes, i, j))
+            rotation, translation, row = geo.propose_loop(
+                nodes[i], nodes[j], 42+31*i+j, *loop_limits(nodes, i, j),
+                target_normals_full=node_normals.get(j),
+            )
             loops.append((i, j, rotation, translation, 'loop'))
             evidence.append(row)
         except ValueError as exc:

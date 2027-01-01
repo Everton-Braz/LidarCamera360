@@ -228,7 +228,7 @@ class PointCloudViewerWindow(QMainWindow):
         self.point_size.setRange(0.1, 20.0)
         self.point_size.setSingleStep(0.2)
         self.point_size.setValue(2.0)
-        self.point_size.setFixedWidth(125)  # comfortably fits number and buttons without squishing
+        self.point_size.setFixedWidth(160)  # comfortably fits number and chevron buttons without clipping
         self.point_size.valueChanged.connect(self._on_spin_point_size_changed)
         row2.addWidget(self.point_size)
 

@@ -1,0 +1,758 @@
+{
+  "camera": "3DMakerPro Raven Max built-in fisheye pair",
+  "builtin_cameras": true,
+  "mask_settings": {
+    "schema": 1,
+    "fisheye_border_percent": 0.0,
+    "fisheye_border_percent_by_camera": {},
+    "rectangles": {},
+    "ellipses": {},
+    "polygons": {
+      "cam2": [
+        [
+          [
+            1.0,
+            0.65866
+          ],
+          [
+            0.97063,
+            0.70971
+          ],
+          [
+            0.92924,
+            0.75976
+          ],
+          [
+            0.88785,
+            0.7978
+          ],
+          [
+            0.81842,
+            0.84585
+          ],
+          [
+            0.74366,
+            0.88288
+          ],
+          [
+            0.66756,
+            0.90891
+          ],
+          [
+            0.6008,
+            0.92392
+          ],
+          [
+            0.52737,
+            0.93293
+          ],
+          [
+            0.43525,
+            0.93393
+          ],
+          [
+            0.37917,
+            0.92893
+          ],
+          [
+            0.31108,
+            0.91692
+          ],
+          [
+            0.23765,
+            0.8959
+          ],
+          [
+            0.16555,
+            0.86587
+          ],
+          [
+            0.10414,
+            0.83083
+          ],
+          [
+            0.05073,
+            0.79079
+          ],
+          [
+            0.0,
+            0.73974
+          ],
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            1.0
+          ]
+        ],
+        [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.28729
+          ],
+          [
+            0.04272,
+            0.24324
+          ],
+          [
+            0.10414,
+            0.1962
+          ],
+          [
+            0.16555,
+            0.16116
+          ],
+          [
+            0.23765,
+            0.13113
+          ],
+          [
+            0.31108,
+            0.11011
+          ],
+          [
+            0.37917,
+            0.0981
+          ],
+          [
+            0.43525,
+            0.09309
+          ],
+          [
+            0.52737,
+            0.09409
+          ],
+          [
+            0.6008,
+            0.1031
+          ],
+          [
+            0.66756,
+            0.11812
+          ],
+          [
+            0.74366,
+            0.14414
+          ],
+          [
+            0.81842,
+            0.18118
+          ],
+          [
+            0.88785,
+            0.22923
+          ],
+          [
+            0.92924,
+            0.26727
+          ],
+          [
+            0.97063,
+            0.31732
+          ],
+          [
+            1.0,
+            0.36837
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        [
+          [
+            0.14,
+            0.885
+          ],
+          [
+            0.45,
+            0.9
+          ],
+          [
+            0.72,
+            0.915
+          ],
+          [
+            0.72,
+            1.0
+          ],
+          [
+            0.14,
+            1.0
+          ]
+        ]
+      ],
+      "cam3": [
+        [
+          [
+            0.0,
+            0.66767
+          ],
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.71171
+          ],
+          [
+            0.95327,
+            0.76376
+          ],
+          [
+            0.89586,
+            0.80981
+          ],
+          [
+            0.84379,
+            0.84184
+          ],
+          [
+            0.77971,
+            0.87187
+          ],
+          [
+            0.70093,
+            0.8979
+          ],
+          [
+            0.62884,
+            0.91291
+          ],
+          [
+            0.54873,
+            0.92092
+          ],
+          [
+            0.48064,
+            0.92092
+          ],
+          [
+            0.39519,
+            0.91191
+          ],
+          [
+            0.32176,
+            0.8959
+          ],
+          [
+            0.26035,
+            0.87588
+          ],
+          [
+            0.1976,
+            0.84785
+          ],
+          [
+            0.14286,
+            0.81582
+          ],
+          [
+            0.08545,
+            0.77177
+          ],
+          [
+            0.03872,
+            0.72372
+          ]
+        ],
+        [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.33333
+          ],
+          [
+            0.03338,
+            0.28328
+          ],
+          [
+            0.0721,
+            0.24124
+          ],
+          [
+            0.13351,
+            0.19119
+          ],
+          [
+            0.18558,
+            0.15916
+          ],
+          [
+            0.24433,
+            0.13113
+          ],
+          [
+            0.32043,
+            0.10511
+          ],
+          [
+            0.39252,
+            0.08909
+          ],
+          [
+            0.47263,
+            0.08008
+          ],
+          [
+            0.55674,
+            0.08008
+          ],
+          [
+            0.63151,
+            0.08809
+          ],
+          [
+            0.70227,
+            0.1031
+          ],
+          [
+            0.7757,
+            0.12713
+          ],
+          [
+            0.83311,
+            0.15315
+          ],
+          [
+            0.89052,
+            0.18719
+          ],
+          [
+            0.94927,
+            0.23323
+          ],
+          [
+            1.0,
+            0.28929
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        [
+          [
+            0.28,
+            0.885
+          ],
+          [
+            0.55,
+            0.885
+          ],
+          [
+            0.64,
+            0.905
+          ],
+          [
+            0.64,
+            1.0
+          ],
+          [
+            0.28,
+            1.0
+          ]
+        ]
+      ]
+    }
+  },
+  "scanner": "3DMakerPro Raven Max",
+  "lens_model": "EQUIRECTANGULAR",
+  "transform_convention": "camera_to_trajectory_body",
+  "cam0_front_intrinsics": {
+    "width": 7680,
+    "height": 3840,
+    "camera_model": "EQUIRECTANGULAR"
+  },
+  "T_lidar_to_cam0_rigid_4x4": [
+    [
+      0.0,
+      0.0,
+      1.0,
+      0.0
+    ],
+    [
+      -0.8571673007021124,
+      -0.5150380749100543,
+      0.0,
+      0.0
+    ],
+    [
+      0.5150380749100543,
+      -0.8571673007021124,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "lever_arm_cam0_meters": {
+    "dx": 0.0,
+    "dy": 0.0,
+    "dz": 0.0,
+    "norm_distance_cm": 0.0
+  },
+  "topics": {
+    "lidar": "/vanjee_722z",
+    "imu": "/vanjee_imu_packets"
+  },
+  "auxiliary_cameras": [
+    {
+      "camera_name": "cam2",
+      "source_path": "",
+      "source_type": "bag_topic",
+      "source_stream_index": null,
+      "enabled": true,
+      "fps": 2.0,
+      "time_offset_s": 0.0,
+      "camera_model": "OPENCV_FISHEYE",
+      "intrinsics": {
+        "fx": 1132.3182527855104,
+        "fy": 1133.2145992772741,
+        "cx": 1418.3917409836697,
+        "cy": 2052.161201575739,
+        "k1": -0.038270841282115976,
+        "k2": -0.0034800078855478085,
+        "k3": 0.0017787216331950858,
+        "k4": -0.00028058610673626716,
+        "width": 3000,
+        "height": 4000
+      },
+      "T_lidar_to_cam2_rigid_4x4": [
+        [
+          -0.35109979754244874,
+          0.003940333275149394,
+          0.9363297527790797,
+          0.059963778532054444
+        ],
+        [
+          -0.8122506335967417,
+          -0.49875660886561396,
+          -0.3024743845924231,
+          -0.02552510630821848
+        ],
+        [
+          0.4658088023935824,
+          -0.8667331301424643,
+          0.17831388259499764,
+          -0.06718884367491892
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "description": "builtin from rig profile raven_max",
+      "image_rotation_deg": 270,
+      "lidar_bag_path": "",
+      "calibration_report": {
+        "intrinsics": {
+          "status": "calibrated",
+          "source": "rig_profile",
+          "profile_id": "raven_max",
+          "camera_name": "cam2"
+        },
+        "time_offset": {
+          "status": "configured",
+          "source": "rig_profile",
+          "profile_id": "raven_max",
+          "applied": true,
+          "seconds": 0.0,
+          "camera_name": "cam2"
+        },
+        "extrinsics": {
+          "status": "calibrated",
+          "source": "rig_profile",
+          "profile_id": "raven_max",
+          "camera_name": "cam2",
+          "transform_key": "T_lidar_to_cam2_rigid_4x4"
+        },
+        "camera_name": "cam2",
+        "camera_model": "OPENCV_FISHEYE"
+      }
+    },
+    {
+      "camera_name": "cam3",
+      "source_path": "",
+      "source_type": "bag_topic",
+      "source_stream_index": null,
+      "enabled": true,
+      "fps": 2.0,
+      "time_offset_s": 0.0,
+      "camera_model": "OPENCV_FISHEYE",
+      "intrinsics": {
+        "fx": 1129.8550470538335,
+        "fy": 1130.4066390419723,
+        "cx": 1542.840459606045,
+        "cy": 1999.0430726626448,
+        "k1": -0.04199234287629643,
+        "k2": -0.0004922590284048212,
+        "k3": 0.0011696000565215574,
+        "k4": -0.00030335451231047967,
+        "width": 3000,
+        "height": 4000
+      },
+      "T_lidar_to_cam2_rigid_4x4": [
+        [
+          -0.3251973919982675,
+          -0.00794584663368578,
+          -0.9456127747438688,
+          -0.022300924017119094
+        ],
+        [
+          0.819098309823937,
+          -0.5020840295293043,
+          -0.2774699733938547,
+          -0.028082153341408678
+        ],
+        [
+          -0.47257233846374774,
+          -0.8647823372461363,
+          0.16978484651468323,
+          -0.0658023026666015
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "description": "builtin from rig profile raven_max",
+      "image_rotation_deg": 270,
+      "lidar_bag_path": "",
+      "calibration_report": {
+        "intrinsics": {
+          "status": "calibrated",
+          "source": "rig_profile",
+          "profile_id": "raven_max",
+          "camera_name": "cam3"
+        },
+        "time_offset": {
+          "status": "configured",
+          "source": "rig_profile",
+          "profile_id": "raven_max",
+          "applied": true,
+          "seconds": 0.0,
+          "camera_name": "cam3"
+        },
+        "extrinsics": {
+          "status": "calibrated",
+          "source": "rig_profile",
+          "profile_id": "raven_max",
+          "camera_name": "cam3",
+          "transform_key": "T_lidar_to_cam3_rigid_4x4"
+        },
+        "camera_name": "cam3",
+        "camera_model": "OPENCV_FISHEYE"
+      },
+      "T_lidar_to_cam3_rigid_4x4": [
+        [
+          -0.3251973919982675,
+          -0.00794584663368578,
+          -0.9456127747438688,
+          -0.022300924017119094
+        ],
+        [
+          0.819098309823937,
+          -0.5020840295293043,
+          -0.2774699733938547,
+          -0.028082153341408678
+        ],
+        [
+          -0.47257233846374774,
+          -0.8647823372461363,
+          0.16978484651468323,
+          -0.0658023026666015
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    }
+  ],
+  "schema": 2,
+  "profile_id": "raven_max",
+  "name": "3DMakerPro Raven Max",
+  "description": "3DMakerPro Raven Max: two built-in fisheye cameras (cam2 = /camera_left, cam3 = /camera_right of the IMAGE bag), factory calibration of unit JMK6000606 (Kannala-Brandt, 3000x4000 portrait; stored frames are rotated 270 deg clockwise). The per-unit calib.json next to a capture always replaces these numbers. cam0 is NOT a real camera: the rig code needs a main body, and the Max has no 360 camera, so it is a nominal placeholder that never receives frames. Fixed masks (lens rim and the scanner handle) are in mask_settings, in rotated portrait coordinates.",
+  "scanner_spec": {
+    "model": "3DMakerPro Raven Max",
+    "lidar_topic": "/vanjee_722z",
+    "imu_topic": "/vanjee_imu_packets",
+    "preset": "raven_max"
+  },
+  "bodies": [
+    {
+      "body_id": "main",
+      "source": "",
+      "clock": {
+        "sync": "gyro",
+        "time_offset_s": 0.0,
+        "dt_tolerance_s": 0.6
+      },
+      "cameras": [
+        {
+          "name": "cam0",
+          "model": "EQUIRECTANGULAR",
+          "width": 7680,
+          "height": 3840,
+          "intrinsics": {},
+          "T_lidar_to_cam": [
+            [
+              0.0,
+              0.0,
+              1.0,
+              0.0
+            ],
+            [
+              -0.8571673007021124,
+              -0.5150380749100543,
+              0.0,
+              0.0
+            ],
+            [
+              0.5150380749100543,
+              -0.8571673007021124,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "body_id": "builtin",
+      "source": "bag_topic",
+      "clock": {
+        "sync": "photometric",
+        "time_offset_s": 0.0,
+        "dt_tolerance_s": 3.0
+      },
+      "cameras": [
+        {
+          "name": "cam2",
+          "model": "OPENCV_FISHEYE",
+          "width": 3000,
+          "height": 4000,
+          "intrinsics": {
+            "fx": 1132.3182527855104,
+            "fy": 1133.2145992772741,
+            "cx": 1418.3917409836697,
+            "cy": 2052.161201575739,
+            "k1": -0.038270841282115976,
+            "k2": -0.0034800078855478085,
+            "k3": 0.0017787216331950858,
+            "k4": -0.00028058610673626716
+          },
+          "T_lidar_to_cam": [
+            [
+              -0.35109979754244874,
+              0.003940333275149394,
+              0.9363297527790797,
+              0.059963778532054444
+            ],
+            [
+              -0.8122506335967417,
+              -0.49875660886561396,
+              -0.3024743845924231,
+              -0.02552510630821848
+            ],
+            [
+              0.4658088023935824,
+              -0.8667331301424643,
+              0.17831388259499764,
+              -0.06718884367491892
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "valid_radius_px": 1680.0,
+          "image_rotation_deg": 270
+        },
+        {
+          "name": "cam3",
+          "model": "OPENCV_FISHEYE",
+          "width": 3000,
+          "height": 4000,
+          "intrinsics": {
+            "fx": 1129.8550470538335,
+            "fy": 1130.4066390419723,
+            "cx": 1542.840459606045,
+            "cy": 1999.0430726626448,
+            "k1": -0.04199234287629643,
+            "k2": -0.0004922590284048212,
+            "k3": 0.0011696000565215574,
+            "k4": -0.00030335451231047967
+          },
+          "T_lidar_to_cam": [
+            [
+              -0.3251973919982675,
+              -0.00794584663368578,
+              -0.9456127747438688,
+              -0.022300924017119094
+            ],
+            [
+              0.819098309823937,
+              -0.5020840295293043,
+              -0.2774699733938547,
+              -0.028082153341408678
+            ],
+            [
+              -0.47257233846374774,
+              -0.8647823372461363,
+              0.16978484651468323,
+              -0.0658023026666015
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "valid_radius_px": 1680.0,
+          "image_rotation_deg": 270
+        }
+      ]
+    }
+  ],
+  "mount_prior": {
+    "rot_sigma_deg": 6.0,
+    "trans_sigma_cm": 4.0
+  },
+  "validated_on": [],
+  "is_default": false
+}

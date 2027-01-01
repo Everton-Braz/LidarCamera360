@@ -26,6 +26,7 @@ from raven_app.mask_resources import (masker_environment, resolve_masker_executa
                                       resolve_vulkan_schedule,
                                       resolve_vulkan_shaders_dir)
 from raven_app.person_masks import (DEFAULT_THRESHOLD, apply_mask_exclusions, fisheye_cutoff_radius,
+                                    image_orientation, mask_orientation_mismatch,
                                     normalize_mask_config, static_keep_mask)
 
 
@@ -451,6 +452,7 @@ class MaskSettingsDialog(QDialog):
         self.preview_paths = {}
         self.frames_by_camera = {}
         self._current_source = None
+        self._loaded_orientations = {}
         self._person_masks = {}
         self._preview_process = None
         self._preview_temp = None
@@ -945,6 +947,13 @@ class MaskSettingsDialog(QDialog):
         self._current_source = frames[index]
         self.canvas.set_image(self._current_source)
         self._sync_border_spin_state()
+        camera = self.camera_combo.currentText()
+        if self.canvas.image is not None and not self.canvas.image.isNull():
+            shape = (self.canvas.image.height(), self.canvas.image.width())
+            self._loaded_orientations[camera] = image_orientation(shape)
+            mismatch = mask_orientation_mismatch(self.config, camera, shape)
+            if mismatch:
+                self.preview_status.setText(mismatch)
         self.frame_label.setText(f'{index + 1}/{len(frames)}  {self._current_source.name}')
 
     def _frame_changed(self, index):
@@ -1243,4 +1252,8 @@ class MaskSettingsDialog(QDialog):
 
     def settings(self):
         self.config['fisheye_border_percent_by_camera'][self.camera_combo.currentText()] = self.border_spin.value()
+        if self._loaded_orientations:
+            aspects = dict(self.config.get('image_aspect_by_camera') or {})
+            aspects.update(self._loaded_orientations)
+            self.config['image_aspect_by_camera'] = aspects
         return normalize_mask_config(self.config)

@@ -127,6 +127,7 @@ def _encode_webp_textures(
     texture_quality: int,
     max_texture_size: int | None,
 ) -> tuple[bool, int]:
+    from concurrent.futures import ThreadPoolExecutor
     from PIL import Image
 
     Image.MAX_IMAGE_PIXELS = None
@@ -134,11 +135,14 @@ def _encode_webp_textures(
     textures = scene.get('textures') or []
     converted_images: set[int] = set()
 
-    for img_idx, image in enumerate(images):
-        bv_idx = image.get('bufferView')
-        if bv_idx is None or bv_idx not in bv_blobs:
-            continue
-        raw = bv_blobs[bv_idx]
+    jobs = [
+        (img_idx, image['bufferView'], bv_blobs[image['bufferView']])
+        for img_idx, image in enumerate(images)
+        if image.get('bufferView') is not None and image.get('bufferView') in bv_blobs
+    ]
+
+    def encode_one(job):
+        img_idx, bv_idx, raw = job
         with Image.open(io.BytesIO(raw)) as im:
             w, h = im.size
             resized = False
@@ -150,12 +154,20 @@ def _encode_webp_textures(
             if im.mode not in ('RGB', 'RGBA'):
                 im = im.convert('RGBA' if 'A' in im.getbands() else 'RGB')
             out_buf = io.BytesIO()
-            im.save(out_buf, format='WEBP', quality=int(texture_quality), method=4)
+            im.save(out_buf, format='WEBP', quality=int(texture_quality), method=2)
             webp_bytes = out_buf.getvalue()
+        return img_idx, bv_idx, raw, webp_bytes, resized
 
+    if len(jobs) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1, len(jobs))) as pool:
+            results = list(pool.map(encode_one, jobs))
+    else:
+        results = [encode_one(job) for job in jobs]
+
+    for img_idx, bv_idx, raw, webp_bytes, resized in results:
         if resized or len(webp_bytes) < len(raw):
             bv_blobs[bv_idx] = webp_bytes
-            image['mimeType'] = 'image/webp'
+            images[img_idx]['mimeType'] = 'image/webp'
             converted_images.add(img_idx)
 
     if converted_images:
@@ -187,9 +199,10 @@ def _encode_draco_primitives(
     normal_quantization_bits: int,
     compression_level: int,
 ) -> int:
+    from concurrent.futures import ThreadPoolExecutor
     import DracoPy
 
-    encoded_count = 0
+    jobs = []
     for mesh in scene.get('meshes') or []:
         for prim in mesh.get('primitives') or []:
             if prim.get('mode', 4) != 4:
@@ -218,48 +231,60 @@ def _encode_draco_primitives(
             if norm_idx is not None:
                 normals = np.asarray(_read_accessor(scene, buffers, norm_idx), dtype=np.float64)
 
-            # Only drop attributes that DracoPy encodes natively; any extra custom attributes remain uncompressed.
-            blob = DracoPy.encode(
-                pts,
-                faces=faces,
-                quantization_bits=int(quantization_bits),
-                compression_level=int(compression_level),
-                tex_coord=uv,
-                normals=normals,
-                tex_coord_quantization_bits=int(tex_coord_quantization_bits) if uv is not None else None,
-                normal_quantization_bits=int(normal_quantization_bits) if normals is not None else None,
-            )
-            dec = DracoPy.decode(blob)
-            attr_map: dict[str, int] = {}
-            for a in getattr(dec, 'attributes', ()):
-                name = _DRACO_ATTR_TYPES.get(a.get('attribute_type'))
-                if name in attrs:
-                    attr_map[name] = int(a['unique_id'])
-            if 'POSITION' not in attr_map:
-                continue
+            jobs.append((prim, attrs, idx_idx, pts, faces, uv, normals))
 
-            bv_idx = len(scene.setdefault('bufferViews', []))
-            scene['bufferViews'].append({'buffer': 0, 'byteOffset': 0, 'byteLength': len(blob)})
-            bv_blobs[bv_idx] = blob
+    def encode_one(job):
+        prim, attrs, idx_idx, pts, faces, uv, normals = job
+        blob = DracoPy.encode(
+            pts,
+            faces=faces,
+            quantization_bits=int(quantization_bits),
+            compression_level=int(compression_level),
+            tex_coord=uv,
+            normals=normals,
+            tex_coord_quantization_bits=int(tex_coord_quantization_bits) if uv is not None else None,
+            normal_quantization_bits=int(normal_quantization_bits) if normals is not None else None,
+        )
+        dec = DracoPy.decode(blob)
+        attr_map: dict[str, int] = {}
+        for a in getattr(dec, 'attributes', ()):
+            name = _DRACO_ATTR_TYPES.get(a.get('attribute_type'))
+            if name in attrs:
+                attr_map[name] = int(a['unique_id'])
+        if 'POSITION' not in attr_map:
+            return None
+        return prim, attrs, idx_idx, blob, attr_map, int(len(dec.points)), int(len(dec.faces) * 3)
 
-            dec_verts = int(len(dec.points))
-            dec_indices = int(len(dec.faces) * 3)
+    if len(jobs) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1, len(jobs))) as pool:
+            results = list(pool.map(encode_one, jobs))
+    else:
+        results = [encode_one(job) for job in jobs]
 
-            scene['accessors'][idx_idx].pop('bufferView', None)
-            scene['accessors'][idx_idx].pop('byteOffset', None)
-            scene['accessors'][idx_idx]['count'] = dec_indices
+    encoded_count = 0
+    for result in results:
+        if result is None:
+            continue
+        prim, attrs, idx_idx, blob, attr_map, dec_verts, dec_indices = result
+        bv_idx = len(scene.setdefault('bufferViews', []))
+        scene['bufferViews'].append({'buffer': 0, 'byteOffset': 0, 'byteLength': len(blob)})
+        bv_blobs[bv_idx] = blob
 
-            for gltf_attr in attr_map:
-                acc = scene['accessors'][attrs[gltf_attr]]
-                acc.pop('bufferView', None)
-                acc.pop('byteOffset', None)
-                acc['count'] = dec_verts
+        scene['accessors'][idx_idx].pop('bufferView', None)
+        scene['accessors'][idx_idx].pop('byteOffset', None)
+        scene['accessors'][idx_idx]['count'] = dec_indices
 
-            prim.setdefault('extensions', {})['KHR_draco_mesh_compression'] = {
-                'bufferView': bv_idx,
-                'attributes': attr_map,
-            }
-            encoded_count += 1
+        for gltf_attr in attr_map:
+            acc = scene['accessors'][attrs[gltf_attr]]
+            acc.pop('bufferView', None)
+            acc.pop('byteOffset', None)
+            acc['count'] = dec_verts
+
+        prim.setdefault('extensions', {})['KHR_draco_mesh_compression'] = {
+            'bufferView': bv_idx,
+            'attributes': attr_map,
+        }
+        encoded_count += 1
 
     if encoded_count:
         used = scene.setdefault('extensionsUsed', [])

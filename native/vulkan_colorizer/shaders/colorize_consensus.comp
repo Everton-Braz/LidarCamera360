@@ -195,7 +195,7 @@ void main() {
         if (apply_base || apply_advanced) {
             vec3 linear_rgb = srgb_to_linear(sampled_rgb);
             if (apply_base) {
-                float r_px_norm = r_px / 1620.0;
+                float r_px_norm = r_px / max(max_radius, 1.0);
                 float r2 = r_px_norm * r_px_norm;
                 float r4 = r2 * r2;
                 float r6 = r4 * r2;
@@ -211,8 +211,8 @@ void main() {
                 linear_rgb = apply_ppisp_homography(linear_rgb);
                 float luminance = dot(linear_rgb, vec3(0.2126, 0.7152, 0.0722));
                 vec3 grid_log_gain = sample_bilateral_grid(vec3(
-                    u / 3840.0,
-                    v / 3840.0,
+                    u / max(zbuf_scale.x * float(zbuf_size.x), 1.0),
+                    v / max(zbuf_scale.y * float(zbuf_size.y), 1.0),
                     luminance));
                 linear_rgb *= exp(clamp(grid_log_gain, vec3(-0.35), vec3(0.35)));
             }

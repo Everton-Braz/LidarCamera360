@@ -18,12 +18,12 @@ import numpy as np
 INPUT = 432
 VERSION = 1
 # (tile = shorter side / divisor, overlap, drop the top row of the upright frame)
-LEVELS = {'tensorrt': ((2, .5, False), (3, 1 / 3, True)),
+LEVELS = {'tensorrt': ((2, .5, True), (2.5, .25, True)),
           'vulkan': ((2, .5, True),)}
 ORIENTATION_LEVELS = ((2, .5, True),)
 ORIENTATION_SAMPLES = 6
 MIN_TILE_KEPT = .03
-CHUNK = 40
+CHUNK = 250
 
 
 def _spans(length, tile, step):
@@ -105,7 +105,7 @@ def write_views(image, turns, levels, fixed, folder, prefix):
         size = (min(width, INPUT), min(height, INPUT))
         if size != (width, height):
             tile = cv2.resize(tile, size, interpolation=cv2.INTER_AREA)
-        done, data = cv2.imencode('.jpg', tile, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        done, data = cv2.imencode('.jpg', tile, [cv2.IMWRITE_JPEG_QUALITY, 90])
         if not done:
             raise OSError('Cannot write detector view')
         data.tofile(Path(folder) / f'{prefix}_{number:03d}.jpg')
@@ -135,7 +135,7 @@ class TiledDetector:
     def __init__(self, work_dir, detect, levels, keep_for=lambda shape, source: None):
         self.input, self.output = Path(work_dir) / 'in', Path(work_dir) / 'out'
         self.detect, self.levels, self.keep_for = detect, levels, keep_for
-        self.workers = max(2, min(8, (os.cpu_count() or 4) // 2))
+        self.workers = max(2, min(16, os.cpu_count() or 4))
         self.passes = 0
 
     def run(self, jobs, finish, levels=None):

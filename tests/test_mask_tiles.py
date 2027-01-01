@@ -52,7 +52,7 @@ class MaskTileTests(unittest.TestCase):
                 self.assertTrue(seen.all() or len(boxes) == 1)
 
     def test_views_per_frame_stay_bounded(self):
-        self.assertEqual(len(mask_tiles.tile_boxes(2880, 2944, mask_tiles.LEVELS['tensorrt'])), 22)
+        self.assertEqual(len(mask_tiles.tile_boxes(2880, 2944, mask_tiles.LEVELS['tensorrt'])), 13)
         self.assertEqual(len(mask_tiles.tile_boxes(2880, 2944, mask_tiles.LEVELS['vulkan'])), 7)
         self.assertEqual(mask_tiles.tile_boxes(400, 400, mask_tiles.LEVELS['tensorrt']), [(0, 0, 400, 400)])
 

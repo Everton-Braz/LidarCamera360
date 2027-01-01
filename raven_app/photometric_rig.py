@@ -898,8 +898,15 @@ def refine_rig(dataset, init_calibration, dt_init, *, masks_dir=None, mode='phot
         for key in ('T_lidar_to_cam1_rigid_4x4', 'cam1_rear_intrinsics', 'lever_arm_cam1_meters',
                     'rotation_euler_xyz_deg_cam1', 'relative_lens_angle_deg', 'lens_baseline_cm'):
             candidate.pop(key, None)
-    main_reason = (main_report or {}).get('rejection_reason') if main_report else 'main body not refined'
-    candidate.update(quality_status='accepted' if accepted_main else 'rejected', valid=accepted_main,
+    accepted_aux = any(verdicts.get(b.name) for b in bodies if b is not main)
+    if main_report is not None:
+        main_reason = main_report.get('rejection_reason')
+    elif accepted_aux:
+        main_reason = 'main body has no frames; auxiliary cameras refined'
+    else:
+        main_reason = 'main body not refined'
+    candidate.update(quality_status='accepted' if accepted_main else ('auxiliary_only' if (main_report is None and accepted_aux) else 'rejected'),
+                     valid=accepted_main,
                      rejection_reason=None if accepted_main else main_reason)
 
     auxiliary = []

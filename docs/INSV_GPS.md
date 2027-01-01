@@ -115,3 +115,19 @@ GPS antenna (including sensor offset), or suitable surveyed control points.
 The test folder contains a ROS bag and INSV only, with no existing point cloud
 or COLMAP reconstruction. The legacy `FAST-LIVO2/georeference.py` guesses timing
 and heading and should not be used automatically for this static-fix capture.
+
+## Scanner GPS and RTK (3DMakerPro Raven Max)
+
+The Raven Max records its own GPS next to the LiDAR bag: `GPS_<name>.bag` (ROS1) and `RTK_<name>.bin` (NMEA text).
+`extract-gps` accepts them like an INSV (`--insv GPS_x.bag RTK_x.bin`, optional `--lidar-bag`), the workflow takes
+`--gps-file` (default: found beside the LiDAR bag; implies `--process-gps`), and the unified workflow has a **GPS / RTK file** row.
+
+- Bags are read by message type (`sensor_msgs/NavSatFix`, `gps_common/GPSFix`, `nmea_msgs/Sentence`, `std_msgs/String` with NMEA), not by topic name.
+  NMEA needs GGA (position, quality) and ideally RMC (date); checksums are verified and the quality is kept (4 = RTK fixed, 5 = RTK float).
+- An empty bag or a receiver that never had a fix is a normal result: `gps_report.json` says `no_valid_gps` with the counts and the reason, and
+  the cloud stays in its local frame. (The sample capture's GPS bag is empty and its RTK file has 333 epochs, none with a fix.)
+- Time: fixes must land on the SLAM clock (the LiDAR bag's header clock). Bag fixes use their record time minus the LiDAR bag's
+  record-minus-header offset. An NMEA file has no host time, so its epochs (with or without fix) are assumed uniform over the LiDAR bag;
+  the median of UTC minus that estimate places the valid fixes. That assumption is written to the report (`timing`).
+- Source priority for georeferencing: scanner fixes with RTK quality (4/5), then the INSV GPS, then other scanner fixes.
+  The GPS stage is reused from a project only when the source files are unchanged.

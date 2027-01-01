@@ -546,6 +546,13 @@ def inspect_project_artifacts(path: Path | str | None) -> dict:
         or (root / "rig_calibration.json").is_file()
     )
     has_gps = (deliv_dir / "gps").is_dir() and any((deliv_dir / "gps").iterdir())
+    gps_source_signature = None
+    if has_gps and (deliv_dir / "gps" / "gps_report.json").is_file():
+        try:
+            gps_source_signature = (json.loads((deliv_dir / "gps" / "gps_report.json").read_text(encoding="utf-8"))
+                                    .get("gps_source") or {}).get("signature")
+        except (OSError, ValueError, AttributeError):
+            gps_source_signature = None
     has_colored_cloud = colored_cloud is not None or has_ply or has_pcd
     can_incremental = bool(
         has_colored_cloud and (has_colmap or (has_poses and img_count >= 2))
@@ -576,5 +583,6 @@ def inspect_project_artifacts(path: Path | str | None) -> dict:
         "has_optimized_glb": has_optimized_glb,
         "has_trajectory": traj is not None,
         "has_gps": has_gps,
+        "gps_source_signature": gps_source_signature,
         "can_run_incremental_deliverables": can_incremental,
     }

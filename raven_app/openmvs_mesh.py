@@ -132,7 +132,7 @@ def sample_surface(vertices, faces, count, seed=0):
 def mesh_vs_lidar(lidar_xyz, vertices, faces, *, sample=200_000, seed=0):
     """How far the surface is from the LiDAR, and how much of the LiDAR the surface covers."""
     from scipy.spatial import cKDTree
-    points, area = sample_surface(vertices, faces, min(8_000_000, max(sample, 4 * len(faces))), seed)
+    points, area = sample_surface(vertices, faces, min(1_000_000, max(sample, 4 * len(faces))), seed)
     report = {'faces': int(len(faces)), 'vertices': int(len(vertices)), 'area_m2': round(area, 1),
               'accuracy_vs_lidar': od.accuracy_vs_lidar(lidar_xyz, points, sample=sample, seed=seed)}
     rng = np.random.default_rng(seed)

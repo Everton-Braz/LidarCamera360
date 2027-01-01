@@ -6,7 +6,41 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ---
 
-## [v0.5.0] - 2026-11-25
+## [Unreleased]
+
+---
+
+## [v0.5.0] - 2027-01-01
+
+### 3DMakerPro Raven Max (built-in side cameras, masks, GPS/RTK)
+- **Two built-in fisheye cameras.** The IMAGE bag's `/camera_left` and `/camera_right` become `cam2` and `cam3`
+  (order is always front, left, right, then the bag's order) and each gets its own factory calibration from
+  `calib.json` (`camera_info.left/right`, `out_put.left/right`); frames are rotated 270 degrees to the portrait
+  calibration. A side's calibration is never used for another side; the front camera is unchanged. Principal points and
+  the factory mount are kept: they are not re-fitted from the SfM model.
+- **Unsynchronised clocks.** The Max stamps LiDAR/IMU with its own clock and images with the host clock. The record-minus-header
+  offset of each bag is measured from a sample of messages (`bag_io.bag_clock_conversion`) and image times are shifted onto the
+  LiDAR clock (one log line); frames outside the LiDAR bag's time range are skipped; equal clocks change nothing. The frame
+  cache signature now includes the topic and the clock and is versioned.
+- **VIO falls back to LIO** (with a message) when the image bag has no front camera or its clock differs, in `workflow` and
+  `slam`.
+- **Profile and masks.** New scanner preset `raven_max` (`--scanner raven_max`, GUI) and shipped profile
+  `configs/profiles/raven_max.json` ("3DMakerPro Raven Max", cam2/cam3, with `image_rotation_deg` per camera). Its
+  `mask_settings` hold the lens-rim/corner exclusion and the scanner handle for both cameras, applied with `--mask-persons`.
+  The per-unit `calib.json` beside the capture always wins over the profile.
+- **Scanner GPS and RTK** (`raven_app/scanner_gps.py`): reads `GPS_*.bag` (NavSatFix, GPSFix, nmea_msgs/Sentence,
+  std_msgs/String by message type) and `RTK_*.bin` / `.nmea` / `.txt` NMEA (checksums verified, fix quality kept). An empty bag or a
+  receiver without fix is reported as `no_valid_gps`, never an error. Fixes are placed on the SLAM clock (bag record time minus the LiDAR
+  offset; for NMEA files from the epoch index). Source priority: scanner RTK (4/5), INSV GPS, other scanner fixes. New `--gps-file`,
+  `extract-gps` accepts `.bag`/`.bin`, and the unified workflow has a GPS/RTK row filled in from adjacent files. The GPS stage is no longer
+  reused when its source changes.
+
+### Stability, UI & localization (QA v0.5.0)
+- **Theme switching stability:** replaced runtime `QApplication.setStyleSheet(...)` with `QApplication.setPalette(...)` to eliminate Windows access violations (`0xC0000005`) when switching themes with the 3D viewer open.
+- **New Project dialog:** migrated `_NewProjectDialog` to Fluent `BodyLabel`, `PrimaryPushButton`, and `PushButton` so labels and buttons stay legible in dark mode.
+- **CLI error handling:** `inspect-bag` now exits non-zero when a `.bag` file is missing; expected CLI errors print a clean message instead of a raw Python traceback (set `LC360_DEBUG=1` for full tracebacks).
+- **3D Viewer & responsive layout:** widened the `Point Size` spinbox so values like `2.00` do not clip; wrapped `dense_layout` in `FlowLayout` and widened studio input labels / `aux_input` so PT-BR labels do not clip at `960×660`; fixed overlapping EN/PT-BR text below Auxiliary Camera and missing runtime retranslations in Settings/Studio/title bar menu buttons.
+- **Portuguese (Brazil) translation:** added 394 missing translations to `locales/pt-BR.json` (1,306 total keys, verified placeholder compatibility).
 
 ### 🧭 True north and georeferencing
 - **Solar compass**: the sun seen in the calibrated 360 photos gives the heading from its computed position, offline.
@@ -67,9 +101,6 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
   interactive 2D map selector in Studio/Colorize to speed up colorization, 3DGS export, and dense photogrammetry/meshing.
 - **Optional GLB compression (`optimize-glb`, `--optimize-glb`):** compresses textured `.glb` meshes using WebP textures
   and Draco geometry when `DracoPy` is installed, with non-fatal fallback to uncompressed GLB.
-- **Timelapse dataset trimming (`--trim-time-base`):** choose between real-time LiDAR seconds (`lidar`) or video
-  playback seconds (`video-playback`, player timelines) in CLI and Studio, with automatic timelapse detection and
-  frame-accurate `.insv` + `.bag` synchronized slicing.
 - **Timelapse dataset trimming (`--trim-time-base`):** choose between real-time LiDAR seconds (`lidar`) or video
   playback seconds (`video-playback`, player timelines) in CLI and Studio, with automatic timelapse detection and
   frame-accurate `.insv` + `.bag` synchronized slicing.

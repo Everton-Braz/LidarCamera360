@@ -11,8 +11,8 @@ from PyQt6.QtWidgets import (
     QHBoxLayout, QLabel, QMessageBox, QProgressDialog, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
-    Action, FluentIcon, InfoBar, InfoBarPosition, LineEdit, NavigationItemPosition,
-    PushButton, RoundMenu, FluentWindow,
+    Action, BodyLabel, FluentIcon, InfoBar, InfoBarPosition, LineEdit, NavigationItemPosition,
+    PrimaryPushButton, PushButton, RoundMenu, FluentWindow,
     setTheme, Theme, isDarkTheme
 )
 
@@ -86,16 +86,20 @@ class _NewProjectDialog(QDialog):
         parent_wrap.setLayout(parent_row)
         parent_row.setContentsMargins(0, 0, 0, 0)
 
-        form.addRow(tr("Project name:"), self.name_input)
-        form.addRow(tr("Location:"), parent_wrap)
+        form.addRow(BodyLabel(tr("Project name:"), self), self.name_input)
+        form.addRow(BodyLabel(tr("Location:"), self), parent_wrap)
         layout.addLayout(form)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self
-        )
-        buttons.accepted.connect(self._on_accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_ok = PrimaryPushButton(tr("OK"), self)
+        btn_ok.setDefault(True)
+        btn_ok.clicked.connect(self._on_accept)
+        btn_cancel = PushButton(tr("Cancel"), self)
+        btn_cancel.clicked.connect(self.reject)
+        btn_row.addWidget(btn_ok)
+        btn_row.addWidget(btn_cancel)
+        layout.addLayout(btn_row)
 
     def _browse_parent(self):
         folder = QFileDialog.getExistingDirectory(self, tr("Select Project Location"), self.parent_input.text().strip())
@@ -579,7 +583,7 @@ class RavenMainWindow(FluentWindow):
             return self.save_project_as()
 
         state = self.workflow_view.get_workspace_state()
-        scanner = ["auto", "eagle", "raven"][self.workflow_view.scanner_combo.currentIndex()]
+        scanner = ["auto", "eagle", "raven", "raven_max"][self.workflow_view.scanner_combo.currentIndex()]
 
         def _persist_workspace_files(ws_root: Path) -> None:
             ws_root.mkdir(parents=True, exist_ok=True)
@@ -912,8 +916,11 @@ class RavenMainWindow(FluentWindow):
         if target is None or not target.is_dir():
             InfoBar.info(title=tr("No project folder"), content=tr("Create or open a project first."), parent=self)
             return
-        if hasattr(os, "startfile"):
-            os.startfile(str(target))
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(str(target))
+        except Exception as exc:
+            InfoBar.error(title=tr("Could not open folder"), content=str(exc), parent=self, duration=5000)
 
     def _action_open_deliverables_folder(self) -> None:
         target: Optional[Path] = None
@@ -931,8 +938,11 @@ class RavenMainWindow(FluentWindow):
                 parent=self,
             )
             return
-        if hasattr(os, "startfile"):
-            os.startfile(str(target))
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(str(target))
+        except Exception as exc:
+            InfoBar.error(title=tr("Could not open folder"), content=str(exc), parent=self, duration=5000)
 
     def compact_current_project(self, archive_path: Optional[Path | str] = None) -> Optional[Path]:
         """Inspect `.lc360` storage breakdown and optionally compact or strip heavy caches."""
@@ -1242,35 +1252,44 @@ class RavenMainWindow(FluentWindow):
                 return
         unregister_language_listener(self._on_language_changed_globally)
         try:
+            from PyQt6 import sip
             from qfluentwidgets.components.widgets.info_bar import InfoBarManager
             for pos_key in list(InfoBarManager.managers.keys()):
                 mgr = InfoBarManager.make(pos_key)
                 self.removeEventFilter(mgr)
                 grp = mgr.aniGroups.pop(self, None)
-                if grp is not None:
+                if grp is not None and not sip.isdeleted(grp):
                     grp.stop()
                     grp.clear()
                     grp.deleteLater()
                 bars = list(mgr.infoBars.pop(self, []))
                 for bar in bars:
+                    if sip.isdeleted(bar):
+                        continue
                     for prop, lst in (('dropAni', mgr.dropAnis), ('slideAni', mgr.slideAnis)):
                         ani = bar.property(prop)
-                        if ani is not None:
+                        if ani is not None and not sip.isdeleted(ani):
                             try:
                                 ani.stop()
                                 ani.setTargetObject(None)
                                 ani.deleteLater()
                             except RuntimeError:
                                 pass
-                            if ani in lst:
-                                lst.remove(ani)
+                        if ani in lst:
+                            lst.remove(ani)
         except Exception:
             pass
+        try:
+            from PyQt6 import sip
+        except Exception:
+            sip = None
         for bar in self.findChildren(InfoBar):
+            if sip is not None and sip.isdeleted(bar):
+                continue
             try:
                 self.removeEventFilter(bar)
                 bar.blockSignals(True)
-                if hasattr(bar, 'opacityAni') and bar.opacityAni is not None:
+                if hasattr(bar, 'opacityAni') and bar.opacityAni is not None and (sip is None or not sip.isdeleted(bar.opacityAni)):
                     bar.opacityAni.stop()
                 for t in bar.findChildren(QTimer):
                     t.stop()

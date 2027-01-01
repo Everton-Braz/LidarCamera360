@@ -70,6 +70,8 @@ class ThirdCameraConfig:
     # (0, 90, 180 or 270): the Raven front camera stores landscape frames, but its
     # factory calibration describes the portrait image.
     image_rotation_deg: int = 0
+    # Bag cameras: the LiDAR bag whose header clock the frame times refer to.
+    lidar_bag_path: str = ""
     calibration_report: Dict[str, Any] = field(
         default_factory=lambda: {
             "intrinsics": {"status": "uncalibrated", "source": "configuration"},
@@ -112,6 +114,7 @@ class ThirdCameraConfig:
             "T_lidar_to_cam2_rigid_4x4",
             "description",
             "image_rotation_deg",
+            "lidar_bag_path",
             "calibration_report",
         ):
             if k in data:

@@ -117,6 +117,99 @@ def process_gps_metadata(insv_path, output_dir, formats=('geojson', 'gpx', 'csv'
     return report
 
 
+def _gps_plan_signature(bag_path, gps_file, insv_path):
+    from raven_app.scanner_gps import gps_source_signature
+    files = resolve_gps_files(bag_path, gps_file)
+    insv = [insv_path] if insv_path and Path(insv_path).is_file() else []
+    return gps_source_signature([*files, *insv])
+
+
+def resolve_gps_files(bag_path, gps_file=None):
+    """Scanner GPS inputs: the explicit file(s), else GPS_*.bag / RTK_*.bin next to the LiDAR bag.
+
+    An explicit file that is the capture's own GPS recording brings its sibling along: the scanner
+    writes both, and either one may be empty.
+    """
+    from raven_app.scanner_gps import find_adjacent_gps_files
+    adjacent = find_adjacent_gps_files(bag_path) if bag_path else []
+    if not gps_file:
+        return adjacent
+    files = gps_file if isinstance(gps_file, (list, tuple)) else [gps_file]
+    files = [Path(f) for f in files if f and Path(f).is_file()]
+    if {f.resolve() for f in files} & {f.resolve() for f in adjacent}:
+        chosen = {f.resolve() for f in files}
+        files += [f for f in adjacent if f.resolve() not in chosen]
+    return files
+
+
+def run_gps_georeference(*, insv_path, gps_files, bag_path, deliverables_dir, gps_formats, geo_formats,
+                         candidate_clouds, trajectory_path, dt_sync, log=print):
+    """Export the GPS track and georeference the clouds from the best available source.
+
+    Priority: scanner fixes with RTK quality 4/5, then the INSV GPS, then other scanner fixes.  No
+    usable GPS (an empty GPS bag, a receiver that never had a fix) is a reported result, not an error.
+    Returns {'source': 'scanner_rtk'|'insv'|'scanner'|None, 'gps_report': ..., 'georeference': ...}.
+    """
+    from raven_app import scanner_gps as sg
+    from raven_app.automatic_georeference import automatic_georeference
+    from raven_app.true_north import load_timed_trajectory
+    gps_dir = Path(deliverables_dir) / 'gps'
+    gps_files = [Path(f) for f in gps_files or []]
+    insv_path = insv_path if insv_path and Path(insv_path).is_file() else None
+    reports = []
+    for path in gps_files:
+        report = sg.read_scanner_gps(path, bag_path)
+        log(f"[GPS] {path.name}: {len(report['fixes'])} fixes"
+            + (f" (best quality {report['best_quality']}{', RTK' if report['rtk'] else ''})" if report['fixes']
+               else f" - {report['reason']}"))
+        reports.append(report)
+    best = max(reports, key=lambda r: (r['rtk'], sg.quality_rank(r['best_quality']), len(r['fixes'])), default=None)
+    scanner_info = sg.scanner_gps_info(best) if best else None
+    insv_info = None
+    if insv_path:
+        try:
+            from raven_app.georeference import calculate_insv_gps
+            insv_info = calculate_insv_gps(insv_path)
+        except (ValueError, OSError):
+            insv_info = None
+    source, info = sg.choose_gps_source(scanner_info, insv_info)
+    signature = sg.gps_source_signature([*gps_files, *([insv_path] if insv_path else [])])
+    if source == 'insv' or (source is None and insv_path):
+        gps_report = process_gps_metadata(insv_path, gps_dir, gps_formats)
+    elif best is not None:
+        gps_report = sg.export_scanner_gps(best, gps_dir, gps_formats)
+    else:
+        gps_report = {'status': 'no_valid_gps', 'reason': 'no GPS source (no INSV, GPS bag or RTK file)',
+                      'unique_fixes': 0, 'georeferencing_status': 'no_valid_gps'}
+        gps_dir.mkdir(parents=True, exist_ok=True)
+    gps_report['gps_source'] = {'chosen': source, 'signature': signature,
+                                'files': [str(f) for f in gps_files], 'insv': str(insv_path or '')}
+    (gps_dir / 'gps_report.json').write_text(
+        json.dumps(gps_report, indent=2, ensure_ascii=False, allow_nan=False, default=str) + '\n', encoding='utf-8')
+    log(f"[GPS] source: {source or 'none'}"
+        + (f"; {gps_report.get('unique_fixes', 0)} unique fixes" if source else ''))
+    timing = {'dt_sync': dt_sync, 'capture_origin_s': None}
+    if source in ('scanner', 'scanner_rtk'):
+        trajectory = load_timed_trajectory(trajectory_path)
+        if trajectory is not None:
+            timing = sg.scanner_gps_timing(info, float(trajectory[0, 0]))
+        else:
+            timing = {'dt_sync': None, 'capture_origin_s': None}
+    georeference = None
+    if info is None:
+        info = {'records': []}
+    try:
+        georeference = automatic_georeference(
+            insv_path, deliverables_dir, candidate_clouds=candidate_clouds, formats=geo_formats,
+            trajectory_path=trajectory_path, gps_info=info, dt_sync=timing['dt_sync'],
+            capture_origin_s=timing['capture_origin_s'])
+    except ImportError as exc:
+        log(f"[!] Automatic georeferencing skipped: dependency missing ({exc}). Install with 'pip install -r requirements.txt'.")
+    except Exception as exc:
+        log(f"[!] Automatic georeferencing notice: {exc}")
+    return {'source': source, 'gps_report': gps_report, 'georeference': georeference}
+
+
 def extract_insv_frames(insv_path: Path, output_dir: Path, fps: float = 2.0, secondary_insv_path: Optional[Path] = None) -> bool:
     return extract_insv_frames_pyav(insv_path, output_dir, fps=fps, secondary_insv_path=secondary_insv_path)
 
@@ -189,7 +282,7 @@ def _workflow_image_extraction_snapshot(output_dir, third_cameras):
 
 
 def _workflow_settings_snapshot(bag_path, insv_path, output_dir, *, fps, method,
-                                third_cameras, image_bag_path=None, **settings):
+                                third_cameras, image_bag_path=None, gps_files=(), **settings):
     camera_settings = [
         {'camera_name': name, 'source_type': 'insv',
          'source': _workflow_path_snapshot(insv_path), 'fps': float(fps)}
@@ -204,6 +297,7 @@ def _workflow_settings_snapshot(bag_path, insv_path, output_dir, *, fps, method,
         'paths': {
             'bag': _workflow_path_snapshot(bag_path),
             'image_bag': _workflow_path_snapshot(image_bag_path),
+            'gps_file': _workflow_path_snapshot(gps_files[0]) if gps_files else None,
             'insv': _workflow_path_snapshot(insv_path),
             'output': str(Path(output_dir).resolve()),
         },
@@ -2625,6 +2719,9 @@ def _build_colmap_3dgs_dataset(dataset_dir, calib_path, fps, dt_sync, max_points
             aux_alignment_report = {'status': 'failed', 'reason': str(exc)}
             print(f"  [!] Auxiliary camera alignment warning: {exc}")
 
+    pruned_cams = _prune_unreferenced_colmap_cameras(sparse_out)
+    if pruned_cams:
+        print(f"  [*] Dropped {pruned_cams} unreferenced camera(s) from cameras.txt")
     _sync_colmap_text_binary(sparse_out)
     upright_lenses = make_colmap_export_upright(out_dir)
     from scripts.pipeline_auto_calibrator_and_colorizer import load_colmap_images
@@ -2633,8 +2730,12 @@ def _build_colmap_3dgs_dataset(dataset_dir, calib_path, fps, dt_sync, max_points
     for image in exported_images:
         camera_name = image['name'].replace('\\', '/').split('/', 1)[0]
         counts_by_camera[camera_name] = counts_by_camera.get(camera_name, 0) + 1
+    effective_pose_source = pose_source if aligned is None else 'aligned'
+    if (effective_pose_source == 'ba' and pose_adjustment is not None
+            and pose_adjustment.get('status') != 'accepted'):
+        effective_pose_source = 'direct'
     report = {
-        'pose_source': pose_source if aligned is None else 'aligned',
+        'pose_source': effective_pose_source,
         'dt_sync_seconds': sync_for_export,
         'slam_duration_seconds': slam_duration,
         'exported_images_by_camera': counts_by_camera,
@@ -2657,6 +2758,39 @@ def _build_colmap_3dgs_dataset(dataset_dir, calib_path, fps, dt_sync, max_points
         report['camera_selection'] = selection_report
     (out_dir / 'colmap_export_report.json').write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+
+
+def _prune_unreferenced_colmap_cameras(sparse_dir: Path) -> int:
+    """Drop camera lines from ``cameras.txt`` that no image in ``images.txt`` references."""
+    cameras_txt = sparse_dir / 'cameras.txt'
+    images_txt = sparse_dir / 'images.txt'
+    if not cameras_txt.is_file() or not images_txt.is_file():
+        return 0
+    used_ids = set()
+    for line in images_txt.read_text(encoding='utf-8').splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        parts = stripped.split(maxsplit=9)
+        if len(parts) == 10 and parts[8].isdigit():
+            used_ids.add(parts[8])
+    if not used_ids:
+        return 0
+    kept = []
+    removed = 0
+    for line in cameras_txt.read_text(encoding='utf-8').splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            kept.append(line)
+            continue
+        parts = stripped.split(maxsplit=2)
+        if parts and parts[0] in used_ids:
+            kept.append(line)
+        else:
+            removed += 1
+    if removed:
+        cameras_txt.write_text('\n'.join(kept) + '\n', encoding='utf-8')
+    return removed
 
 
 def setup_sparse_compatibility(out_dir: Path):
@@ -2725,10 +2859,16 @@ def _bag_camera_factory_calibration(bag_path, image_bag, calib_json, topic):
     from the factory mount and fits cx/cy 1902/1536 (factory, rotated: 1890/1542), so
     the frames are rotated 90 deg counter-clockwise (270 clockwise) before use.
     Returns None when no factory calibration is found.
+
+    The camera's side ('front', 'left' or 'right') comes from the topic name (/camera_left/...);
+    a topic without a side is the front camera.  The Raven Max's two built-in cameras are 'left'
+    and 'right' in calib.json and are stored the same way (landscape frames, portrait
+    calibration).  A side's calibration is never used for another side.
     """
     import yaml
-    from raven_app.bag_io import first_image_size
+    from raven_app.bag_io import camera_side_from_topic, first_image_size
     from raven_app.cli import resources
+    side = camera_side_from_topic(topic) or 'front'
     candidates = [Path(calib_json)] if calib_json else []
     candidates += [Path(bag_path).parent / 'calibration' / 'calib.json', Path(bag_path).parent / 'calib.json']
     data = None
@@ -2737,13 +2877,13 @@ def _bag_camera_factory_calibration(bag_path, image_bag, calib_json, topic):
             loaded = json.loads(candidate.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
-        if 'front' in (loaded.get('camera_info') or {}) and 'front' in (loaded.get('out_put') or {}):
+        if side in (loaded.get('camera_info') or {}) and side in (loaded.get('out_put') or {}):
             data, source = loaded, candidate
             break
     if data is None:
         return None
-    K = data['camera_info']['front']['K']
-    coeff = list(data['camera_info']['front'].get('coeff') or []) + [0.0] * 4
+    K = data['camera_info'][side]['K']
+    coeff = list(data['camera_info'][side].get('coeff') or []) + [0.0] * 4
     model = {}
     for path in (Path(__file__).parent.parent / 'FAST-LIVO2' / 'config' / 'camera_raven.yaml',
                  resources() / 'FAST-LIVO2' / 'config' / 'camera_raven.yaml'):
@@ -2763,9 +2903,9 @@ def _bag_camera_factory_calibration(bag_path, image_bag, calib_json, topic):
     # T_lidar_to_cam*_rigid_4x4 is the camera's pose in the LiDAR frame, so it is
     # inverted.  The vendor rotation is close to 180 deg and nearly symmetric, so the
     # uninverted matrix is only 1.2 deg / 7 cm off and still looks almost aligned.
-    T_cam_from_lidar = _validate_rigid_transform(data['out_put']['front']['transform_matrix'],
-                                                 'factory LiDAR-to-camera calibration')
-    status = {'status': 'calibrated', 'source': 'factory_calibration', 'path': str(source)}
+    T_cam_from_lidar = _validate_rigid_transform(data['out_put'][side]['transform_matrix'],
+                                                 f'factory LiDAR-to-camera calibration ({side})')
+    status = {'status': 'calibrated', 'source': 'factory_calibration', 'path': str(source), 'side': side}
     return {
         'intrinsics': {'width': float(width), 'height': float(height),
                        'fx': float(K[0]), 'fy': float(K[4]), 'cx': float(K[2]), 'cy': float(K[5]),
@@ -2773,6 +2913,7 @@ def _bag_camera_factory_calibration(bag_path, image_bag, calib_json, topic):
                        'p1': 0.0, 'p2': 0.0},
         'T_lidar_to_cam': [[float(v) for v in row] for row in np.linalg.inv(T_cam_from_lidar)],
         'image_rotation_deg': rotation,
+        'side': side,
         'calibration_report': {
             'intrinsics': dict(status), 'extrinsics': dict(status),
             # Bag frames share the LiDAR clock; the offset is set exactly once the SLAM
@@ -3442,6 +3583,8 @@ def _run_incremental_project_deliverables(
     rebuild: set[str] = frozenset(),
     scanner: str = '',
     profile: Optional[str] = None,
+    gps_file=None,
+    bag_path: Optional[Path] = None,
 ) -> int:
     """Build only missing downstream deliverables directly from an existing `.lc360` project/workspace.
 
@@ -3477,6 +3620,7 @@ def _run_incremental_project_deliverables(
         export_pcd=export_pcd,
         export_colmap=export_colmap,
         process_gps=process_gps,
+        gps_signature=_gps_plan_signature(bag_path, gps_file, insv_path),
         densify=densify,
         dense_quality=dense_quality,
         dense_mesh=dense_mesh,
@@ -3522,26 +3666,21 @@ def _run_incremental_project_deliverables(
         if cap_insv and Path(cap_insv).is_file():
             resolved_insv = Path(cap_insv)
 
-    if process_gps and resolved_insv is not None:
-        if artifacts.get('has_gps') and 'georef' not in rebuild:
+    gps_files = resolve_gps_files(bag_path, gps_file)
+    if process_gps and (resolved_insv is not None or gps_files):
+        from raven_app.scanner_gps import gps_source_signature
+        gps_signature = gps_source_signature([*gps_files, *([resolved_insv] if resolved_insv else [])])
+        if (artifacts.get('has_gps') and artifacts.get('gps_source_signature') in (None, gps_signature)
+                and 'georef' not in rebuild):
             emit_step_cached('georef', 'GPS & automatic georeferencing', 'Cached GPS outputs')
             print(f"[*] Reusing cached GPS & georeferencing outputs in {deliverables_dir / 'gps'}")
         else:
             emit_step_start('georef', 'GPS & automatic georeferencing')
-            gps_report = process_gps_metadata(resolved_insv, deliverables_dir / 'gps', gps_formats)
-            print(f"[GPS] {gps_report['unique_fixes']} unique fixes; {gps_report['georeferencing_status']}")
-            if colored_cloud is not None:
-                try:
-                    from raven_app.automatic_georeference import automatic_georeference
-                    from raven_app.georeference import calculate_insv_gps
-                    gps_info = calculate_insv_gps(resolved_insv)
-                    automatic_georeference(
-                        resolved_insv, deliverables_dir, candidate_clouds=[colored_cloud],
-                        formats=geo_formats, trajectory_path=find_trajectory(output_dir),
-                        gps_info=gps_info, dt_sync=dt_sync,
-                    )
-                except Exception as exc:
-                    print(f"[!] Automatic georeferencing notice: {exc}")
+            run_gps_georeference(
+                insv_path=resolved_insv, gps_files=gps_files, bag_path=bag_path,
+                deliverables_dir=deliverables_dir, gps_formats=gps_formats, geo_formats=geo_formats,
+                candidate_clouds=[colored_cloud] if colored_cloud is not None else [],
+                trajectory_path=find_trajectory(output_dir), dt_sync=dt_sync)
             emit_step_done('georef', 'GPS & georeferencing complete')
 
     need_colmap = bool(export_colmap) or densify in ('openmvs', 'roma')
@@ -3683,6 +3822,7 @@ def execute_unified_workflow(
     third_camera: Optional[Any] = None,
     image_bag_path: Optional[Path] = None,
     use_image_bag: bool = False,
+    gps_file=None,
     colmap_export_dir: Optional[Path] = None,
     revisit_refinement: bool = False,
     rebuild=(),
@@ -3727,6 +3867,10 @@ def execute_unified_workflow(
     )
     if not has_insv:
         insv_path = None
+    # Scanner GPS (GPS_*.bag / RTK_*.bin): an explicit file turns GPS processing on by itself.
+    gps_files = resolve_gps_files(bag_path, gps_file)
+    if gps_file and gps_files and not process_gps:
+        process_gps = True
     has_secondary = bool(
         secondary_insv_path is not None
         and str(secondary_insv_path).strip() not in ("", ".")
@@ -3793,6 +3937,7 @@ def execute_unified_workflow(
                 project_file=resolved_project_file,
                 deliverables_out_dir=deliverables_out_dir,
                 insv_path=insv_path,
+                gps_file=gps_file, bag_path=bag_path,
                 export_ply=export_ply,
                 export_pcd=export_pcd,
                 export_colmap=export_colmap,
@@ -3869,12 +4014,20 @@ def execute_unified_workflow(
         if target_img_bag and Path(target_img_bag).is_file():
             from raven_app.bag_io import discover_bag_image_topics
             from raven_app.third_camera import ThirdCameraConfig
-            topics = discover_bag_image_topics(target_img_bag)
+            topics = discover_bag_image_topics(target_img_bag)   # front, left, right, then bag order
             if topics:
-                factory = _bag_camera_factory_calibration(bag_path, target_img_bag, calib_json,
-                                                          topics[0]['topic'])
+                factory_sides = set()
                 for idx, tinfo in enumerate(topics):
                     cam_id = f"cam{idx + 2}"
+                    # One calibration per side; a topic naming no side is the front camera only
+                    # when it is the first one (a single-camera bag).
+                    side = tinfo.get('side')
+                    factory = None
+                    if (side or idx == 0) and (side or 'front') not in factory_sides:
+                        factory = _bag_camera_factory_calibration(bag_path, target_img_bag, calib_json,
+                                                                  tinfo['topic'])
+                        if factory is not None:
+                            factory_sides.add(factory['side'])
                     bag_cfg = ThirdCameraConfig(
                         camera_name=cam_id,
                         camera_model='OPENCV_FISHEYE',
@@ -3883,16 +4036,17 @@ def execute_unified_workflow(
                         source_stream_index=idx,
                         fps=float(fps) if float(fps) > 0 else 2.0,
                         enabled=True,
+                        lidar_bag_path=str(bag_path),
                     )
-                    if idx == 0 and factory is not None:
+                    if factory is not None:
                         bag_cfg.intrinsics = factory['intrinsics']
                         bag_cfg.T_lidar_to_cam2_rigid_4x4 = factory['T_lidar_to_cam']
                         bag_cfg.image_rotation_deg = factory['image_rotation_deg']
                         bag_cfg.calibration_report = factory['calibration_report']
                     third_cfgs.append(bag_cfg)
                     print(f"[INFO] Registered bag camera topic '{tinfo['topic']}' as auxiliary {cam_id}"
-                          + (f" (factory calibration, frames rotated {bag_cfg.image_rotation_deg} deg)"
-                             if idx == 0 and factory is not None else ""))
+                          + (f" ({factory['side']} factory calibration, frames rotated {bag_cfg.image_rotation_deg} deg)"
+                             if factory is not None else ""))
 
         elif isinstance(third_camera, dict):
             third_cfgs = load_third_camera_configs(third_camera)
@@ -3910,6 +4064,17 @@ def execute_unified_workflow(
         third_cfgs = _aux_cameras_from_profile(
             third_cfgs, profile, ('livox' in (lidar_topic or '').lower()) or ('eagle' in str(bag_path).lower()))
 
+    if not lio:
+        # FAST-LIVO2's visual path needs a front camera on the LiDAR clock; the scanner's own
+        # side cameras (Raven Max) or an unsynchronised image bag cannot feed it.
+        from raven_app.bag_io import find_adjacent_image_bag, vio_unavailable_reason
+        vio_reason = vio_unavailable_reason(
+            bag_path, image_bag_path if image_bag_path and Path(image_bag_path).is_file()
+            else find_adjacent_image_bag(bag_path))
+        if vio_reason:
+            print(f"[!] VIO unavailable: {vio_reason}. Falling back to LIO (LiDAR + IMU).")
+            lio = True
+
     run_record = {
         'run_id': str(time.time_ns()),
         'started_at_utc': datetime.now(timezone.utc).isoformat(timespec='seconds'),
@@ -3917,7 +4082,7 @@ def execute_unified_workflow(
         'app_version': __version__,
         **_workflow_settings_snapshot(
             bag_path, insv_path, output_dir, fps=fps, method=method,
-            third_cameras=third_cfgs,
+            third_cameras=third_cfgs, gps_files=gps_files,
             lio=bool(lio), threads=int(threads), lidar_topic=lidar_topic,
             imu_topic=imu_topic, dt_override_seconds=dt_override,
             recalibrate=bool(recalibrate), run_spirula=bool(run_spirula),
@@ -3977,6 +4142,7 @@ def execute_unified_workflow(
 
     workflow_plan = plan_workflow_stages(
         output_dir, bag_path, insv_path,
+        gps_signature=_gps_plan_signature(bag_path, gps_file, insv_path if has_insv else None),
         use_masks=bool(mask_persons or masks_dir is not None),
         use_vulkan=bool(use_vulkan),
         export_ply=bool(export_ply),
@@ -4649,7 +4815,8 @@ def execute_unified_workflow(
             try:
                 align_data = pipeline.align_colmap_to_lidar(
                     output_dir, fps=fps, dt_hint=dt_sync,
-                    dt_search_halfwidth=0.0 if dt_locked else 2.0)
+                    dt_search_halfwidth=0.0 if dt_locked else 2.0,
+                    reference_profile=reference_profile)
                 alignment_valid = (
                     align_data.get('quality_status') != 'rejected'
                     and align_data.get('valid') is not False
@@ -5067,10 +5234,13 @@ def execute_unified_workflow(
 
     def aligned_photos():
         """The photos of this run, aligned with each other and the scan; None: as they are."""
-        if not photo_alignment or method == 'direct' or not alignment_valid:
+        if not photo_alignment or method == 'direct' or not (alignment_valid or sparse_bin.is_file()):
             return None
         from raven_app.photo_alignment import align_photos
-        result = align_photos(output_dir, calib, fps, dt_sync, active_masks_dir)
+        result = align_photos(
+            output_dir, calib, fps, dt_sync, active_masks_dir,
+            include_images=colorize_include_images,
+        )
         run_record['photo_alignment'] = {'status': 'not_used'} if result is None else result.report
         _persist_workflow_run(output_dir, run_record)
         return result
@@ -5110,7 +5280,7 @@ def execute_unified_workflow(
         print(f"\n[*] Point Cloud Colorization: reusing cached colored cloud ({existing_colored_cloud.name})")
         emit_step_cached('colorize', 'Point-cloud colorization', f'Reusing {existing_colored_cloud.name}')
         # Load cached aligned photos handle (instant, no resampling) if needed for COLMAP export
-        if (export_colmap or densify in ('openmvs', 'roma')) and photo_alignment and method != 'direct' and alignment_valid:
+        if (export_colmap or densify in ('openmvs', 'roma')) and photo_alignment and method != 'direct' and (alignment_valid or sparse_bin.is_file()):
             aligned = aligned_photos()
     else:
         emit_step_start('colorize', 'Point-cloud colorization')
@@ -5141,9 +5311,18 @@ def execute_unified_workflow(
             if rig_refine != 'none':
                 rigid_aux = [camera for camera in third_cfgs
                              if camera in pending_aux_cameras or _aux_camera_calibration_ready(camera)]
+                refine_init = (
+                    Path(calib_json) if calib_json
+                    else (
+                        Path(calib)
+                        if (calib and Path(calib).name == 'rig_calibration.json'
+                            and validate_calibration_file(calib, reference_profile=reference_profile))
+                        else reference_profile
+                    )
+                )
                 calib, dt_sync, refined_aux = _refine_rig_for_colorization(
                     output_dir, calib, dt_sync, run_record, mode=rig_refine,
-                    init_calibration=Path(calib_json) if calib_json else reference_profile,
+                    init_calibration=refine_init,
                     fix_dt=dt_override is not None, masks_dir=active_masks_dir,
                     reference_profile=reference_profile, aux_cameras=rigid_aux)
                 if refined_aux:
@@ -5206,34 +5385,25 @@ def execute_unified_workflow(
     # --------------------------------------------------------------------------
     if process_gps:
         emit_step_start('georef', 'GPS & automatic georeferencing')
-        if has_insv and insv_path:
-            print("\n[GPS] Extracting native GPS metadata and selected formats...")
-            gps_report = process_gps_metadata(insv_path, deliverables_dir / 'gps', gps_formats)
-            print(f"[GPS] {gps_report['unique_fixes']} unique fixes; {gps_report['georeferencing_status']}")
+        if (has_insv and insv_path) or gps_files:
+            print("\n[GPS] Extracting GPS metadata and selected formats...")
+            produced = [p for p in deliverables_dir.iterdir()
+                        if p.is_file() and p.suffix.lower() in {'.las', '.laz', '.ply', '.pcd'}
+                        and (p not in cloud_state_before or p.stat().st_mtime_ns != cloud_state_before[p])]
+            if not produced and existing_colored_cloud is not None:
+                produced = [existing_colored_cloud]
+            gps_result = run_gps_georeference(
+                insv_path=insv_path if has_insv else None, gps_files=gps_files, bag_path=bag_path,
+                deliverables_dir=deliverables_dir, gps_formats=gps_formats, geo_formats=geo_formats,
+                candidate_clouds=produced, trajectory_path=raw_trj, dt_sync=dt_sync)
             print(f"[GPS] Metadata saved in {deliverables_dir / 'gps'}")
-            try:
-                from raven_app.automatic_georeference import automatic_georeference
-                produced = [p for p in deliverables_dir.iterdir()
-                            if p.is_file() and p.suffix.lower() in {'.las', '.laz', '.ply', '.pcd'}
-                            and (p not in cloud_state_before or p.stat().st_mtime_ns != cloud_state_before[p])]
-                if not produced and existing_colored_cloud is not None:
-                    produced = [existing_colored_cloud]
-                gps_info = None
-                try:
-                    from raven_app.georeference import calculate_insv_gps
-                    gps_info = calculate_insv_gps(insv_path)
-                except ValueError:
-                    gps_info = {'records': []}
-                automatic_georeference(insv_path, deliverables_dir, candidate_clouds=produced,
-                                       formats=geo_formats, trajectory_path=raw_trj, gps_info=gps_info, dt_sync=dt_sync)
-            except ImportError as e:
-                print(f"[!] Automatic georeferencing skipped: dependency missing ({e}). Install with 'pip install -r requirements.txt'.")
-            except Exception as e:
-                print(f"[!] Automatic georeferencing notice: {e}")
-            emit_step_done('georef', 'GPS & georeferencing complete')
+            run_record['gps'] = {'source': gps_result['source'],
+                                 'status': gps_result['gps_report'].get('status')}
+            emit_step_done('georef', 'GPS & georeferencing complete' if gps_result['source']
+                           else 'No valid GPS')
         else:
-            print("\n[GPS] Skipping INSV GPS metadata extraction (no INSV video file provided).")
-            emit_step_skipped('georef', 'No INSV video provided')
+            print("\n[GPS] Skipping GPS metadata extraction (no INSV video, GPS bag or RTK file found).")
+            emit_step_skipped('georef', 'No INSV video, GPS bag or RTK file')
 
     # Packaging Colored Cloud Deliverables
     print("\n[*] Packaging Deliverables...")
@@ -5265,7 +5435,7 @@ def execute_unified_workflow(
     need_colmap = bool(export_colmap) or densify in ('openmvs', 'roma')
     if need_colmap:
         calib = adapt_calibration_to_frames(calib, output_dir)
-        pose_src = 'direct' if (method == 'direct' or not alignment_valid) else 'ba'
+        pose_src = 'direct' if (method == 'direct' or (not alignment_valid and aligned is None)) else 'ba'
         colmap_dir = Path(colmap_export_dir) if colmap_export_dir else (output_dir / 'colmap_3dgs')
         colmap_sig = compute_colmap_signature(
             output_dir,

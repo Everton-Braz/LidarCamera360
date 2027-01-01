@@ -136,6 +136,112 @@ class CalibrationMathTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "time synchronization"):
                 pipeline.colorize_via_direct_rigid(root, calib_json_path=calib)
 
+    def test_video_recalibration_keeps_lever_arm_and_baseline_on_straight_walk(self):
+        arm0, arm1 = np.array([0.017, 0.140, 0.104]), np.array([-0.017, 0.137, 0.104])
+        r0 = Rot.from_euler("xyz", [-90, -30, -90], degrees=True)
+        r1 = Rot.from_euler("z", 180, degrees=True) * r0
+        n = 50
+        times = np.arange(n, dtype=float)
+        positions = np.column_stack([0.6 * times, np.zeros(n), np.full(n, 1.5)])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sparse" / "0").mkdir(parents=True)
+            (root / "deliverables").mkdir()
+            (root / "colmap_to_lidar_alignment.json").write_text(json.dumps({
+                "calibration_version": pipeline.CALIBRATION_VERSION,
+                "frame_time_source": "video_pts",
+                "lever_aware": True,
+                "initial_camera_lever_body_m": arm0.tolist(),
+                "raw_trajectory_rmse_cm": 1.2,
+                "scale": 1.0, "R": np.eye(3).tolist(), "t": [0, 0, 0], "dt_sync_seconds": -0.5,
+                "quality_status": "accepted", "trajectory_rmse_cm": 1.2,
+            }))
+            images = []
+            for i, p in enumerate(positions[1:-1], start=1):
+                images.append({"name": f"cam0/frame_{i:06d}.jpg", "C": p + arm0, "R_cw": r0.inv().as_matrix(), "cam_id": 1})
+                images.append({"name": f"cam1/frame_{i:06d}.jpg", "C": p + arm1, "R_cw": r1.inv().as_matrix(), "cam_id": 2})
+            cameras = {
+                1: {"model_id": 10, "params": tuple(np.arange(12, dtype=float) + 100), "width": 2944, "height": 2880},
+                2: {"model_id": 10, "params": tuple(np.arange(12, dtype=float) + 200), "width": 2944, "height": 2880},
+            }
+            with patch.object(pipeline, "load_trajectory", return_value=(times, positions, Rot.identity(n))), \
+                 patch.object(pipeline, "load_colmap_images", return_value=images), \
+                 patch.object(pipeline, "load_colmap_cameras", return_value=cameras), \
+                 patch.object(pipeline, "frame_time", side_effect=lambda _root, name, *_a: float(name[-10:-4]) - 0.5), \
+                 patch("raven_app.profile_manager.resolve_profile", return_value=None):
+                result = pipeline.recalibrate_from_sfm(root, fps=1.0, write_outputs=False)
+            np.testing.assert_allclose([result["T_lidar_to_cam0_rigid_4x4"][i][3] for i in range(3)], arm0, atol=1e-9)
+            np.testing.assert_allclose([result["T_lidar_to_cam1_rigid_4x4"][i][3] for i in range(3)], arm1, atol=1e-9)
+            t0 = np.array([result["T_lidar_to_cam0_rigid_4x4"][i][3] for i in range(3)])
+            t1 = np.array([result["T_lidar_to_cam1_rigid_4x4"][i][3] for i in range(3)])
+            self.assertAlmostEqual(float(np.linalg.norm(t0 - t1) * 100), float(np.linalg.norm(arm0 - arm1) * 100), places=6)
+
+    def test_align_colmap_to_lidar_uses_profile_lever_and_rotation_sync(self):
+        arm0 = np.array([0.02, 0.14, 0.10])
+        arm1 = np.array([-0.02, 0.14, 0.10])
+        T0_prof = np.eye(4); T0_prof[:3, :3] = Rot.from_euler("xyz", [92, 30, 92], degrees=True).as_matrix(); T0_prof[:3, 3] = arm0
+        T1_prof = np.eye(4); T1_prof[:3, :3] = Rot.from_euler("xyz", [88, -30, -88], degrees=True).as_matrix(); T1_prof[:3, 3] = arm1
+
+        dt_true = -0.80
+        t_slam = np.linspace(100.0, 140.0, 401)
+        yaw = 0.25 * np.sin(0.35 * (t_slam - 100.0)) + 0.04 * (t_slam - 100.0)
+        rot_slam = Rot.from_euler("z", yaw[:, None])
+        pos_slam = np.column_stack([
+            0.7 * (t_slam - 100.0) + 0.4 * np.cos(0.3 * (t_slam - 100.0)),
+            0.5 * np.sin(0.25 * (t_slam - 100.0)),
+            0.1 * np.sin(0.4 * (t_slam - 100.0)),
+        ])
+
+        R_sim_true = Rot.from_euler("xyz", [10, -5, 35], degrees=True).as_matrix()
+        s_true = 15.0
+        t_sim_true = np.array([2.0, -3.0, 1.0])
+
+        from scipy.spatial.transform import Slerp
+        slerp = Slerp(t_slam, rot_slam)
+        images = []
+        ft_map = {}
+        for k in range(2, 74):
+            t_vid = k * 0.5
+            t_q = t_slam[0] + (t_vid - dt_true)
+            R_L = slerp(t_q).as_matrix()
+            p_L = np.array([np.interp(t_q, t_slam, pos_slam[:, j]) for j in range(3)])
+            for prefix, T_lc in (("cam0", T0_prof), ("cam1", T1_prof)):
+                name = f"{prefix}/frame_{k:06d}.jpg"
+                ft_map[name] = t_vid
+                C_lidar = p_L + R_L @ T_lc[:3, 3]
+                R_wc_lidar = R_L @ T_lc[:3, :3]
+                C_sfm = (R_sim_true.T @ (C_lidar - t_sim_true)) / s_true
+                R_cw_sfm = R_wc_lidar.T @ R_sim_true
+                images.append({"name": name, "C": C_sfm, "R_cw": R_cw_sfm, "cam_id": 1 if prefix == "cam0" else 2})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sparse" / "0").mkdir(parents=True)
+            (root / "images").mkdir()
+            (root / "images" / "frames.json").write_text(json.dumps({"time_source": "video_pts"}))
+            prof_path = root / "profile.json"
+            prof_path.write_text(json.dumps({
+                "lens_model": "THIN_PRISM_FISHEYE",
+                "T_lidar_to_cam0_rigid_4x4": T0_prof.tolist(),
+                "T_lidar_to_cam1_rigid_4x4": T1_prof.tolist(),
+            }))
+            trj_path = root / "traj.txt"
+            trj_path.write_text("stub")
+            with patch.object(pipeline, "load_trajectory", return_value=(t_slam, pos_slam, rot_slam)), \
+                 patch.object(pipeline, "load_colmap_images", return_value=images), \
+                 patch.object(pipeline, "load_colmap_points", return_value=(np.zeros((10, 3)), np.zeros((10, 3)))), \
+                 patch.object(pipeline, "frame_time", side_effect=lambda _root, name, *_a: ft_map[name]), \
+                 patch.object(pipeline, "_active_slam_signature", return_value={"trajectory": "stub"}):
+                result = pipeline.align_colmap_to_lidar(
+                    root, fps=2.0, dt_hint=-0.70, trajectory_path=trj_path,
+                    use_icp=False, dt_search_halfwidth=0.5, reference_profile=prof_path,
+                )
+            self.assertEqual(result["quality_status"], "accepted")
+            self.assertTrue(result["lever_aware"])
+            self.assertAlmostEqual(result["dt_sync_seconds"], dt_true, delta=0.005)
+            self.assertLess(result["trajectory_rmse_cm"], 1.0)
+            self.assertLess(result["rotation_consistency_med_deg"], 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

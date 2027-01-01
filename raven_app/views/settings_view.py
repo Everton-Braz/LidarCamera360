@@ -472,6 +472,11 @@ class SettingsView(QWidget):
         self.theme_combo.setCurrentIndex(cur_theme_idx)
         self.theme_combo.blockSignals(False)
 
+        self.export_title.setText(tr("Deliverables"))
+        self.extra_formats_chk.setText(tr("Offer extra formats on the workflow screen (PCD, georeferenced, GPS)"))
+        self.export_desc.setText(tr(
+            "By default a run delivers the coloured PLY and the 3DGS dataset. Everything else is exported "
+            "later from the project (Workflow > Export from project)."))
         self.photogrammetry_chk.setText(tr("Show \"Open in RealityScan / Metashape\" on the workflow screen"))
         self.openmvs_btn.setText(tr("Choose OpenMVS..."))
         self._refresh_openmvs_label()

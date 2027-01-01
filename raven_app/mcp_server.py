@@ -240,7 +240,7 @@ class LidarCameraMcpServer:
                     "properties": {
                         "name": {"type": "string"},
                         "camera": {"type": "string", "description": "Catalogue id (camera_catalogue)."},
-                        "scanner": {"type": "string", "enum": ["raven", "eagle", "generic"], "default": "generic"},
+                        "scanner": {"type": "string", "enum": ["raven", "raven_max", "eagle", "generic"], "default": "generic"},
                         "scanner_model": {"type": "string"},
                         "offset_cm": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
                                       "description": "Camera centre in the LiDAR frame (x forward, y left, z up)."},

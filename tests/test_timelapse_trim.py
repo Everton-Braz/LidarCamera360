@@ -172,7 +172,7 @@ def test_unified_workflow_ui_timelapse_detection_and_cli_flag(tmp_path, monkeypa
     from raven_app.process_runner import ProcessRunner
     from raven_app.views.unified_workflow_view import UnifiedWorkflowView
 
-    QApplication.instance() or QApplication([])
+    _app = QApplication.instance() or QApplication([])
     bag = tmp_path / "scan.bag"
     insv = tmp_path / "timelapse.insv"
     bag.write_bytes(b"b")

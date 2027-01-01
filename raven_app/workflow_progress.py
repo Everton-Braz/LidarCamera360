@@ -482,6 +482,7 @@ def plan_workflow_stages(
     export_pcd: bool = False,
     export_colmap: bool = True,
     process_gps: bool = False,
+    gps_signature: str | None = None,
     method: str = 'sfm',
     recalibrate: bool = True,
     fps: float | None = 2.0,
@@ -637,12 +638,16 @@ def plan_workflow_stages(
             cached=False, est=8.0, legacy_index=6,
         )
 
-    # 7. GPS & Georeferencing (only when enabled)
+    # 7. GPS & Georeferencing (only when enabled).  The outputs belong to the GPS source that made
+    # them: a changed or new source (an empty result included) is not a reusable result.
+    stored_gps = artifacts.get('gps_source_signature')
+    gps_cached = bool(artifacts.get('has_gps')) and (
+        stored_gps is None or gps_signature is None or stored_gps == gps_signature)
     if process_gps:
         add_stage(
             'georef', 'GPS & automatic georeferencing',
-            cached=bool(artifacts.get('has_gps')),
-            reason='Cached GPS outputs' if artifacts.get('has_gps') else '',
+            cached=gps_cached,
+            reason='Cached GPS outputs' if gps_cached else '',
             est=15.0, legacy_index=6,
         )
 

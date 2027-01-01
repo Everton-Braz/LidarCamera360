@@ -447,11 +447,11 @@ def test_real_openmvs_mixed_fisheye_pinhole_and_progress_stream(tmp_path, monkey
     assert report['fisheye_photos'] == 2 and report['pinhole_photos'] == 2
     assert report['photo_points'] > 500
     assert (colmap / 'dense_openmvs' / 'dense_fused.ply').is_file()
-    # Verify monotonic OpenMVS progress across all 3 passes (1 initial + 2 geometric) plus fusion & meshing
+    # Verify monotonic OpenMVS progress across all draft passes (1 initial + 1 geometric) plus fusion & meshing
     parsed = [parse_progress_line(ln) for ln in logs]
     fracs = [e['fraction'] for e in parsed if e is not None and e.get('kind') == 'stage_fraction']
     assert fracs == sorted(fracs), f'OpenMVS progress jumped backwards: {fracs}'
-    assert any('pass 3/3' in ln for ln in logs), f'missing 3rd pass in {logs}'
+    assert any('pass 2/2' in ln for ln in logs), f'missing 2nd pass in {logs}'
     assert any('[OpenMVS] Densify: fusing depth maps' in ln for ln in logs), f'missing fusion log in {logs}'
     assert (colmap / 'dense_openmvs' / 'work' / 'depth0000.dmap').is_file()
     # Second run reuses cached dense.ply & .dmap files directly without re-running PatchMatch!

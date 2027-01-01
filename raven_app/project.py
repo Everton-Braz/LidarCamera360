@@ -1356,6 +1356,11 @@ def load_workspace_state(project_dir: Path | str) -> dict:
         paths_cfg.get('image_bag'),
         *sorted(root.glob('IMAGE_*.bag')),
     )
+    gps_file = _pick_existing_path(
+        paths_cfg.get('gps_file'),
+        *sorted(root.glob('GPS_*.bag')),
+        *sorted(root.glob('RTK_*.bin')),
+    )
     insv = _pick_existing_path(
         paths_cfg.get('insv'),
         capture_cfg.get('insv'),
@@ -1366,6 +1371,8 @@ def load_workspace_state(project_dir: Path | str) -> dict:
         state['bag'] = lidar_bag
     if image_bag:
         state['image_bag'] = image_bag
+    if gps_file:
+        state['gps_file'] = gps_file
     if insv:
         state['insv'] = insv
 

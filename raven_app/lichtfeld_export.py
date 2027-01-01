@@ -32,6 +32,14 @@ DEFAULT_MAX_VISUAL_POINTS = 500_000
 DEFAULT_KNN = 12
 DEFAULT_VISUAL_EXCLUSION_VOXEL_M = 0.25
 
+# Maps LiDAR +Z up / +Y forward world coordinates -> COLMAP -Y up (+Y down)
+# so LichtFeld Studio opens scenes upright at its default X=180 visualizer transform.
+R_Z_UP_TO_COLMAP_Y_DOWN = np.array([
+    [1.0, 0.0, 0.0],
+    [0.0, 0.0, -1.0],
+    [0.0, 1.0, 0.0],
+], dtype=np.float64)
+
 
 def map_lichtfeld_image_name(
     orig_name: str,
@@ -373,8 +381,13 @@ def _find_mask_file(colmap_dir: Path, orig_name: str) -> Path | None:
 
 def _parse_images_txt_records(
     images_txt: Path,
+    world_rot: np.ndarray | None = None,
 ) -> list[tuple[int, str, str, str, str, np.ndarray]]:
     """Read ``images.txt`` preserving exact pose tokens plus camera center.
+
+    When ``world_rot`` (3x3 orthonormal world transform ``X' = world_rot @ X``)
+    is supplied, rotates ``R_cw' = R_cw @ world_rot.T`` (keeping ``t_cw`` unchanged)
+    so camera-space projection ``R_cw' @ X' + t_cw`` is invariant.
 
     Returns ``[(image_id, pose_tokens_str, camera_id_str, orig_name, points2d_line, cam_center)]``.
     """
@@ -399,8 +412,15 @@ def _parse_images_txt_records(
         orig_name = parts[9].strip()
 
         rot_cw = Rotation.from_quat([qx, qy, qz, qw]).as_matrix()
+        if world_rot is not None:
+            rot_cw = rot_cw @ world_rot.T
+            qx2, qy2, qz2, qw2 = Rotation.from_matrix(rot_cw).as_quat()
+            pose_tokens_str = ' '.join(
+                format(v, '.17g') for v in (qw2, qx2, qy2, qz2, tx, ty, tz)
+            )
+        else:
+            pose_tokens_str = ' '.join(parts[1:8])
         cam_center = -(rot_cw.T @ np.array([tx, ty, tz], dtype=np.float64))
-        pose_tokens_str = ' '.join(parts[1:8])
         records.append((image_id, pose_tokens_str, cam_id_str, orig_name, pts2d_line, cam_center))
     return records
 
@@ -428,6 +448,7 @@ def export_lichtfeld(
     visual_cloud: Path | str | None = None,
     include_visual_anchors: bool = True,
     include_masks: bool = True,
+    colmap_y_down: bool = True,
     log=print,
 ) -> Path:
     """Export a ``colmap_3dgs`` folder as a LichtFeld Studio LiDAR-ready dataset.
@@ -470,7 +491,8 @@ def export_lichtfeld(
         ]
         (stage_sparse / 'cameras.txt').write_text('\n'.join(cam_lines) + '\n', encoding='utf-8')
 
-        raw_records = _parse_images_txt_records(images_txt)
+        world_rot = R_Z_UP_TO_COLMAP_Y_DOWN if colmap_y_down else None
+        raw_records = _parse_images_txt_records(images_txt, world_rot=world_rot)
         mapped_names: dict[str, str] = {}
         image_lines = [
             '# Image list with two lines of data per image:',
@@ -534,6 +556,8 @@ def export_lichtfeld(
             voxel_size=voxel_size,
             max_points=max_points,
         )
+        if world_rot is not None:
+            pts = np.ascontiguousarray(pts @ world_rot.T)
         rgb_u8 = np.rint(np.clip(cols, 0.0, 1.0) * 255.0).astype(np.uint8)
         cam_centers_arr = np.asarray(cam_centers, dtype=np.float64)
         log(f'[*] Estimating kNN={k_neighbors} camera-oriented normals for {len(pts):,} LiDAR points...')
@@ -551,8 +575,11 @@ def export_lichtfeld(
             if visual_src is not None:
                 log(f'[*] Extracting Zone-B visual landmarks from {visual_src.name}...')
                 vis_cloud = load_cloud(visual_src)
+                vis_pts = vis_cloud.points
+                if world_rot is not None:
+                    vis_pts = np.ascontiguousarray(vis_pts @ world_rot.T)
                 vis_rgb_all = np.rint(np.clip(vis_cloud.colors, 0.0, 1.0) * 255.0).astype(np.uint8)
-                vpts, vrgb = extract_visual_anchors(vis_cloud.points, vis_rgb_all, pts)
+                vpts, vrgb = extract_visual_anchors(vis_pts, vis_rgb_all, pts)
                 visual_count = len(vpts)
                 if visual_count > 0:
                     write_ply_xyz_rgb(stage_sparse / 'points3D_visual.ply', vpts, vrgb)
@@ -575,6 +602,7 @@ def export_lichtfeld(
             'lidar_points_exported': int(len(pts)),
             'effective_voxel_size_m': eff_voxel,
             'oriented_normals': True,
+            'world_frame': 'colmap_y_down' if colmap_y_down else 'lidar_z_up',
             'knn': int(k_neighbors),
             'visual_anchors': int(visual_count),
             'recommended_command': cli_cmd,

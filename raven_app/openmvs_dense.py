@@ -40,6 +40,7 @@ FISHEYE_FOV = 3.5                  # radians across the image width; the same co
 PATCH_MARK = b'LC360-FISHEYE-3.5'  # string the patched DensifyPointCloud carries
 MAX_THETA = 1.5                    # rays farther from the axis are masked: the rim is blurred and flared
 QUALITY = {'draft': 1024, 'balanced': 1664, 'high': 2496, 'full': 3328}   # fisheye image width
+DENSIFY_PRESETS = {'draft': (6, 1), 'balanced': (6, 1), 'high': (8, 2), 'full': (8, 2)}  # (neighbors, geometric_iters)
 MODES = ('fused', 'photo')
 MESH_LIDAR_VIEWS = 8               # photos kept per LiDAR point that fills a gap of the mesh
 CACHE_SIGNATURE_FILE = '.cache_signature.json'
@@ -535,6 +536,8 @@ def prepare_images(colmap_dir, cameras, images, size, work, threads=8, log=print
             shrink[cid] = min(1.0, (focal or size / FISHEYE_FOV) / cameras[cid][3][0])
     sky_rays = equidistant_rays(SKY_SIZE) if surface is not None and rays_of is equidistant_rays else None
     sky_surface = surface
+    if sky_surface is not None and len(sky_surface) > 500_000:
+        sky_surface = sky_surface[_voxel_thin(sky_surface, 0.15)]
     fisheye_sky_theta_ok = (rays_of(size)[1] <= (FISHEYE_FOV / 2.0)) if sky_rays is not None else None
     pinhole_sky_specs = {}
     inv_sky_remaps = {}
@@ -632,55 +635,230 @@ def find_lidar_seed(colmap_dir):
                  if p.is_file()), None)
 
 
+def _build_spatial_grid(pts32: np.ndarray, cell_size: float):
+    """Build a sorted-slice 3D spatial grid mapping (cx, cy, cz) -> (start, end) in sorted_idx."""
+    if not len(pts32):
+        return np.empty(0, dtype=np.int64), {}, float(cell_size)
+    cell = float(cell_size)
+    cc = np.floor(pts32 / cell).astype(np.int32)
+    sorted_idx = np.lexsort((cc[:, 2], cc[:, 1], cc[:, 0]))
+    sc = cc[sorted_idx]
+    change = np.empty(len(sc), dtype=bool)
+    change[0] = True
+    change[1:] = (sc[1:, 0] != sc[:-1, 0]) | (sc[1:, 1] != sc[:-1, 1]) | (sc[1:, 2] != sc[:-1, 2])
+    starts = np.flatnonzero(change)
+    ends = np.empty_like(starts)
+    ends[:-1] = starts[1:]
+    ends[-1] = len(sc)
+    ukeys = sc[starts]
+    grid = {
+        (int(ukeys[k, 0]), int(ukeys[k, 1]), int(ukeys[k, 2])): (int(starts[k]), int(ends[k]))
+        for k in range(len(starts))
+    }
+    return sorted_idx, grid, cell
+
+
+def _rotate_cam_f32(d: np.ndarray, R32: np.ndarray) -> np.ndarray:
+    """Element-wise R @ d in float32 (matches d @ R.T, safe inside threads without OpenBLAS)."""
+    X = np.empty_like(d)
+    X[:, 0] = d[:, 0] * R32[0, 0] + d[:, 1] * R32[0, 1] + d[:, 2] * R32[0, 2]
+    X[:, 1] = d[:, 0] * R32[1, 0] + d[:, 1] * R32[1, 1] + d[:, 2] * R32[1, 2]
+    X[:, 2] = d[:, 0] * R32[2, 0] + d[:, 1] * R32[2, 1] + d[:, 2] * R32[2, 2]
+    return X
+
+
 def lidar_views(xyz, images, masks, occluder_xyz=None, max_views=24, max_range=60.0, tol=0.03, log=print,
-                *, camera_specs=None):
+                *, camera_specs=None, zbuffers=None, return_zbuffers=False):
     """Which photos see each LiDAR point: in the mask and not behind the cloud's own z-buffer.
 
     Returns (N, max_views) image indices, -1 padded, nearest photos first. `occluder_xyz` is a denser cloud
-    for the z-buffer than the points themselves."""
-    occ = xyz if occluder_xyz is None else occluder_xyz
-    n = len(xyz)
-    best_d = np.full((n, max_views), np.inf, np.float32)
-    best_i = np.full((n, max_views), -1, np.int32)
+    for the z-buffer than the points themselves. Pass `return_zbuffers=True` to also return the per-image
+    z-buffers so a subsequent call (e.g. gap points for meshing) can reuse them via `zbuffers=`."""
+    import cv2
+
+    xyz32 = np.asarray(xyz, dtype=np.float32)
+    n = len(xyz32)
+    n_imgs = len(images)
+    if n_imgs == 0:
+        empty = np.full((n, max_views), -1, np.int32)
+        return (empty, []) if return_zbuffers else empty
+
+    # Precompute per-image float32 parameters
+    img_params = []
     for index, (_, cid, R, C) in enumerate(images):
         spec = camera_specs.get(cid) if camera_specs else None
         is_pinhole = spec is not None and spec.get('kind') == 'pinhole'
         mh, mw = masks[index].shape[:2]
         if is_pinhole:
             sx, sy = mw / float(spec['width']), mh / float(spec['height'])
-            fx_v, fy_v = spec['fx'] * sx, spec['fy'] * sy
-            cx_v, cy_v = (spec['cx'] + 0.5) * sx - 0.5, (spec['cy'] + 0.5) * sy - 0.5
+            pin = (spec['fx'] * sx, spec['fy'] * sy, (spec['cx'] + 0.5) * sx - 0.5, (spec['cy'] + 0.5) * sy - 0.5)
+        else:
+            pin = None
+        img_params.append((
+            np.asarray(R, dtype=np.float32),
+            np.asarray(C, dtype=np.float32),
+            mh, mw, is_pinhole, pin,
+        ))
 
-        def see(points):
-            d = points - C
-            X = d[:, 0:1] * R[:, 0] + d[:, 1:2] * R[:, 1] + d[:, 2:3] * R[:, 2]
-            rng = np.sqrt((d * d).sum(axis=1))
+    max_range_f = float(max_range)
+    min_r2 = 0.04
+    max_r2 = max_range_f * max_range_f
+    erode_kernel = np.ones((3, 3), dtype=np.uint8)
+    n_workers = min(12, os.cpu_count() or 1, max(1, n_imgs))
+
+    # Phase A: z-buffers per image (skipped when caller supplies cached zbuffers)
+    if zbuffers is None:
+        occ32 = xyz32 if occluder_xyz is None else np.asarray(occluder_xyz, dtype=np.float32)
+        occ_cell = max(10.0, max_range_f / 3.0)
+        r_cells = int(math.ceil(max_range_f / occ_cell))
+        occ_sorted, occ_grid, _ = _build_spatial_grid(occ32, occ_cell)
+
+        def build_zbuffer(index):
+            R32, C32, mh, mw, is_pinhole, pin = img_params[index]
+            z = np.full(mh * mw, np.inf, np.float32)
+            if occ_grid:
+                cx, cy, cz = (int(v) for v in np.floor(C32 / occ_cell))
+                slices = []
+                for dx in range(-r_cells, r_cells + 1):
+                    for dy in range(-r_cells, r_cells + 1):
+                        for dz in range(-r_cells, r_cells + 1):
+                            sl = occ_grid.get((cx + dx, cy + dy, cz + dz))
+                            if sl is not None:
+                                slices.append(sl)
+                if slices:
+                    cand = (
+                        np.concatenate([occ_sorted[s:e] for s, e in slices])
+                        if len(slices) > 1
+                        else occ_sorted[slices[0][0]:slices[0][1]]
+                    )
+                    d = occ32[cand] - C32
+                    rng2 = d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2]
+                    in_r = (rng2 > min_r2) & (rng2 < max_r2)
+                    if in_r.any():
+                        d = d[in_r]
+                        rng = np.sqrt(rng2[in_r])
+                        X = _rotate_cam_f32(d, R32)
+                        # MAX_THETA = 1.5 rad < pi/2, so both pinhole and fisheye require X[:, 2] > 0
+                        front = X[:, 2] > 0.0
+                        if front.any():
+                            X, rng = X[front], rng[front]
+                            if is_pinhole:
+                                fx_v, fy_v, cx_v, cy_v = pin
+                                px, ok_p = pinhole_project(X, fx_v, fy_v, cx_v, cy_v)
+                                ok = ok_p
+                            else:
+                                px, theta = equidistant_project(X, mw)
+                                ok = theta < MAX_THETA
+                            if ok.any():
+                                q = np.rint(px[ok]).astype(np.int32)
+                                rng_ok = rng[ok]
+                                inside = (q[:, 0] >= 0) & (q[:, 0] < mw) & (q[:, 1] >= 0) & (q[:, 1] < mh)
+                                if inside.any():
+                                    qi = q[inside]
+                                    np.minimum.at(z, qi[:, 1] * mw + qi[:, 0], rng_ok[inside])
+            # 3x3 minimum closes the holes between points
+            padded = np.pad(z.reshape(mh, mw), 1, constant_values=np.inf)
+            return cv2.erode(padded, erode_kernel)[1:-1, 1:-1]
+
+        if n_imgs > 1 and n_workers > 1:
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                zbuffers = list(pool.map(build_zbuffer, range(n_imgs)))
+        else:
+            zbuffers = [build_zbuffer(i) for i in range(n_imgs)]
+
+    if n == 0:
+        empty = np.full((0, max_views), -1, np.int32)
+        return (empty, zbuffers) if return_zbuffers else empty
+
+    # Phase B: partition xyz into spatial chunks with tight AABBs and process in parallel
+    best_i = np.full((n, max_views), -1, np.int32)
+    chunk_cell = max(10.0, max_range_f / 3.0)
+    xyz_sorted, xyz_grid, _ = _build_spatial_grid(xyz32, chunk_cell)
+    target_chunk = 300_000
+    chunks = []
+    cur_slices = []
+    cur_count = 0
+    for sl in xyz_grid.values():
+        cur_slices.append(sl)
+        cur_count += sl[1] - sl[0]
+        if cur_count >= target_chunk:
+            chunks.append(cur_slices)
+            cur_slices = []
+            cur_count = 0
+    if cur_slices:
+        chunks.append(cur_slices)
+
+    cam_centers = np.stack([p[1] for p in img_params], axis=0)
+    tol_scale = np.float32(1.0 + tol)
+    tol_bias = np.float32(0.05)
+
+    def process_chunk(slices):
+        c_idx = (
+            np.concatenate([xyz_sorted[s:e] for s, e in slices])
+            if len(slices) > 1
+            else xyz_sorted[slices[0][0]:slices[0][1]]
+        )
+        c_pts = xyz32[c_idx]
+        lo = c_pts.min(axis=0) - max_range_f
+        hi = c_pts.max(axis=0) + max_range_f
+        in_box = (
+            (cam_centers[:, 0] >= lo[0]) & (cam_centers[:, 0] <= hi[0])
+            & (cam_centers[:, 1] >= lo[1]) & (cam_centers[:, 1] <= hi[1])
+            & (cam_centers[:, 2] >= lo[2]) & (cam_centers[:, 2] <= hi[2])
+        )
+        cand_imgs = np.flatnonzero(in_box)
+        m = len(c_idx)
+        c_best_d = np.full((m, max_views), np.inf, np.float32)
+        c_best_i = np.full((m, max_views), -1, np.int32)
+        for index in cand_imgs:
+            R32, C32, mh, mw, is_pinhole, pin = img_params[index]
+            d = c_pts - C32
+            rng2 = d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2]
+            sel = np.flatnonzero((rng2 > min_r2) & (rng2 < max_r2))
+            if not len(sel):
+                continue
+            X = _rotate_cam_f32(d[sel], R32)
+            front = X[:, 2] > 0.0
+            if not front.any():
+                continue
+            sel, X = sel[front], X[front]
+            rng = np.sqrt(rng2[sel])
             if is_pinhole:
-                px, front = pinhole_project(X, fx_v, fy_v, cx_v, cy_v)
-                ok = front & (rng > 0.2) & (rng < max_range)
+                fx_v, fy_v, cx_v, cy_v = pin
+                px, ok_p = pinhole_project(X, fx_v, fy_v, cx_v, cy_v)
+                ok = ok_p
             else:
                 px, theta = equidistant_project(X, mw)
-                ok = (theta < MAX_THETA) & (rng > 0.2) & (rng < max_range)
-            sel = np.flatnonzero(ok)
-            q = np.rint(px[sel]).astype(np.int32)
+                ok = theta < MAX_THETA
+            if not ok.any():
+                continue
+            sel, rng = sel[ok], rng[ok]
+            q = np.rint(px[ok]).astype(np.int32)
             inside = (q[:, 0] >= 0) & (q[:, 0] < mw) & (q[:, 1] >= 0) & (q[:, 1] < mh)
-            return sel[inside], q[inside], rng[sel[inside]]
+            if not inside.any():
+                continue
+            sel, rng, q = sel[inside], rng[inside], q[inside]
+            vis = masks[index][q[:, 1], q[:, 0]] & (rng <= zbuffers[index][q[:, 1], q[:, 0]] * tol_scale + tol_bias)
+            if not vis.any():
+                continue
+            sel, rng = sel[vis], rng[vis]
+            worst = c_best_d[sel].argmax(axis=1)
+            better = rng < c_best_d[sel, worst]
+            if better.any():
+                sel, worst, rng = sel[better], worst[better], rng[better]
+                c_best_d[sel, worst] = rng
+                c_best_i[sel, worst] = index
+        order = np.argsort(c_best_d, axis=1)
+        best_i[c_idx] = np.take_along_axis(c_best_i, order, axis=1)
 
-        _, oq, orng = see(occ)
-        z = np.full(mh * mw, np.inf, np.float32)
-        np.minimum.at(z, oq[:, 1] * mw + oq[:, 0], orng.astype(np.float32))
-        z = z.reshape(mh, mw)
-        pad = np.pad(z, 1, constant_values=np.inf)        # a 3x3 minimum closes the holes between points
-        zmin = np.min([pad[1 + a:mh + 1 + a, 1 + b:mw + 1 + b] for a in (-1, 0, 1) for b in (-1, 0, 1)], axis=0)
-        sel, q, rng = see(xyz)
-        ok = masks[index][q[:, 1], q[:, 0]] & (rng <= zmin[q[:, 1], q[:, 0]] * (1 + tol) + 0.05)
-        sel, rng = sel[ok], rng[ok].astype(np.float32)
-        worst = best_d[sel].argmax(axis=1)
-        better = rng < best_d[sel, worst]
-        sel, worst, rng = sel[better], worst[better], rng[better]
-        best_d[sel, worst], best_i[sel, worst] = rng, index
-    order = np.argsort(best_d, axis=1)
-    return np.take_along_axis(best_i, order, axis=1)
+    chunk_workers = min(12, os.cpu_count() or 1, max(1, len(chunks)))
+    if len(chunks) > 1 and chunk_workers > 1:
+        with ThreadPoolExecutor(max_workers=chunk_workers) as pool:
+            list(pool.map(process_chunk, chunks))
+    else:
+        for ch in chunks:
+            process_chunk(ch)
+    return (best_i, zbuffers) if return_zbuffers else best_i
 
 
 def stack_views(*views):
@@ -886,6 +1064,7 @@ def run_openmvs_monitored(cmd, work, *, program_name, total_images=0, geometric_
 
 def run_openmvs(binary, work, size, *, neighbors=8, min_views=3, geometric_iters=2, total_images=0, log=print):
     cmd = [str(binary), '-w', str(work), '-i', 'scene.mvs', '-o', 'dense.mvs',
+           '--gpu-device', '-1',
            '--ignore-mask-label', '0', '--resolution-level', '0', '--max-resolution', str(size),
            '--min-resolution', '320', '--number-views', str(neighbors), '--number-views-fuse', str(min_views),
            '--geometric-iters', str(geometric_iters), '--estimate-roi', '0', '--crop-to-roi', '0', '--tower-mode', '0',
@@ -1414,14 +1593,22 @@ def densify_openmvs(colmap_dir, binary, *, out_dir=None, quality='balanced', mod
         }), encoding='utf-8')
     lap('images')
 
+    cached_zbuffers = None
     if reused_dense_ply:
         lap('lidar_guidance')
         dense_xyz, dense_rgb, dense_views = read_dense_ply(work / 'dense.ply')
         lap('openmvs')
     else:
         pick = _voxel_thin(lidar_xyz, seed_voxel_m if use_lidar else 0.5)
-        views = lidar_views(lidar_xyz[pick], images, masks, occluder, log=log,
-                            camera_specs=specs if has_pinhole else None)
+        if mesh:
+            views, cached_zbuffers = lidar_views(
+                lidar_xyz[pick], images, masks, occluder, log=log,
+                camera_specs=specs if has_pinhole else None,
+                return_zbuffers=True,
+            )
+        else:
+            views = lidar_views(lidar_xyz[pick], images, masks, occluder, log=log,
+                                camera_specs=specs if has_pinhole else None)
         if has_pinhole:
             seeded = write_mvs(work / 'scene.mvs', size, images, lidar_xyz[pick], lidar_rgb[pick], views,
                                camera_specs=specs)
@@ -1431,8 +1618,15 @@ def densify_openmvs(colmap_dir, binary, *, out_dir=None, quality='balanced', mod
         if not seeded:
             raise RuntimeError('no LiDAR point is seen by two photos; check the poses and masks of the export')
         lap('lidar_guidance')
-        dense_out = run_openmvs(binary, work, size, geometric_iters=0 if dmaps_complete else 2,
-                                total_images=len(images), log=log)
+        preset_neighbors, preset_geom_iters = DENSIFY_PRESETS[quality]
+        if not use_lidar and quality == 'balanced':
+            preset_neighbors, preset_geom_iters = 8, 2
+        dense_out = run_openmvs(
+            binary, work, size,
+            neighbors=preset_neighbors,
+            geometric_iters=0 if dmaps_complete else preset_geom_iters,
+            total_images=len(images), log=log,
+        )
         dense_xyz, dense_rgb, dense_views = read_dense_ply(dense_out)
         lap('openmvs')
         if work.is_dir():
@@ -1487,7 +1681,8 @@ def densify_openmvs(colmap_dir, binary, *, out_dir=None, quality='balanced', mod
                     return mesh_normals.smooth_by_normals(vertices, faces, cameras, images, masks, maps, log=log)
         try:
             gap_views = lidar_views(lidar_xyz[keep], images, masks, occluder, max_views=MESH_LIDAR_VIEWS, log=log,
-                                    camera_specs=specs if has_pinhole else None)
+                                    camera_specs=specs if has_pinhole else None, zbuffers=cached_zbuffers)
+            cached_zbuffers = None
             report['mesh'] = openmvs_mesh.build_mesh(
                 binary, work, out, size, images, np.vstack([dense_xyz, lidar_xyz[keep]]),
                 np.vstack([dense_rgb, lidar_rgb[keep]]), stack_views(dense_views, gap_views), fmt=mesh,

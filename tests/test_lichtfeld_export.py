@@ -161,3 +161,76 @@ def test_export_lichtfeld_end_to_end(tmp_path: Path):
     assert report['lidar_points_exported'] == 100
     assert report['visual_anchors'] == 2
     assert report['oriented_normals'] is True
+    assert report['world_frame'] == 'colmap_y_down'
+
+
+def test_export_lichtfeld_converts_z_up_to_colmap_y_down(tmp_path: Path):
+    from scipy.spatial.transform import Rotation
+
+    colmap_dir = tmp_path / 'colmap_3dgs'
+    sparse_dir = colmap_dir / 'sparse' / '0'
+    sparse_dir.mkdir(parents=True)
+    (colmap_dir / 'images' / 'cam0').mkdir(parents=True)
+
+    cv2.imwrite(str(colmap_dir / 'images' / 'cam0' / 'frame_000001.jpg'), np.full((64, 64, 3), 128, dtype=np.uint8))
+    (sparse_dir / 'cameras.txt').write_text(
+        '# Camera list with one line of data per camera:\n'
+        '1 THIN_PRISM_FISHEYE 64 64 30 30 32 32 0 0 0 0 0 0 0 0\n',
+        encoding='utf-8',
+    )
+    rot_orig = Rotation.from_euler('xyz', [25, -40, 70], degrees=True).as_matrix()
+    q_orig = Rotation.from_matrix(rot_orig).as_quat()  # x, y, z, w
+    t_orig = np.array([1.2, -0.5, 3.4], dtype=np.float64)
+    (sparse_dir / 'images.txt').write_text(
+        '# Image list\n'
+        f'1 {q_orig[3]:.17g} {q_orig[0]:.17g} {q_orig[1]:.17g} {q_orig[2]:.17g} '
+        f'{t_orig[0]:.17g} {t_orig[1]:.17g} {t_orig[2]:.17g} 1 cam0/frame_000001.jpg\n\n',
+        encoding='utf-8',
+    )
+
+    # Plane z=0 with cameras at +Z height (t_cw fixed -> C_z_up = -rot_orig.T @ t_orig; put camera at z=+2.5)
+    cam_c_z_up = np.array([0.0, 0.0, 2.5], dtype=np.float64)
+    t_orig = -rot_orig @ cam_c_z_up
+    (sparse_dir / 'images.txt').write_text(
+        '# Image list\n'
+        f'1 {q_orig[3]:.17g} {q_orig[0]:.17g} {q_orig[1]:.17g} {q_orig[2]:.17g} '
+        f'{t_orig[0]:.17g} {t_orig[1]:.17g} {t_orig[2]:.17g} 1 cam0/frame_000001.jpg\n\n',
+        encoding='utf-8',
+    )
+
+    gx, gy = np.meshgrid(np.linspace(-2, 2, 8), np.linspace(-3, 5, 8))
+    lidar_pts = np.column_stack([gx.ravel(), gy.ravel(), np.zeros(64)])
+    lidar_rgb = np.full((64, 3), 180, dtype=np.uint8)
+    write_ply_xyz_rgb(sparse_dir / 'points3D.ply', lidar_pts, lidar_rgb)
+
+    out_dir = export_lichtfeld(colmap_dir, out_dir=tmp_path / 'lfs_out', colmap_y_down=True, log=lambda *_: None)
+    out_sparse = out_dir / 'sparse' / '0'
+
+    # Read exported points3D.ply and verify (x, y, z) -> (x, -z, y) and normals point along -Y
+    ply_path = out_sparse / 'points3D.ply'
+    with ply_path.open('rb') as f:
+        while f.readline().decode('ascii').strip() != 'end_header':
+            pass
+        dt = np.dtype([
+            ('x', '<f4'), ('y', '<f4'), ('z', '<f4'),
+            ('nx', '<f4'), ('ny', '<f4'), ('nz', '<f4'),
+            ('red', 'u1'), ('green', 'u1'), ('blue', 'u1'),
+        ], align=False)
+        arr = np.fromfile(f, dtype=dt)
+
+    pts_rot = np.column_stack([arr['x'], arr['y'], arr['z']]).astype(np.float64)
+    np.testing.assert_allclose(pts_rot[:, 1], 0.0, atol=1e-5)
+    assert np.all(arr['ny'] < -0.999)
+
+    # Check camera projection invariance R_cw' @ X' + t_cw' == R_cw @ X + t_cw
+    pose_line = [
+        l.strip() for l in (out_sparse / 'images.txt').read_text(encoding='utf-8').splitlines()
+        if l.strip() and not l.strip().startswith('#')
+    ][0].split()
+    qw, qx, qy, qz = map(float, pose_line[1:5])
+    t_rot = np.array(list(map(float, pose_line[5:8])), dtype=np.float64)
+    rot_new = Rotation.from_quat([qx, qy, qz, qw]).as_matrix()
+
+    xc_orig = (rot_orig @ lidar_pts.T).T + t_orig
+    xc_new = (rot_new @ pts_rot.T).T + t_rot
+    np.testing.assert_allclose(xc_new, xc_orig, atol=1e-5)

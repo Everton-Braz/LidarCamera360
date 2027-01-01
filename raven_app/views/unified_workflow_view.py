@@ -1,10 +1,12 @@
 """Unified processing workflow view."""
 import json
+import os
 import re
 import time
 from pathlib import Path
 from typing import Optional
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFileDialog, QFrame, QDialog,
     QMessageBox, QSlider, QSizePolicy
@@ -25,7 +27,8 @@ from raven_app.workflow_progress import (
 from raven_app.stage_cache import inspect_project_artifacts
 from raven_app.mask_download import MaskResourceDownload
 from raven_app.mask_resources import resource_status, resources_ready
-from raven_app.bag_io import detect_bag_topics, find_adjacent_image_bag, find_adjacent_lidar_bag
+from raven_app.bag_io import (detect_bag_topics, find_adjacent_image_bag, find_adjacent_lidar_bag,
+                              is_raven_max_capture)
 from raven_app.seed_export import dataset_seed_point_count, seed_point_count
 from raven_app.i18n import tr, tr_button
 from raven_app.config import DEFAULT_OPERATOR_RADIUS_M, get_openmvs_bin, load_config
@@ -145,7 +148,7 @@ class UnifiedWorkflowView(QWidget):
         # Row 1: Bag File
         bag_row = QHBoxLayout()
         self.bag_label = BodyLabel(tr("LiDAR ROS Bag (.bag):"))
-        self.bag_label.setFixedWidth(170)
+        self.bag_label.setFixedWidth(205)
         self.bag_input = LineEdit()
         self.bag_input.setPlaceholderText(tr("Select merged or raw ROS1 bag file (.bag)..."))
         self.btn_browse_bag = PushButton(tr("Browse"), icon=FluentIcon.FOLDER)
@@ -158,7 +161,7 @@ class UnifiedWorkflowView(QWidget):
         # Row 1.5: Front Camera Bag
         image_bag_row = QHBoxLayout()
         self.image_bag_label = BodyLabel(tr("Front Camera Bag (.bag):"))
-        self.image_bag_label.setFixedWidth(170)
+        self.image_bag_label.setFixedWidth(205)
         self.image_bag_input = LineEdit()
         self.image_bag_input.setPlaceholderText(tr("Optional IMAGE_*.bag for front camera & VIO..."))
         self.image_bag_input.textChanged.connect(self._on_image_bag_changed)
@@ -178,10 +181,23 @@ class UnifiedWorkflowView(QWidget):
         inputs_layout.addLayout(image_bag_row)
         inputs_layout.addWidget(self.bag_camera_info_label)
 
+        # Row 1.6: scanner GPS / RTK (GPS_*.bag, RTK_*.bin / NMEA), optional
+        gps_row = QHBoxLayout()
+        self.gps_file_label = BodyLabel(tr("GPS / RTK file:"))
+        self.gps_file_label.setFixedWidth(205)
+        self.gps_file_input = LineEdit()
+        self.gps_file_input.setPlaceholderText(tr("Optional GPS_*.bag or RTK_*.bin / NMEA file from the scanner..."))
+        self.btn_browse_gps = PushButton(tr("Browse"), icon=FluentIcon.FOLDER)
+        self.btn_browse_gps.clicked.connect(self._browse_gps_file)
+        gps_row.addWidget(self.gps_file_label)
+        gps_row.addWidget(self.gps_file_input)
+        gps_row.addWidget(self.btn_browse_gps)
+        inputs_layout.addLayout(gps_row)
+
         # Row 2: 360 Video
         insv_row = QHBoxLayout()
         self.insv_label = BodyLabel(tr("360° Video (.insv / .mp4):"))
-        self.insv_label.setFixedWidth(170)
+        self.insv_label.setFixedWidth(205)
         self.insv_input = LineEdit()
         self.insv_input.setPlaceholderText(tr("Select 360° video (.insv or .mp4)..."))
         self.btn_browse_insv = PushButton(tr("Browse"), icon=FluentIcon.VIDEO)
@@ -193,7 +209,7 @@ class UnifiedWorkflowView(QWidget):
         # Row 2.1: Dual-file 360 camera option
         dual_insv_opt_row = QHBoxLayout()
         dual_insv_spacer = BodyLabel("")
-        dual_insv_spacer.setFixedWidth(170)
+        dual_insv_spacer.setFixedWidth(205)
         self.dual_insv_chk = CheckBox(tr("Allow two separate lens files (dual-file 360° camera)"))
         self.dual_insv_chk.setChecked(False)
         self.dual_insv_chk.setToolTip(tr("Enable support for dual-file 360 cameras where front and rear lenses are saved in separate .insv files."))
@@ -210,7 +226,7 @@ class UnifiedWorkflowView(QWidget):
 
         secondary_insv_row = QHBoxLayout()
         secondary_insv_label = BodyLabel(tr("Second Lens (.insv):"))
-        secondary_insv_label.setFixedWidth(170)
+        secondary_insv_label.setFixedWidth(205)
         self.secondary_insv_input = LineEdit()
         self.secondary_insv_input.setPlaceholderText(tr("Secondary .insv file (rear lens _10_)"))
         self.btn_browse_secondary_insv = PushButton(tr("Browse"), icon=FluentIcon.VIDEO)
@@ -221,7 +237,7 @@ class UnifiedWorkflowView(QWidget):
 
         secondary_info_row = QHBoxLayout()
         sec_info_spacer = BodyLabel("")
-        sec_info_spacer.setFixedWidth(170)
+        sec_info_spacer.setFixedWidth(205)
         self.secondary_insv_info_label = CaptionLabel("")
         secondary_info_row.addWidget(sec_info_spacer)
         secondary_info_row.addWidget(self.secondary_insv_info_label)
@@ -241,9 +257,10 @@ class UnifiedWorkflowView(QWidget):
         # Row 2.5: Auxiliary image/video cameras
         aux_row = FlowLayout()
         self.aux_label = BodyLabel(tr("Auxiliary Camera:"))
-        self.aux_label.setFixedWidth(170)
+        self.aux_label.setFixedWidth(205)
         self.aux_input = LineEdit()
         self.aux_input.setPlaceholderText(tr("No auxiliary cameras configured."))
+        self.aux_input.setMinimumWidth(270)
         self.aux_input.setReadOnly(True)
         self.btn_add_source = PushButton(tr("Add Camera Source..."), icon=FluentIcon.ADD)
         self.btn_add_source.clicked.connect(self._open_add_source_dialog)
@@ -257,7 +274,7 @@ class UnifiedWorkflowView(QWidget):
 
         self.aux_sources_widget = QWidget(inputs_card)
         self.aux_sources_layout = QVBoxLayout(self.aux_sources_widget)
-        self.aux_sources_layout.setContentsMargins(170, 0, 0, 0)
+        self.aux_sources_layout.setContentsMargins(205, 0, 0, 0)
         self.aux_sources_layout.setSpacing(6)
         inputs_layout.addWidget(self.aux_sources_widget)
         self._refresh_aux_sources_ui()
@@ -265,7 +282,7 @@ class UnifiedWorkflowView(QWidget):
         # Row 3: Output / Workspace Folder
         out_row = QHBoxLayout()
         self.out_label = BodyLabel(tr("Output Directory:"))
-        self.out_label.setFixedWidth(170)
+        self.out_label.setFixedWidth(205)
         self.out_input = LineEdit()
         self.out_input.setPlaceholderText(tr("Select output folder or open/create a .lc360 project via File menu..."))
         self.btn_browse_out = PushButton(tr("Browse"), icon=FluentIcon.FOLDER)
@@ -304,7 +321,8 @@ class UnifiedWorkflowView(QWidget):
         self.scanner_combo.addItems([
             tr("Auto-Detect (Eagle / Raven)"),
             tr("Eagle (Livox Mid-360)"),
-            tr("Raven (Vanjee 722z)")
+            tr("Raven (Vanjee 722z)"),
+            tr("Raven Max (Vanjee 722z)")
         ])
         self.scanner_combo.currentIndexChanged.connect(self._on_preset_changed)
         scanner_row.addWidget(self.scanner_label)
@@ -643,7 +661,7 @@ class UnifiedWorkflowView(QWidget):
         self.vulkan_chk.setToolTip(tr("This setting accelerates point-cloud colorization. Choose the RF-DETR mask backend separately above."))
         config_layout.addWidget(self.vulkan_chk)
 
-        self.process_gps_chk = CheckBox(tr("Automatically georeference using INSV GPS (when available)"))
+        self.process_gps_chk = CheckBox(tr("Automatically georeference using GPS (scanner GPS/RTK or INSV, when available)"))
         self.process_gps_chk.setChecked(True)
         self.process_gps_chk.stateChanged.connect(self._toggle_gps_formats)
         config_layout.addWidget(self.process_gps_chk)
@@ -717,7 +735,7 @@ class UnifiedWorkflowView(QWidget):
         colmap_row.addStretch()
         output_layout.addLayout(colmap_row)
 
-        dense_layout = QHBoxLayout()
+        dense_layout = FlowLayout()
         self.chk_dense = CheckBox(tr("Dense photogrammetry from the fisheye photos (OpenMVS, optional)"))
         self.chk_dense.setChecked(False)
         self.dense_quality_combo = ComboBox()
@@ -736,7 +754,6 @@ class UnifiedWorkflowView(QWidget):
         self.chk_dense_mesh_opt = CheckBox(tr("Optimize GLB (Web/Draco)"))
         self.chk_dense_mesh_opt.setChecked(True)
         dense_layout.addWidget(self.chk_dense_mesh_opt)
-        dense_layout.addStretch()
         output_layout.addLayout(dense_layout)
 
         seed_layout = QGridLayout()
@@ -973,8 +990,18 @@ class UnifiedWorkflowView(QWidget):
                 parent=self,
             )
             return
-        if hasattr(os, "startfile"):
-            os.startfile(str(target))
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(str(target))
+            else:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        except Exception as exc:
+            InfoBar.error(
+                title=tr("Could not open folder"),
+                content=str(exc),
+                parent=self,
+                duration=5000,
+            )
 
     def set_project_destination(
         self,
@@ -1049,6 +1076,7 @@ class UnifiedWorkflowView(QWidget):
         return {
             "bag": self.bag_input.text().strip(),
             "image_bag": self.image_bag_input.text().strip(),
+            "gps_file": self.gps_file_input.text().strip(),
             "use_bag_images": bool(self.use_bag_images_chk.isChecked()),
             "insv": self.insv_input.text().strip(),
             "dual_insv": bool(self.dual_insv_chk.isChecked()),
@@ -1117,6 +1145,7 @@ class UnifiedWorkflowView(QWidget):
 
         self.bag_input.setText(str(state.get("bag", "") or ""))
         self.image_bag_input.setText(str(state.get("image_bag", "") or ""))
+        self.gps_file_input.setText(str(state.get("gps_file", "") or ""))
         self.use_bag_images_chk.setChecked(bool(state.get("use_bag_images", False)))
         self.dual_insv_chk.setChecked(bool(state.get("dual_insv", False)))
         self.secondary_insv_input.setText(str(state.get("secondary_insv", "") or ""))
@@ -1307,7 +1336,7 @@ class UnifiedWorkflowView(QWidget):
         if index == 1:  # Eagle
             self.lidar_topic.setText("/livox/lidar")
             self.imu_topic.setText("/livox/imu")
-        elif index == 2:  # Raven
+        elif index in (2, 3):  # Raven / Raven Max
             self.lidar_topic.setText("/vanjee_722z")
             self.imu_topic.setText("/vanjee_imu_packets")
         else:  # Auto-Detect
@@ -1329,7 +1358,7 @@ class UnifiedWorkflowView(QWidget):
                 self.scanner_combo.blockSignals(False)
             elif stype == 'raven':
                 self.scanner_combo.blockSignals(True)
-                self.scanner_combo.setCurrentIndex(2)
+                self.scanner_combo.setCurrentIndex(3 if is_raven_max_capture(bag_path) else 2)
                 self.scanner_combo.blockSignals(False)
         except Exception:
             pass
@@ -2128,6 +2157,20 @@ class UnifiedWorkflowView(QWidget):
             cand = find_adjacent_image_bag(p)
             if cand and cand.is_file() and not self.image_bag_input.text().strip():
                 self.image_bag_input.setText(str(cand))
+            if is_raven_max_capture(p) and not self.insv_input.text().strip():
+                # Its two built-in cameras are the photo source, with their own masks and mount.
+                for i in range(self.rig_profile_combo.count()):
+                    if Path(str(self.rig_profile_combo.itemData(i) or '')).stem == 'raven_max':
+                        self.rig_profile_combo.setCurrentIndex(i)
+                        break
+                if self.image_bag_input.text().strip():
+                    self.use_bag_images_chk.setChecked(True)
+            if not self.gps_file_input.text().strip():
+                from raven_app.scanner_gps import find_adjacent_gps_file
+                gps_cand = find_adjacent_gps_file(p)
+                if gps_cand:
+                    self.gps_file_input.setText(str(gps_cand))
+                    self.process_gps_chk.setChecked(True)   # a scanner GPS file turns georeferencing on
             # Auto-suggest a single-file .lc360 project beside the bag if no destination is set yet
             self._assign_default_project_for_bag(p)
 
@@ -2181,6 +2224,14 @@ class UnifiedWorkflowView(QWidget):
         if path:
             self.image_bag_input.setText(path)
             self._on_image_bag_changed(path)
+
+    def _browse_gps_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("Select GPS / RTK file"), "",
+            tr("GPS / RTK (*.bag *.bin *.nmea *.txt *.log);;All files (*.*)"))
+        if path:
+            self.gps_file_input.setText(path)
+            self.process_gps_chk.setChecked(True)
 
     def _browse_insv(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -2299,6 +2350,8 @@ class UnifiedWorkflowView(QWidget):
             item = self.aux_sources_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
 
         if not self.third_camera_configs:
@@ -3032,7 +3085,7 @@ class UnifiedWorkflowView(QWidget):
             return
 
         method_key = ["sfm", "direct", "all"][self.method_combo.currentIndex()]
-        scanner_key = ["auto", "eagle", "raven"][self.scanner_combo.currentIndex()]
+        scanner_key = ["auto", "eagle", "raven", "raven_max"][self.scanner_combo.currentIndex()]
 
         args = [
             "workflow",
@@ -3059,6 +3112,8 @@ class UnifiedWorkflowView(QWidget):
         if self.dual_insv_chk.isChecked() and self.secondary_insv_input.text().strip():
             args.extend(["--secondary-insv", self.secondary_insv_input.text().strip()])
 
+        if self.gps_file_input.text().strip() and Path(self.gps_file_input.text().strip()).is_file():
+            args.extend(["--gps-file", self.gps_file_input.text().strip()])
         if self.image_bag_input.text().strip():
             args.extend(["--image-bag", self.image_bag_input.text().strip()])
             if self.use_bag_images_chk.isChecked():
@@ -3716,9 +3771,14 @@ class UnifiedWorkflowView(QWidget):
         self.image_bag_label.setText(tr("Front Camera Bag (.bag):"))
         self.image_bag_input.setPlaceholderText(tr("Optional IMAGE_*.bag for front camera & VIO..."))
         self.btn_browse_image_bag.setText(tr("Browse"))
+        self.use_bag_images_chk.setText(tr_button("Use Bag images in Colorization & 3DGS"))
+        self.gps_file_label.setText(tr("GPS / RTK file:"))
+        self.gps_file_input.setPlaceholderText(tr("Optional GPS_*.bag or RTK_*.bin / NMEA file from the scanner..."))
+        self.btn_browse_gps.setText(tr("Browse"))
         self.insv_label.setText(tr("360° Video (.insv / .mp4):"))
         self.insv_input.setPlaceholderText(tr("Select 360° video (.insv or .mp4)..."))
         self.btn_browse_insv.setText(tr("Browse"))
+        self.dual_insv_chk.setText(tr("Allow two separate lens files (dual-file 360° camera)"))
         self.aux_label.setText(tr("Auxiliary Camera:"))
         self.aux_input.setPlaceholderText(tr("No auxiliary cameras configured."))
         self.btn_add_source.setText(tr("Add Camera Source..."))
@@ -3824,7 +3884,7 @@ class UnifiedWorkflowView(QWidget):
         self.operator_radius_spin.setToolTip(tr("0 disables geometry removal. A positive radius enables person masks and protects dense planar surfaces such as doors and walls."))
         self.vulkan_chk.setText(tr("Use Vulkan for point-cloud colorization"))
         self.vulkan_chk.setToolTip(tr("This setting accelerates point-cloud colorization. Choose the RF-DETR mask backend separately above."))
-        self.process_gps_chk.setText(tr("Automatically georeference using INSV GPS (when available)"))
+        self.process_gps_chk.setText(tr("Automatically georeference using GPS (scanner GPS/RTK or INSV, when available)"))
         self.output_title.setText(tr("3. Deliverables of this run"))
         self.output_subtitle.setText(tr("Reusable project data is saved inside your .lc360 file. Final deliverables (PLY/PCD, 3DGS dataset, dense cloud, mesh) are written to the deliverables folder next to it."))
         self.deliverables_dir_label.setText(tr("Deliverables folder:"))

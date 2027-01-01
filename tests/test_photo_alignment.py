@@ -214,3 +214,18 @@ def test_the_command_line_switches():
     from raven_app.cli import parse
     args = ['workflow', '--bag', 'scan.bag', '--insv', 'cam.insv', '--output', 'out']
     assert parse(args).photo_alignment and not parse(args + ['--no-photo-alignment']).photo_alignment
+
+
+def test_align_photos_include_images_resamples_subset_and_hardlinks_rest(dataset, tmp_path):
+    root, images = dataset
+    subset = [images[0][0], images[12][0]]
+    partial = pa.align_photos(root, root / 'calib.json', 1.0, None, root / 'masks', log=quiet, include_images=subset)
+    assert partial is not None
+    assert partial.report['rolling_shutter_removed'] == len(subset)
+    assert partial.report['photos'] == len(images)
+    for name in subset:
+        assert not os.path.samefile(root / 'images' / name, partial.images_dir / name)
+        assert not os.path.samefile(root / 'masks' / f'{name}.png', partial.masks_dir / f'{name}.png')
+    other = images[1][0]
+    assert os.path.samefile(root / 'images' / other, partial.images_dir / other)
+    assert os.path.samefile(root / 'masks' / f'{other}.png', partial.masks_dir / f'{other}.png')

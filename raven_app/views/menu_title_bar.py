@@ -60,6 +60,9 @@ class MenuFluentTitleBar(FluentTitleBar):
         button = self.menu_buttons.get(key)
         if button is not None:
             button.setText(text)
+            button.adjustSize()
+            self.menu_bar_widget.updateGeometry()
+            self.updateGeometry()
 
     def _show_menu(self, key: str) -> None:
         button = self.menu_buttons.get(key)

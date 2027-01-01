@@ -131,3 +131,18 @@ python -m raven_app.cli workflow `
     --output path/to/output_dir `
     --third-camera path/to/smartphone_video.mp4
 ```
+
+---
+
+## Raven Max built-in cameras (`cam2` = left, `cam3` = right)
+
+The IMAGE bag of a Raven Max holds `/camera_left/image_raw` and `/camera_right/image_raw` (4000x3000 JPEG). Cameras are numbered in a fixed
+order (front, left, right, then bag order), so `cam2` is the left and `cam3` the right camera. Each takes its own `camera_info.<side>` /
+`out_put.<side>` from the `calib.json` beside the capture (Kannala-Brandt as `OPENCV_FISHEYE`, 3000x4000 portrait; the frames are rotated 270 degrees
+clockwise). Without a `calib.json` the cameras come from the `raven_max` rig profile (`configs/profiles/raven_max.json`), whose `cam0` is only a
+nominal placeholder required by the rig code (the Max has no 360 camera). The profile's `mask_settings` exclude the lens rim, the dark corners and the
+scanner handle; person masks handle the operator.
+
+The scanner stamps LiDAR/IMU with an unsynchronised clock while the image bag carries the host clock. `bag_io.bag_clock_conversion` measures each
+bag's record-minus-header offset and moves image times onto the LiDAR clock (frames outside the LiDAR bag are skipped). VIO is not possible
+with these cameras (no front camera, other clock) and the run continues as LIO.

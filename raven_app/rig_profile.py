@@ -31,6 +31,7 @@ SCHEMA_VERSION = 2
 SYNC_METHODS = ('gyro', 'photometric', 'manual')
 SCANNER_PRESETS = {
     'raven': {'model': '3DMakerPro Raven', 'lidar_topic': '/vanjee_722z', 'imu_topic': '/vanjee_imu_packets'},
+    'raven_max': {'model': '3DMakerPro Raven Max', 'lidar_topic': '/vanjee_722z', 'imu_topic': '/vanjee_imu_packets'},
     'eagle': {'model': '3DMakerPro Eagle', 'lidar_topic': '/livox/lidar', 'imu_topic': '/livox/imu'},
     'generic': {'model': 'Generic LiDAR', 'lidar_topic': '', 'imu_topic': ''},
 }
@@ -66,6 +67,9 @@ class CameraSpec:
     intrinsics: Dict[str, float] = field(default_factory=dict)
     T: List[List[float]] = field(default_factory=lambda: np.eye(4).tolist())
     valid_radius_px: Optional[float] = None
+    # Clockwise rotation the stored frames need to match this camera's calibration (bag cameras whose
+    # calibration describes the portrait image, e.g. the Raven Max built-in cameras: 270).
+    image_rotation_deg: int = 0
 
     def camera_model(self) -> CameraModel:
         model = CameraModel.from_intrinsics(self.model, self.intrinsics, self.width, self.height)
@@ -78,6 +82,8 @@ class CameraSpec:
                 'T_lidar_to_cam': [[float(v) for v in row] for row in self.T]}
         if self.valid_radius_px:
             data['valid_radius_px'] = float(self.valid_radius_px)
+        if self.image_rotation_deg:
+            data['image_rotation_deg'] = int(self.image_rotation_deg)
         return data
 
     @classmethod
@@ -87,7 +93,8 @@ class CameraSpec:
         return cls(name=str(data['name']), model=str(data.get('model', 'PINHOLE')).upper(),
                    width=int(data.get('width') or 0), height=int(data.get('height') or 0),
                    intrinsics=intrinsics, T=_matrix(data.get('T_lidar_to_cam'), data['name']).tolist(),
-                   valid_radius_px=data.get('valid_radius_px'))
+                   valid_radius_px=data.get('valid_radius_px'),
+                   image_rotation_deg=int(data.get('image_rotation_deg') or 0) % 360)
 
     def v1_intrinsics(self) -> Dict[str, Any]:
         return {**{k: float(v) for k, v in self.intrinsics.items()}, 'width': int(self.width),
@@ -183,6 +190,7 @@ class RigProfile:
                 configs.append(ThirdCameraConfig(
                     camera_name=camera.name, source_type=body.source or 'video', enabled=True,
                     time_offset_s=float(body.time_offset_s), camera_model=camera.model,
+                    image_rotation_deg=int(camera.image_rotation_deg),
                     intrinsics={**camera.intrinsics, 'width': camera.width, 'height': camera.height},
                     T_lidar_to_cam2_rigid_4x4=[list(row) for row in camera.T],
                     description=f'{body.body_id} from rig profile {self.profile_id}',
@@ -272,7 +280,9 @@ def _migrate_v1(data):
                            source=config.source_type))
     topics = data.get('topics') if isinstance(data.get('topics'), dict) else {}
     scanner_name = str(data.get('scanner') or '')
-    preset = 'eagle' if 'eagle' in scanner_name.lower() else 'raven' if 'raven' in scanner_name.lower() else 'generic'
+    lowered = scanner_name.lower()
+    preset = ('eagle' if 'eagle' in lowered else 'raven_max' if 'raven' in lowered and 'max' in lowered
+              else 'raven' if 'raven' in lowered else 'generic')
     scanner = {'model': scanner_name, 'preset': preset,
                'lidar_topic': topics.get('lidar', SCANNER_PRESETS[preset]['lidar_topic']),
                'imu_topic': topics.get('imu', SCANNER_PRESETS[preset]['imu_topic'])}
@@ -388,6 +398,8 @@ def apply_profile_to_aux_cameras(configs, profile: Optional[RigProfile], log=pri
             config.intrinsics = dict(source.intrinsics)
             config.T_lidar_to_cam2_rigid_4x4 = [list(row) for row in source.T_lidar_to_cam2_rigid_4x4]
             config.time_offset_s = source.time_offset_s
+            if source.image_rotation_deg and not config.image_rotation_deg:
+                config.image_rotation_deg = source.image_rotation_deg
             config.calibration_report = copy.deepcopy(source.calibration_report)
             log(f'[*] {config.camera_name}: model, intrinsics, mount and clock offset from rig profile '
                 f'{profile.profile_id}')

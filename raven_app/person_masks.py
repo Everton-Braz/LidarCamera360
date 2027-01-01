@@ -99,13 +99,42 @@ DEFAULT_MASK_CONFIG = {'schema': 1, 'fisheye_border_percent': 0.0,
                        'rectangles': {}, 'ellipses': {}, 'polygons': {}}
 
 
+IMAGE_ORIENTATIONS = ('portrait', 'landscape', 'square')
+
+
+def image_orientation(shape):
+    """Return 'portrait', 'landscape', or 'square' for an image shape (height, width, ...)."""
+    height, width = int(shape[0]), int(shape[1])
+    if width <= 0 or height <= 0:
+        raise ValueError(f'Invalid image dimensions: {shape}')
+    if height > width:
+        return 'portrait'
+    if width > height:
+        return 'landscape'
+    return 'square'
+
+
+def mask_orientation_mismatch(config, camera, shape):
+    """Return a clear error message if saved mask orientation disagrees with ``shape``, else None."""
+    config = normalize_mask_config(config)
+    expected = (config.get('image_aspect_by_camera') or {}).get(camera)
+    if not expected:
+        return None
+    actual = image_orientation(shape)
+    if actual != expected:
+        return (f"Mask settings for '{camera}' were saved for {expected} frames, "
+                f"but the current frame is {actual} ({int(shape[1])}x{int(shape[0])}). "
+                f"Update or reset mask_settings.json (or remove the stale profile mask override).")
+    return None
+
+
 def normalize_mask_config(config=None):
     """Validate portable, normalized per-camera mask settings."""
     config = DEFAULT_MASK_CONFIG if config is None else config
     if not isinstance(config, dict) or set(config) - {
             'schema', 'fisheye_border_percent', 'fisheye_border_percent_by_camera',
-            'rectangles', 'ellipses', 'polygons'}:
-        raise ValueError('Mask settings must contain only schema, border percentage and per-camera shapes')
+            'rectangles', 'ellipses', 'polygons', 'image_aspect_by_camera'}:
+        raise ValueError('Mask settings must contain only schema, border percentage, orientation and per-camera shapes')
     if config.get('schema', 1) != 1:
         raise ValueError('Unsupported mask settings schema')
     border = config.get('fisheye_border_percent', 0.0)
@@ -166,6 +195,19 @@ def normalize_mask_config(config=None):
                     raise ValueError('Mask polygon points must be between 0 and 1')
                 points.append([x, y])
             result['polygons'][camera].append(points)
+    aspects = config.get('image_aspect_by_camera')
+    if aspects is not None:
+        if not isinstance(aspects, dict):
+            raise ValueError('Mask image orientations must be grouped by camera')
+        cleaned_aspects = {}
+        for camera, value in aspects.items():
+            if not isinstance(camera, str) or not camera or '/' in camera or '\\' in camera:
+                raise ValueError('Mask orientation camera must be a camera folder name')
+            if value not in IMAGE_ORIENTATIONS:
+                raise ValueError(f"Mask orientation for {camera} must be one of {', '.join(IMAGE_ORIENTATIONS)}")
+            cleaned_aspects[camera] = str(value)
+        if cleaned_aspects:
+            result['image_aspect_by_camera'] = cleaned_aspects
     return result
 
 
@@ -430,7 +472,7 @@ def masked_operator_keep(points, views, images_dir, masks_dir, radius, project):
         mask = load_keep_mask(image, images_dir, evidence_dir)
         u, v, _ = project(camera, params)
         valid = ((u >= 0) & (v >= 0) & (u < mask.shape[1] - 1) & (v < mask.shape[0] - 1))
-        if params[-1] >= -997.0:
+        if params[-1] >= -997.0 and mask.shape[0] == mask.shape[1]:
             valid &= np.hypot(u - params[2], v - params[3]) < 1620.0 * min(mask.shape) / 3840.0
         if config is not None:
             camera_name = Path(image).resolve().relative_to(Path(images_dir).resolve()).parts[0]
@@ -556,7 +598,7 @@ def generate_person_masks(dataset, model_path=None, threshold=DEFAULT_THRESHOLD,
         if mask.shape != dimensions:
             raise ValueError(f'Mask dimensions invalid for {source}')
         mask[keep_for(dimensions, source) == 0] = 0
-        success, encoded = cv2.imencode('.png', mask)
+        success, encoded = cv2.imencode('.png', mask, [cv2.IMWRITE_PNG_COMPRESSION, 1])
         if not success:
             raise OSError(f'Cannot encode combined mask for {source}')
         target = mask_path(source, images, masks)
@@ -568,6 +610,11 @@ def generate_person_masks(dataset, model_path=None, threshold=DEFAULT_THRESHOLD,
     by_camera = {}
     for source in sources:
         by_camera.setdefault(camera_of(source), []).append(source)
+    for camera, frames in by_camera.items():
+        with Image.open(frames[0]) as sample:
+            mismatch = mask_orientation_mismatch(config, camera, (sample.height, sample.width))
+        if mismatch:
+            raise ValueError(mismatch)
     turns = {}
     with tempfile.TemporaryDirectory(prefix='.mask-tiles-', dir=dataset.resolve(), ignore_cleanup_errors=True) as work:
         detector = mask_tiles.TiledDetector(work, detect, mask_tiles.LEVELS[backend], keep_for)

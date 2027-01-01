@@ -514,11 +514,76 @@ def _resolve_rotate_180_flags(
     raise ValueError(f'Unsupported rotate_180 mode: {rotate_180!r}')
 
 
+def _detect_camera_pair_from_frames(frames_json: Path | None) -> tuple[str, str]:
+    """Detect whether ``frames.json`` holds ``(cam0, cam1)`` or built-in ``(cam2, cam3)``."""
+    if frames_json is not None and frames_json.is_file():
+        try:
+            ts_map = json.loads(frames_json.read_text(encoding='utf-8')).get('timestamps') or {}
+            keys = [str(k).replace('\\', '/') for k in ts_map]
+            if any(k.startswith('cam0/') for k in keys) and any(k.startswith('cam1/') for k in keys):
+                return ('cam0', 'cam1')
+            if any(k.startswith('cam2/') for k in keys) and any(k.startswith('cam3/') for k in keys):
+                return ('cam2', 'cam3')
+        except (OSError, ValueError):
+            pass
+    return ('cam0', 'cam1')
+
+
+def _extract_aux_stereo_pair(calib: dict, aux_calib: dict | None = None) -> tuple[dict, dict] | None:
+    """Find a built-in fisheye stereo pair (e.g. Raven Max ``cam2``/``cam3``) in calibration dicts."""
+    candidates: list[dict] = []
+    if isinstance(aux_calib, dict) and isinstance(aux_calib.get('cameras'), list):
+        candidates.extend(c for c in aux_calib['cameras'] if isinstance(c, dict))
+    if isinstance(calib.get('cameras'), list):
+        candidates.extend(c for c in calib['cameras'] if isinstance(c, dict))
+    if isinstance(calib.get('auxiliary_cameras'), list):
+        candidates.extend(c for c in calib['auxiliary_cameras'] if isinstance(c, dict))
+    for body in calib.get('bodies') or ():
+        if isinstance(body, dict) and body.get('body_id') != 'main':
+            for cam in body.get('cameras') or ():
+                if isinstance(cam, dict):
+                    candidates.append(cam)
+
+    by_name: dict[str, dict] = {}
+    for entry in candidates:
+        name = str(entry.get('camera_name') or entry.get('name') or '').strip()
+        if name and name not in by_name and entry.get('enabled', True):
+            by_name[name] = entry
+
+    for left_name, right_name in (('cam2', 'cam3'),):
+        if left_name in by_name and right_name in by_name:
+            return by_name[left_name], by_name[right_name]
+    return None
+
+
+def _aux_entry_to_tersus_cam(entry: dict, cam_name: str, tersus_name: str) -> tuple[dict, float]:
+    intr = dict(entry.get('intrinsics') or {})
+    if 'width' not in intr and entry.get('width'):
+        intr['width'] = entry['width']
+    if 'height' not in intr and entry.get('height'):
+        intr['height'] = entry['height']
+    if 'camera_model' not in intr and 'model' not in intr:
+        intr['camera_model'] = entry.get('camera_model') or entry.get('model') or 'OPENCV_FISHEYE'
+    fit, rms = fit_opencv_fisheye_from_intrinsics(intr)
+    T = (
+        entry.get(f'T_lidar_to_{cam_name}_rigid_4x4')
+        or entry.get('T_lidar_to_cam2_rigid_4x4')
+        or entry.get('T_lidar_to_cam')
+    )
+    if T is None:
+        raise ValueError(f'Missing rigid transform for {cam_name} in calibration JSON')
+    R_cl, t_cl = _invert_lidar_to_cam(T)
+    fit['name'] = tersus_name
+    fit['transform_from_lidar'] = {'rotation': R_cl, 'position': t_cl}
+    return fit, rms
+
+
 def build_tersus_calibration_json(
     calib: dict,
     *,
     R_imu_lidar: np.ndarray | None = None,
     t_imu_lidar: np.ndarray | None = None,
+    aux_calib: dict | None = None,
 ) -> tuple[dict, dict[str, float]]:
     """Build Tersus-compatible ``info/calibration.json`` from a LidarCamera360 rig calibration dict."""
     R_il = np.eye(3, dtype=np.float64) if R_imu_lidar is None else np.asarray(R_imu_lidar, dtype=np.float64).reshape(3, 3)
@@ -526,19 +591,26 @@ def build_tersus_calibration_json(
 
     c0_intr = calib.get('cam0_front_intrinsics') or calib.get('cam0')
     c1_intr = calib.get('cam1_rear_intrinsics') or calib.get('cam1')
-    if not c0_intr or not c1_intr:
-        raise ValueError('Calibration JSON must contain cam0_front_intrinsics and cam1_rear_intrinsics')
+    if c0_intr and c1_intr:
+        c0_fit, rms0 = fit_opencv_fisheye_from_intrinsics(c0_intr)
+        c1_fit, rms1 = fit_opencv_fisheye_from_intrinsics(c1_intr)
 
-    c0_fit, rms0 = fit_opencv_fisheye_from_intrinsics(c0_intr)
-    c1_fit, rms1 = fit_opencv_fisheye_from_intrinsics(c1_intr)
+        R0_cl, t0_cl = _invert_lidar_to_cam(calib['T_lidar_to_cam0_rigid_4x4'])
+        R1_cl, t1_cl = _invert_lidar_to_cam(calib['T_lidar_to_cam1_rigid_4x4'])
 
-    R0_cl, t0_cl = _invert_lidar_to_cam(calib['T_lidar_to_cam0_rigid_4x4'])
-    R1_cl, t1_cl = _invert_lidar_to_cam(calib['T_lidar_to_cam1_rigid_4x4'])
-
-    c0_fit['name'] = 'left'
-    c0_fit['transform_from_lidar'] = {'rotation': R0_cl, 'position': t0_cl}
-    c1_fit['name'] = 'right'
-    c1_fit['transform_from_lidar'] = {'rotation': R1_cl, 'position': t1_cl}
+        c0_fit['name'] = 'left'
+        c0_fit['transform_from_lidar'] = {'rotation': R0_cl, 'position': t0_cl}
+        c1_fit['name'] = 'right'
+        c1_fit['transform_from_lidar'] = {'rotation': R1_cl, 'position': t1_cl}
+    else:
+        pair = _extract_aux_stereo_pair(calib, aux_calib=aux_calib)
+        if pair is None:
+            raise ValueError('Calibration JSON must contain cam0_front_intrinsics and cam1_rear_intrinsics (or built-in cam2/cam3 fisheye pair)')
+        left_entry, right_entry = pair
+        left_id = str(left_entry.get('camera_name') or left_entry.get('name') or 'cam2')
+        right_id = str(right_entry.get('camera_name') or right_entry.get('name') or 'cam3')
+        c0_fit, rms0 = _aux_entry_to_tersus_cam(left_entry, left_id, 'left')
+        c1_fit, rms1 = _aux_entry_to_tersus_cam(right_entry, right_id, 'right')
 
     cal_json = {
         'calibration_time': str(calib.get('updated_utc') or calib.get('calibration_time') or ''),
@@ -620,6 +692,9 @@ def _discover_calib_file(project_dir: Path) -> Path | None:
         'rig_calibration_photometric.json',
         'rig_calibration.json',
         'rig_profile_adapted.json',
+        'third_camera_calibrated.json',
+        'cameras/third_camera_calibrated.json',
+        'rig_profile/raven_max.json',
         'rig_profile/raven_one_rs.json',
         'rig_profile/raven_x4.json',
     ):
@@ -684,7 +759,12 @@ def inspect_lichtfeld_mcap_sources(
                     cap_bag = (manifest.get('capture') or {}).get('bag')
                     if cap_bag and Path(cap_bag).is_file():
                         bag_found = str(Path(cap_bag).resolve())
-                calib_found = any(n.endswith(('rig_calibration_photometric.json', 'rig_calibration.json', 'rig_profile_adapted.json')) for n in names)
+                calib_found = any(
+                    n.endswith(('rig_calibration_photometric.json', 'rig_calibration.json',
+                                'rig_profile_adapted.json', 'third_camera_calibrated.json'))
+                    or (n.startswith('rig_profile/') and n.endswith('.json'))
+                    for n in names
+                )
                 cap_insv = (manifest.get('capture') or {}).get('insv')
                 has_insv = bool(cap_insv and Path(cap_insv).is_file())
                 has_frames = 'images/frames.json' in names or 'photo_alignment/images/frames.json' in names
@@ -877,7 +957,7 @@ def _discover_mcap_inputs(
     else:
         for rel in ('masks', 'colmap_3dgs/masks'):
             cand_masks = project_dir / rel
-            if (cand_masks / 'cam0').is_dir() or (cand_masks / 'cam1').is_dir():
+            if any((cand_masks / c).is_dir() for c in ('cam0', 'cam1', 'cam2', 'cam3')):
                 resolved_masks_dir = cand_masks.resolve()
                 break
 
@@ -900,6 +980,8 @@ def _discover_mcap_inputs(
 def _build_timestamp_mask_lookup(
     default_frames_json: Path | None,
     masks_dir: Path | None,
+    *,
+    camera_pair: tuple[str, str] = ('cam0', 'cam1'),
 ) -> dict[int, tuple[np.ndarray, list[Path | None]]]:
     """Index existing masks by lens and sorted timestamp for timestamp-based matching."""
     if default_frames_json is None or not default_frames_json.is_file() or masks_dir is None:
@@ -908,15 +990,17 @@ def _build_timestamp_mask_lookup(
     ts_map = meta.get('timestamps') or {}
     per_lens: dict[int, list[tuple[float, Path | None]]] = {0: [], 1: []}
     images_root = default_frames_json.parent
+    c0_prefix = f'{camera_pair[0]}/'
+    c1_prefix = f'{camera_pair[1]}/'
     for rel_name, video_t in ts_map.items():
         norm = str(rel_name).replace('\\', '/')
-        if norm.startswith('cam0/'):
+        if norm.startswith(c0_prefix):
             lens = 0
-        elif norm.startswith('cam1/'):
+        elif norm.startswith(c1_prefix):
             lens = 1
         else:
             continue
-        m_path = _find_mask_for_image(masks_dir, lens, images_root / norm)
+        m_path = _find_mask_for_image(masks_dir, lens, images_root / norm, camera_name=camera_pair[lens])
         per_lens[lens].append((float(video_t), m_path))
     out: dict[int, tuple[np.ndarray, list[Path | None]]] = {}
     for lens, items in per_lens.items():
@@ -950,10 +1034,16 @@ def _match_mask_by_timestamp(
     return best_path
 
 
-def _find_mask_for_image(masks_dir: Path | None, lens_idx: int, jpg_path: Path) -> Path | None:
+def _find_mask_for_image(
+    masks_dir: Path | None,
+    lens_idx: int,
+    jpg_path: Path,
+    *,
+    camera_name: str | None = None,
+) -> Path | None:
     if masks_dir is None:
         return None
-    cam_dir = masks_dir / f'cam{lens_idx}'
+    cam_dir = masks_dir / (camera_name or f'cam{lens_idx}')
     if not cam_dir.is_dir():
         return None
     for cand in (
@@ -1100,19 +1190,24 @@ def _collect_synced_camera_frames(
     dt_sync: float,
     *,
     max_pairs: int = 0,
+    camera_pair: tuple[str, str] | None = None,
 ) -> list[tuple[int, int, str, Path, float]]:
     """Build ``[(stamp_ns, lens_idx, topic_rel, jpg_path, video_t), ...]`` in chronological order."""
+    if camera_pair is None:
+        camera_pair = _detect_camera_pair_from_frames(frames_json)
+    c0_prefix = f'{camera_pair[0]}/'
+    c1_prefix = f'{camera_pair[1]}/'
     meta = json.loads(frames_json.read_text(encoding='utf-8'))
     ts_map = meta.get('timestamps') or {}
     pairs: dict[str, dict[int, tuple[float, Path]]] = {}
     for rel_name, video_t in ts_map.items():
         norm = str(rel_name).replace('\\', '/')
-        if norm.startswith('cam0/'):
+        if norm.startswith(c0_prefix):
             lens = 0
-            key = norm[5:]
-        elif norm.startswith('cam1/'):
+            key = norm[len(c0_prefix):]
+        elif norm.startswith(c1_prefix):
             lens = 1
-            key = norm[5:]
+            key = norm[len(c1_prefix):]
         else:
             continue
         p = images_dir / norm
@@ -1188,7 +1283,17 @@ def export_lichtfeld_mcap(
     eff_dt_sync: float = cfg['dt_sync']
 
     calib = json.loads(cal_file.read_text(encoding='utf-8'))
-    cal_json, fit_stats = build_tersus_calibration_json(calib)
+    aux_calib = None
+    for aux_rel in ('third_camera_calibrated.json', 'cameras/third_camera_calibrated.json'):
+        aux_cand = cfg['project_dir'] / aux_rel
+        if aux_cand.is_file():
+            try:
+                aux_calib = json.loads(aux_cand.read_text(encoding='utf-8'))
+                break
+            except (OSError, ValueError):
+                pass
+    cal_json, fit_stats = build_tersus_calibration_json(calib, aux_calib=aux_calib)
+    camera_pair = _detect_camera_pair_from_frames(frm_json)
     topics_cfg = calib.get('topics') or {}
     want_lidar = lidar_topic or topics_cfg.get('lidar') or '/vanjee_722z'
     want_imu = imu_topic or topics_cfg.get('imu') or '/vanjee_imu_packets'
@@ -1311,10 +1416,10 @@ def export_lichtfeld_mcap(
 
     eff_t_ref = cfg['t_ref_s'] if cfg['t_ref_s'] is not None else (first_lidar_ns * 1e-9)
     cam_events = _collect_synced_camera_frames(
-        img_dir, frm_json, eff_t_ref, eff_dt_sync, max_pairs=max_pairs
+        img_dir, frm_json, eff_t_ref, eff_dt_sync, max_pairs=max_pairs, camera_pair=camera_pair
     )
     if not cam_events:
-        raise ValueError(f'No synchronized cam0/cam1 image pairs found in {frm_json}')
+        raise ValueError(f'No synchronized {camera_pair[0]}/{camera_pair[1]} image pairs found in {frm_json}')
 
     # Assign exact 0-based per-lens sequence indices matching LFS source_frame_counters[lens].
     cam_seq_counters = [0, 0]
@@ -1366,14 +1471,14 @@ def export_lichtfeld_mcap(
                 and (cfg['default_frames_json'] is None or frm_json == cfg['default_frames_json'])
             )
             ts_mask_lookup = {} if same_frames_json else _build_timestamp_mask_lookup(
-                cfg['default_frames_json'], resolved_masks_dir
+                cfg['default_frames_json'], resolved_masks_dir, camera_pair=camera_pair
             )
             log(f'[*] Exporting per-frame masks from {resolved_masks_dir}...')
             mask_tasks: list[tuple[int, int, Path, Path]] = []
             for _, kind, frame_seq, jpg_path, video_t in cam_jobs:
                 lens_idx = kind - 2
                 if same_frames_json:
-                    src_mask = _find_mask_for_image(resolved_masks_dir, lens_idx, jpg_path)
+                    src_mask = _find_mask_for_image(resolved_masks_dir, lens_idx, jpg_path, camera_name=camera_pair[lens_idx])
                 else:
                     src_mask = _match_mask_by_timestamp(ts_mask_lookup, lens_idx, video_t, max_dt_s=0.05)
                 if src_mask is not None:
@@ -1463,6 +1568,7 @@ def export_lichtfeld_mcap(
             'imu_samples': imu_count,
             'imu_moving_start_leadin_samples': leadin_count,
             'lidar_scans': lidar_count,
+            'camera_pair': list(camera_pair),
             'camera_pairs': len(cam_events) // 2,
             'fisheye_fit_rms_px': fit_stats,
             'run_lfs_slam_script': str(target / 'run_lfs_slam.py'),
@@ -1646,11 +1752,14 @@ def update_calibration_from_lfs_slam(
         t_traj, p_traj, r_traj = _read_tum_trajectory(traj_file)
         slerp = Slerp(t_traj, r_traj)
         ts_map = json.loads(frm_path.read_text(encoding='utf-8')).get('timestamps') or {}
-        keys = sorted(k[5:] for k in ts_map if k.startswith('cam0/') and f'cam1/{k[5:]}' in ts_map)
+        pair_cfg = tuple(rep.get('camera_pair') or ())
+        camera_pair = pair_cfg if len(pair_cfg) == 2 else _detect_camera_pair_from_frames(frm_path)
+        c0_p, c1_p = f'{camera_pair[0]}/', f'{camera_pair[1]}/'
+        keys = sorted(k[len(c0_p):] for k in ts_map if k.startswith(c0_p) and f'{c1_p}{k[len(c0_p):]}' in ts_map)
         t_ref = float(rep['t_ref_seconds'])
         dt_sync = float(rep.get('dt_sync_seconds', 0.0))
         pair_ts = {
-            i: t_ref + (0.5 * (float(ts_map[f'cam0/{k}']) + float(ts_map[f'cam1/{k}'])) - dt_sync)
+            i: t_ref + (0.5 * (float(ts_map[f'{c0_p}{k}']) + float(ts_map[f'{c1_p}{k}'])) - dt_sync)
             for i, k in enumerate(keys)
         }
 

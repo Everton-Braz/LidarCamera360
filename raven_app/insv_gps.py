@@ -202,12 +202,18 @@ def export_gps(path, output, formats=None):
     if not selected or not selected <= {'csv', 'gpx', 'geojson'}:
         raise ValueError('Select one or more GPS formats: csv, gpx, geojson')
     rows, fixes, report = extract_gps(path)
+    return write_gps_files(path, rows, fixes, report, output, selected)
+
+
+def write_gps_files(path, rows, fixes, report, output, selected, fields=FIELDS, source_key="source_insv",
+                    time_mapping="GPS UTC; video mapping unverified"):
+    """Write the CSV / GPX / GeoJSON exports of already decoded fixes (shared with the scanner GPS)."""
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     files = {}
     for filename, records in ((("gps_raw.csv", rows), ("gps.csv", fixes)) if 'csv' in selected else ()):
         with (output / filename).open("w", newline="", encoding="utf-8") as stream:
-            writer = csv.DictWriter(stream, fieldnames=FIELDS)
+            writer = csv.DictWriter(stream, fieldnames=fields)
             writer.writeheader()
             writer.writerows(records)
         files[filename] = str((output / filename).resolve())
@@ -235,7 +241,8 @@ def export_gps(path, output, formats=None):
                 'coordinates': [r['longitude_deg'], r['latitude_deg']]},
              'properties': {'kind': 'gps_fix', 'timestamp_utc': r['timestamp_utc'],
                 'timestamp_epoch': r['timestamp_epoch'], 'altitude_m': r['altitude_m'],
-                'altitude_datum': 'unspecified', 'source_insv': str(Path(path).resolve())}}
+                'altitude_datum': 'unspecified', source_key: str(Path(path).resolve()),
+                **({'fix_quality': r['fix_quality']} if r.get('fix_quality') is not None else {})}}
             for r in fixes]
         segments, segment = [], []
         previous = None
@@ -252,7 +259,7 @@ def export_gps(path, output, formats=None):
         for segment in segments:
             features.append({'type': 'Feature', 'geometry': {'type': 'LineString', 'coordinates': segment},
                              'properties': {'kind': 'gps_track', 'max_gap_seconds': 10,
-                                            'time_mapping': 'GPS UTC; video mapping unverified'}})
+                                            'time_mapping': time_mapping}})
         (output / 'gps.geojson').write_text(json.dumps({'type': 'FeatureCollection', 'features': features},
             indent=2, ensure_ascii=False, allow_nan=False) + '\n', encoding='utf-8')
         files['gps.geojson'] = str((output / 'gps.geojson').resolve())

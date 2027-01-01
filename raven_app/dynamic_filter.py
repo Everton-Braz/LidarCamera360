@@ -424,14 +424,53 @@ def person_vote_keep(points, views, images_dir, masks_dir, project, max_range=12
     origin = points.mean(axis=0) if len(points) else np.zeros(3)
     pts32 = (points - origin).astype(np.float32)
 
+    # Spatial grid index so each view only checks points in nearby cells instead of the whole cloud.
+    cell = float(max_range)
+    if len(pts32):
+        cell_coords = np.floor(pts32 / cell).astype(np.int32)
+        sorted_idx = np.lexsort((cell_coords[:, 2], cell_coords[:, 1], cell_coords[:, 0]))
+        sc = cell_coords[sorted_idx]
+        # Pack (cx, cy, cz) into unique structured rows to compute (start, end) slices efficiently.
+        change = np.empty(len(sc), dtype=bool)
+        change[0] = True
+        change[1:] = (sc[1:, 0] != sc[:-1, 0]) | (sc[1:, 1] != sc[:-1, 1]) | (sc[1:, 2] != sc[:-1, 2])
+        starts = np.flatnonzero(change)
+        ends = np.empty_like(starts)
+        ends[:-1] = starts[1:]
+        ends[-1] = len(sc)
+        ukeys = sc[starts]
+        grid = {
+            (int(ukeys[k, 0]), int(ukeys[k, 1]), int(ukeys[k, 2])): (int(starts[k]), int(ends[k]))
+            for k in range(len(starts))
+        }
+    else:
+        sorted_idx = np.empty(0, dtype=np.int64)
+        grid = {}
+    erode_kernel = np.ones((3, 3), dtype=np.uint8)
+    max_range2 = float(max_range) * float(max_range)
+
     def vote(view, reduced_view):
         (image, rotation, center, params), (camera_name, (h, w), packed) = view, reduced_view
         center = (np.asarray(center, dtype=np.float64) - origin).astype(np.float32)
-        near = np.flatnonzero((np.square(pts32 - center).sum(1)) <= max_range * max_range)
-        if not len(near):
+        cx, cy, cz = (int(v) for v in np.floor(center / cell))
+        slices = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    sl = grid.get((cx + dx, cy + dy, cz + dz))
+                    if sl is not None:
+                        slices.append(sl)
+        if not slices:
             return None
+        cand = np.concatenate([sorted_idx[s:e] for s, e in slices]) if len(slices) > 1 else sorted_idx[slices[0][0]:slices[0][1]]
+        diff = pts32[cand] - center
+        near_mask = (diff[:, 0] * diff[:, 0] + diff[:, 1] * diff[:, 1] + diff[:, 2] * diff[:, 2]) <= max_range2
+        if not near_mask.any():
+            return None
+        near = cand[near_mask]
+        offset = diff[near_mask]
         # Element-wise 3x3 rotation: OpenBLAS (``@``) crashes when called from several threads at once.
-        offset, rot = pts32[near] - center, np.asarray(rotation, dtype=np.float32)
+        rot = np.asarray(rotation, dtype=np.float32)
         cam = offset[:, :1] * rot[:, 0] + offset[:, 1:2] * rot[:, 1] + offset[:, 2:] * rot[:, 2]
         front = cam[:, 2] > .15
         near, cam = near[front], cam[front]
@@ -451,7 +490,8 @@ def person_vote_keep(points, views, images_dir, masks_dir, project, max_range=12
                 + np.minimum((u * zw / w).astype(np.int64), zw - 1))
         depth = np.full(zw * zh, np.inf, dtype=np.float32)
         np.minimum.at(depth, flat, dist.astype(np.float32))
-        nearest = minimum_filter(depth.reshape(zh, zw), size=3, mode='constant', cval=np.inf).ravel()[flat]
+        padded = np.pad(depth.reshape(zh, zw), 1, constant_values=np.inf)
+        nearest = cv2.erode(padded, erode_kernel)[1:-1, 1:-1].ravel()[flat]
         # A person's flanks lie up to a body depth behind the front-most point
         # of the same raster neighbourhood; what is farther is occluded.
         visible = dist <= nearest + np.maximum(occlusion_margin, 0.03 * nearest)

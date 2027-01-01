@@ -74,10 +74,22 @@ def calculate_insv_gps(insv_path: str | Path, target_crs: Optional[str] = None) 
         fixes = capture_fixes(path)
     if not fixes:
         raise ValueError(f"No valid GPS fixes could be extracted from: {path.name}")
+    info = build_gps_info(fixes, source_name=path.name, capture_origin_s=capture_origin_s, target_crs=target_crs)
+    info["source_insv"] = str(path)
+    return info
 
+
+def build_gps_info(fixes: List[Dict[str, Any]], *, source_name: str, capture_origin_s: float = 0.0,
+                   target_crs: Optional[str] = None) -> Dict[str, Any]:
+    """GPS fixes -> the structure georeferencing consumes (records, UTM coordinates, CRS, statistics).
+
+    Shared by the INSV and the scanner GPS readers.  A fix needs ``timestamp_epoch``, ``timestamp_utc``,
+    ``latitude_deg``, ``longitude_deg`` and ``altitude_m``; ``speed_mps``, ``track_deg`` and
+    ``fix_quality`` (NMEA GGA quality, 4 = RTK fixed, 5 = RTK float) are optional.
+    """
     gps_records = []
     for f in fixes:
-        gps_records.append({
+        record = {
             "timestamp_epoch": float(f["timestamp_epoch"]),
             "datetime_utc": f["timestamp_utc"],
             "latitude": float(f["latitude_deg"]),
@@ -85,8 +97,11 @@ def calculate_insv_gps(insv_path: str | Path, target_crs: Optional[str] = None) 
             "altitude_m": float(f["altitude_m"]),
             "speed_mps": float(f.get("speed_mps", 0.0)),
             "track_deg": float(f.get("track_deg", 0.0)),
-            "source": path.name,
-        })
+            "source": source_name,
+        }
+        if f.get("fix_quality") is not None:
+            record["fix_quality"] = int(f["fix_quality"])
+        gps_records.append(record)
 
     gps_records.sort(key=lambda r: r["timestamp_epoch"])
     mean_lat = float(np.mean([r["latitude"] for r in gps_records]))
@@ -125,7 +140,6 @@ def calculate_insv_gps(insv_path: str | Path, target_crs: Optional[str] = None) 
     duration_s = float(gps_records[-1]["timestamp_epoch"] - gps_records[0]["timestamp_epoch"]) if len(gps_records) > 1 else 0.0
 
     return {
-        "source_insv": str(path),
         "capture_origin_s": capture_origin_s,
         "total_fixes": len(gps_records),
         "duration_seconds": duration_s,

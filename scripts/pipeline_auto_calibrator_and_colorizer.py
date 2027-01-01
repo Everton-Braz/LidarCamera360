@@ -742,8 +742,48 @@ def _validate_sfm_camera_models(sparse_dir, auxiliary_flags):
             raise ValueError(f'SfM camera model mismatch for {prefix}; rebuild SfM with the selected camera models')
 
 
+def _resolve_alignment_lever_arms(dataset_dir, rot0, reference_profile=None):
+    """Resolve nominal body->camera lever arm vectors for SfM trajectory alignment."""
+    default_arm = rot0.inv().apply([0.0, 0.0, 0.185])
+    manifest = Path(dataset_dir) / 'images' / 'frames.json'
+    is_equirect = False
+    if manifest.is_file():
+        try:
+            is_equirect = json.loads(manifest.read_text(encoding='utf-8')).get('video_mode') == 'equirectangular'
+        except Exception:
+            pass
+
+    ref_path = Path(reference_profile) if reference_profile else None
+    if ref_path is None:
+        profile_dir = Path(dataset_dir) / 'rig_profile'
+        if profile_dir.is_dir():
+            jsons = sorted(profile_dir.glob('*.json'))
+            if len(jsons) == 1:
+                ref_path = jsons[0]
+    if ref_path is None or not ref_path.is_file():
+        return {'default': default_arm}, default_arm
+
+    from raven_app.rig_gates import load_reference, rig_transforms
+    ref = load_reference(ref_path)
+    if not isinstance(ref, dict):
+        return {'default': default_arm}, default_arm
+    ref_model = str(ref.get('lens_model') or '').upper()
+    if (is_equirect and ref_model and ref_model != 'EQUIRECTANGULAR') or (
+        not is_equirect and ref_model == 'EQUIRECTANGULAR'
+    ):
+        return {'default': default_arm}, default_arm
+    T0, T1 = rig_transforms(ref)
+    if T0 is None:
+        return {'default': default_arm}, default_arm
+    arms = {'default': T0[:3, 3].copy(), 'cam0': T0[:3, 3].copy()}
+    if T1 is not None:
+        arms['cam1'] = T1[:3, 3].copy()
+    return arms, arms['cam0']
+
+
 def align_colmap_to_lidar(dataset_dir, fps=2.0, dt_hint=None, *,
-                          trajectory_path=None, use_icp=True, dt_search_halfwidth=2.0):
+                          trajectory_path=None, use_icp=True, dt_search_halfwidth=2.0,
+                          reference_profile=None):
     """Executa o alinhamento de alta precisão Sim(3) + ICP entre COLMAP e LiDAR"""
     manifest = dataset_dir / 'images/frames.json'
     if manifest.is_file() and json.loads(manifest.read_text(encoding='utf-8')).get('time_source') == 'insv_timelapse':
@@ -769,96 +809,161 @@ def align_colmap_to_lidar(dataset_dir, fps=2.0, dt_hint=None, *,
     t_slam, pos_slam, rot_slam = load_trajectory(slam_trj)
     col_imgs = load_colmap_images(sparse_dir / "images.bin")
 
-    # Filtrar cam0 para busca temporal
-    cam0 = [im for im in col_imgs if im["name"].replace('\\', '/').startswith("cam0/")]
-    if not cam0:
-        prefixes = sorted({im["name"].replace('\\', '/').split("/")[0] + "/" for im in col_imgs if "/" in im["name"].replace('\\', '/')})
+    def _prefix(name):
+        norm = name.replace('\\', '/')
+        return norm.split('/', 1)[0] if '/' in norm else ''
+
+    has_cam0 = any(_prefix(im['name']) == 'cam0' for im in col_imgs)
+    if has_cam0:
+        primary_prefix = 'cam0'
+        rig_prefixes = {'cam0', 'cam1'}
+        rig_imgs = [im for im in col_imgs if _prefix(im['name']) in rig_prefixes]
+    else:
+        prefixes = sorted({_prefix(im['name']) for im in col_imgs if _prefix(im['name'])})
         if prefixes:
-            cam0 = [im for im in col_imgs if im["name"].replace('\\', '/').startswith(prefixes[0])]
+            primary_prefix = prefixes[0]
+            rig_imgs = [im for im in col_imgs if _prefix(im['name']) == primary_prefix]
         else:
-            cam0 = list(col_imgs)
+            primary_prefix = ''
+            rig_imgs = list(col_imgs)
+
     def get_frame_num(name):
         digits = "".join(filter(str.isdigit, Path(name).stem))
         return int(digits) if digits else 0
-    cam0.sort(key=lambda x: get_frame_num(x["name"]))
+
+    rig_imgs.sort(key=lambda x: (get_frame_num(x["name"]), _prefix(x["name"])))
+    if not rig_imgs:
+        raise RuntimeError("Could not align COLMAP trajectory against LiDAR SLAM.")
 
     t0_slam = t_slam[0]
     t1_slam = t_slam[-1]
-    min_overlap = max(1, min(10, len(cam0))) if len(cam0) < 10 else max(10, int(len(cam0) * 0.40))
+    min_overlap = max(1, min(10, len(rig_imgs))) if len(rig_imgs) < 10 else max(10, int(len(rig_imgs) * 0.40))
 
-    # Nominal physical camera arm offset for initial camera center approximation
-    # The trajectory is gravity-aligned (world +Z up). Express the upright
-    # camera lever in the initial body frame, rather than reusing another
-    # capture's gravity vector (which previously placed the camera BELOW it).
-    c_L_phys = rot_slam[0].inv().apply([0.0, 0.0, 0.185])
+    arms_map, c_L_phys = _resolve_alignment_lever_arms(dataset_dir, rot_slam[0], reference_profile=reference_profile)
     trajectory_slerp = Slerp(t_slam, rot_slam)
 
-    # Busca ótima do dt (coarse-to-fine adaptativa)
+    t_vids = np.array([frame_time(dataset_dir, im["name"], fps) for im in rig_imgs], dtype=np.float64)
+    X_all = np.asarray([im["C"] for im in rig_imgs], dtype=np.float64)
+    R_cw_all = np.asarray([im["R_cw"] for im in rig_imgs], dtype=np.float64)
+    arm_vecs = np.asarray([arms_map.get(_prefix(im["name"]), c_L_phys) for im in rig_imgs], dtype=np.float64)
+    is_primary_rot = np.array([_prefix(im["name"]) == primary_prefix for im in rig_imgs], dtype=bool)
+    if not np.any(is_primary_rot):
+        is_primary_rot[:] = True
+
+    def _eval_dt(dt, compute_rot=False):
+        t_q = t0_slam + (t_vids - float(dt))
+        valid = (t_q >= t0_slam) & (t_q <= t1_slam)
+        if int(np.count_nonzero(valid)) < min_overlap:
+            return None
+        tq_v = np.asarray(t_q[valid], dtype=np.float64)
+        idx = np.clip(np.searchsorted(t_slam, tq_v), 1, len(t_slam) - 1)
+        t_lo = t_slam[idx - 1]
+        w = (tq_v - t_lo) / (t_slam[idx] - t_lo)
+        p_L = (1.0 - w)[:, None] * pos_slam[idx - 1] + w[:, None] * pos_slam[idx]
+        R_L = trajectory_slerp(tq_v).as_matrix()
+        Y = p_L + np.einsum('nij,nj->ni', R_L, arm_vecs[valid])
+        s, R_sim, t_sim, rmse = solve_umeyama_sim3(X_all[valid], Y)
+        if not np.isfinite(rmse):
+            return None
+        rot_med_rad = 0.0
+        if compute_rot:
+            sub = is_primary_rot[valid]
+            if int(np.count_nonzero(sub)) >= 5:
+                R_wc = np.transpose(R_cw_all[valid][sub] @ R_sim.T, (0, 2, 1))
+                R_lc = np.einsum('nji,njk->nik', R_L[sub], R_wc)
+                U, _, Vt = np.linalg.svd(R_lc.mean(axis=0))
+                det = float(np.linalg.det(U @ Vt))
+                D = np.diag([1.0, 1.0, 1.0 if det >= 0.0 else -1.0])
+                R_mean = U @ D @ Vt
+                rel = np.einsum('ji,njk->nik', R_mean, R_lc)
+                traces = np.trace(rel, axis1=1, axis2=2)
+                angs = np.arccos(np.clip((traces - 1.0) * 0.5, -1.0, 1.0))
+                rot_med_rad = float(np.median(angs))
+        return float(rmse), float(s), R_sim, t_sim, rot_med_rad
+
+    # Busca ótima do dt (coarse-to-fine adaptativa com consistência rotacional)
     print(f"[*] Searching for optimal time synchronization Δt (FPS = {fps:.1f}, hint = {dt_hint})...")
     best_rmse = 1e9
-    best_dt = 0
+    best_rot_med_rad = 0.0
+    best_dt = 0.0
     best_sim3 = None
 
-    if dt_hint is not None:
-        # A locked clock (manual or accepted gyro sync) passes halfwidth 0: the
-        # alignment is solved at that dt and never moves it.
-        steps = int(round(dt_search_halfwidth * 100))
-        dts = np.linspace(dt_hint - dt_search_halfwidth, dt_hint + dt_search_halfwidth, 2 * steps + 1)
+    if dt_hint is not None and float(dt_search_halfwidth) == 0.0:
+        res = _eval_dt(float(dt_hint), compute_rot=True)
+        if res is not None:
+            best_rmse, s0, R0, t0, best_rot_med_rad = res
+            best_dt = float(dt_hint)
+            best_sim3 = (s0, R0, t0)
     else:
-        dts = np.linspace(-100.0, 50.0, 1501)
+        if dt_hint is not None:
+            dt_lo = float(dt_hint) - float(dt_search_halfwidth)
+            dt_hi = float(dt_hint) + float(dt_search_halfwidth)
+            steps = max(1, int(round(float(dt_search_halfwidth) / 0.02)))
+            dts = np.linspace(dt_lo, dt_hi, 2 * steps + 1)
+        else:
+            dt_lo, dt_hi = -100.0, 50.0
+            dts = np.linspace(dt_lo, dt_hi, 1501)
 
-    for dt in dts:
-        X_trj = []
-        Y_trj = []
-        for im in cam0:
-            frame_num = get_frame_num(im["name"])
-            t_vid = frame_time(dataset_dir, im["name"], fps)
-            t_q = t0_slam + (t_vid - dt)
-            if t0_slam <= t_q <= t1_slam:
-                idx = np.searchsorted(t_slam, t_q)
-                idx = np.clip(idx, 1, len(t_slam) - 1)
-                w = (t_q - t_slam[idx - 1]) / (t_slam[idx] - t_slam[idx - 1])
-                p_L = (1.0 - w) * pos_slam[idx - 1] + w * pos_slam[idx]
-                X_trj.append(im["C"])
-                Y_trj.append(p_L + trajectory_slerp(t_q).apply(c_L_phys))
-
-        if len(X_trj) >= min_overlap:
-            s, R, t_trans, rmse = solve_umeyama_sim3(np.array(X_trj), np.array(Y_trj))
-            if rmse < best_rmse:
-                best_rmse = rmse
-                best_dt = dt
-                best_sim3 = (s, R, t_trans)
-
-    if best_sim3 is None:
-        # Fallback if window was too tight
-        print("[!] Warning: Restricted search window found insufficient alignment. Widening search...")
-        dts = np.linspace(-150.0, 50.0, 2001)
+        coarse_best_dt = None
+        coarse_best_rmse = 1e9
         for dt in dts:
-            X_trj, Y_trj = [], []
-            for im in cam0:
-                frame_num = get_frame_num(im["name"])
-                t_vid = frame_time(dataset_dir, im["name"], fps)
-                t_q = t0_slam + (t_vid - dt)
-                if t0_slam <= t_q <= t1_slam:
-                    idx = np.searchsorted(t_slam, t_q)
-                    idx = np.clip(idx, 1, len(t_slam) - 1)
-                    w = (t_q - t_slam[idx - 1]) / (t_slam[idx] - t_slam[idx - 1])
-                    p_L = (1.0 - w) * pos_slam[idx - 1] + w * pos_slam[idx]
-                    X_trj.append(im["C"])
-                    Y_trj.append(p_L + trajectory_slerp(t_q).apply(c_L_phys))
+            res = _eval_dt(dt, compute_rot=False)
+            if res is not None and res[0] < coarse_best_rmse:
+                coarse_best_rmse = res[0]
+                coarse_best_dt = float(dt)
 
-            if len(X_trj) >= min_overlap:
-                s, R, t_trans, rmse = solve_umeyama_sim3(np.array(X_trj), np.array(Y_trj))
-                if rmse < best_rmse:
+        if coarse_best_dt is None:
+            print("[!] Warning: Restricted search window found insufficient alignment. Widening search...")
+            dt_lo, dt_hi = -150.0, 50.0
+            dts = np.linspace(dt_lo, dt_hi, 2001)
+            for dt in dts:
+                res = _eval_dt(dt, compute_rot=False)
+                if res is not None and res[0] < coarse_best_rmse:
+                    coarse_best_rmse = res[0]
+                    coarse_best_dt = float(dt)
+
+        if coarse_best_dt is not None:
+            fine_lo = max(dt_lo, coarse_best_dt - 0.25)
+            fine_hi = min(dt_hi, coarse_best_dt + 0.25)
+            fine_dts = list(np.arange(fine_lo, fine_hi + 1e-9, 0.005))
+            if dt_hint is not None:
+                fine_dts.append(float(dt_hint))
+            best_score = 1e9
+            for dt in fine_dts:
+                res = _eval_dt(dt, compute_rot=True)
+                if res is None:
+                    continue
+                rmse, s_c, R_c, t_c, rot_rad = res
+                score = rmse + 0.5 * rot_rad
+                if score < best_score:
+                    best_score = score
                     best_rmse = rmse
-                    best_dt = dt
-                    best_sim3 = (s, R, t_trans)
+                    best_rot_med_rad = rot_rad
+                    best_dt = float(dt)
+                    best_sim3 = (s_c, R_c, t_c)
+
+            if best_sim3 is not None:
+                polish_lo = max(dt_lo, best_dt - 0.015)
+                polish_hi = min(dt_hi, best_dt + 0.015)
+                for dt in np.arange(polish_lo, polish_hi + 1e-9, 0.001):
+                    res = _eval_dt(dt, compute_rot=True)
+                    if res is None:
+                        continue
+                    rmse, s_c, R_c, t_c, rot_rad = res
+                    score = rmse + 0.5 * rot_rad
+                    if score < best_score:
+                        best_score = score
+                        best_rmse = rmse
+                        best_rot_med_rad = rot_rad
+                        best_dt = float(dt)
+                        best_sim3 = (s_c, R_c, t_c)
 
     if best_sim3 is None:
         raise RuntimeError("Could not align COLMAP trajectory against LiDAR SLAM.")
 
     s_init, R_init, t_init = best_sim3
-    print(f"    Optimal synchronization: Δt = {best_dt:.4f}s | Trajectory RMSE: {best_rmse*100:.2f} cm (Scale s = {s_init:.4f})")
+    print(f"    Optimal synchronization: Δt = {best_dt:.4f}s | Trajectory RMSE: {best_rmse*100:.2f} cm "
+          f"| Rot consistency: {np.degrees(best_rot_med_rad):.2f}° (Scale s = {s_init:.4f})")
 
     s_comp, R_comp, t_comp = s_init, R_init.copy(), t_init.copy()
     rmse_icp = best_rmse
@@ -937,7 +1042,9 @@ def align_colmap_to_lidar(dataset_dir, fps=2.0, dt_hint=None, *,
             dataset_dir, trajectory_path=slam_trj, cloud_path=slam_pcd,
             include_cloud=use_icp),
         "frame_time_source": json.loads((dataset_dir / "images" / "frames.json").read_text(encoding="utf-8")).get("time_source", "video_pts") if (dataset_dir / "images" / "frames.json").is_file() else "legacy_frame_rate",
+        "lever_aware": True,
         "initial_camera_lever_body_m": c_L_phys.tolist(),
+        "rotation_consistency_med_deg": float(np.degrees(best_rot_med_rad)),
         "trajectory_rmse_m": float(best_rmse),
         "trajectory_rmse_cm": effective_rmse_cm,
         "raw_trajectory_rmse_cm": trj_rmse_cm,
@@ -1383,11 +1490,47 @@ def recalibrate_from_sfm(dataset_dir, fps=2.0, alignment=None, write_outputs=Tru
     slerp = Slerp(t_slam, rot_slam)
     images = load_colmap_images(sparse_dir / "images.bin")
 
-    # an INSV-timelapse alignment carries the lever arm in its Sim(3) (raven_app/timelapse_calibration.py)
+    # A lever-aware Sim(3) already carries the physical camera lever arm in its translation.
+    # Forcing a bare-body window-local Sim(3) per lens absorbs R_body @ arm into t_loc and
+    # collapses the reconstructed lever arms and stereo baseline to ~0 on near-straight walks.
+    raw_rmse_cm = float(al.get('raw_trajectory_rmse_cm', rmse_cm))
+    use_global_sim3 = bool(
+        al.get('lever_aware')
+        or (al.get('frame_time_source') == 'insv_timelapse' and 'initial_camera_lever_body_m' in al)
+        or ('initial_camera_lever_body_m' in al and raw_rmse_cm <= 15.0)
+    )
     lever_aware = al.get('frame_time_source') == 'insv_timelapse' and 'initial_camera_lever_body_m' in al
 
     def get_fn(name):
-        return int("".join(filter(str.isdigit, Path(name).stem)))
+        digits = "".join(filter(str.isdigit, Path(name).stem))
+        return int(digits) if digits else 0
+
+    joint_local_sim3 = None
+    if not use_global_sim3:
+        accepted = set(al['accepted_image_names']) if 'accepted_image_names' in al else None
+        joint_imgs = [im for im in images if im["name"].replace('\\', '/').startswith(('cam0/', 'cam1/'))
+                      and (accepted is None or im["name"] in accepted)]
+        joint_imgs.sort(key=lambda x: (get_fn(x["name"]), x["name"]))
+        window_size = min(len(joint_imgs), 70)
+        joint_sub = joint_imgs[:window_size] if window_size >= 20 else joint_imgs
+        arms_map, default_arm = _resolve_alignment_lever_arms(dataset_dir, rot_slam[0], reference_profile=reference_profile)
+        X_win, Y_win = [], []
+        for im in joint_sub:
+            t_vid = frame_time(dataset_dir, im["name"], fps)
+            t_q = t_slam[0] + (t_vid - dt_sync)
+            if t_slam[0] <= t_q <= t_slam[-1]:
+                R_L = slerp(t_q).as_matrix()
+                idx = np.clip(np.searchsorted(t_slam, t_q), 1, len(t_slam) - 1)
+                w = (t_q - t_slam[idx - 1]) / (t_slam[idx] - t_slam[idx - 1])
+                p_L = (1.0 - w) * pos_slam[idx - 1] + w * pos_slam[idx]
+                prefix = im["name"].replace('\\', '/').split('/', 1)[0]
+                arm = arms_map.get(prefix, default_arm)
+                X_win.append(im["C"])
+                Y_win.append(p_L + R_L @ arm)
+        if len(X_win) >= 8:
+            s_j, R_j, t_j, _ = solve_umeyama_sim3(np.array(X_win), np.array(Y_win))
+            if np.isfinite(s_j):
+                joint_local_sim3 = (s_j, R_j, t_j)
 
     def solve_lens(cam_prefix):
         cam_imgs = [im for im in images if im["name"].startswith(cam_prefix)]
@@ -1396,35 +1539,16 @@ def recalibrate_from_sfm(dataset_dir, fps=2.0, alignment=None, write_outputs=Tru
             cam_imgs = [im for im in cam_imgs if im['name'] in accepted]
         cam_imgs.sort(key=lambda x: get_fn(x["name"]))
 
-        if lever_aware:
-            # The timelapse alignment already solved camera centre = body + R_body @ lever arm. A local
-            # Sim(3) of camera centres onto bare body positions would absorb that arm: over a short,
-            # nearly straight window R_body barely changes, so R_body @ arm is a constant offset and the
-            # arm collapses to ~0 (CASA 374 Home3: 2.6 cm instead of 17 cm). Use the global fit and
-            # every accepted pose.
+        if use_global_sim3:
             sub_imgs = cam_imgs
             s_loc, R_loc, t_loc = s_sim, R_sim, t_sim
-        else:
-            # Initial low-drift window (first 25-40 matched frames) isolates physical mounting
-            # extrinsics from long-term unlooped odometry drift over hundreds of meters
+        elif joint_local_sim3 is not None:
             window_size = min(len(cam_imgs), 35)
             sub_imgs = cam_imgs[:window_size] if window_size >= 10 else cam_imgs
-
-            # Compute window-local Sim(3) alignment to lock local origin without accumulated drift
-            X_win, Y_win = [], []
-            for im in sub_imgs:
-                t_vid = frame_time(dataset_dir, im["name"], fps)
-                t_q = t_slam[0] + (t_vid - dt_sync)
-                if t_slam[0] <= t_q <= t_slam[-1]:
-                    idx = np.clip(np.searchsorted(t_slam, t_q), 1, len(t_slam) - 1)
-                    w = (t_q - t_slam[idx - 1]) / (t_slam[idx] - t_slam[idx - 1])
-                    p_L = (1.0 - w) * pos_slam[idx - 1] + w * pos_slam[idx]
-                    X_win.append(im["C"])
-                    Y_win.append(p_L)
-            if len(X_win) >= 8:
-                s_loc, R_loc, t_loc, rmse_loc = solve_umeyama_sim3(np.array(X_win), np.array(Y_win))
-            else:
-                s_loc, R_loc, t_loc = s_sim, R_sim, t_sim
+            s_loc, R_loc, t_loc = joint_local_sim3
+        else:
+            sub_imgs = cam_imgs
+            s_loc, R_loc, t_loc = s_sim, R_sim, t_sim
 
         R_list, t_list = [], []
         for im in sub_imgs:
@@ -1445,6 +1569,17 @@ def recalibrate_from_sfm(dataset_dir, fps=2.0, alignment=None, write_outputs=Tru
                 t_LC = R_L.T @ (C_lidar - p_L)
                 R_list.append(R_LC)
                 t_list.append(t_LC)
+        if len(R_list) >= 3:
+            mean_init = Rot.from_matrix(R_list).mean().as_matrix()
+            angs = np.array([
+                float(np.degrees(Rot.from_matrix(mean_init.T @ R_cand).magnitude()))
+                for R_cand in R_list
+            ])
+            thresh = max(3.0 * float(np.median(angs)), 2.0)
+            inliers = [i for i, ang in enumerate(angs) if ang <= thresh]
+            if len(inliers) >= 3:
+                R_list = [R_list[i] for i in inliers]
+                t_list = [t_list[i] for i in inliers]
         mean_rot = Rot.from_matrix(R_list).mean()
         median_t = np.median(t_list, axis=0)
         return mean_rot, median_t
@@ -1868,8 +2003,9 @@ def colorize_via_spirula_sfm(dataset_dir, fps=2.0, use_vulkan=True, masks_dir=No
 
             r_px = np.hypot(u - cx, v - cy)
             radius = (1620.0 * min(camera['width'], camera['height']) / 3840.0
-                      if camera['model_id'] in (5, 10) else
-                      np.hypot(camera['width'], camera['height']) / 2)
+                      if (camera['model_id'] in (5, 10)
+                          and not (masks_dir is not None and camera['width'] != camera['height']))
+                      else np.hypot(camera['width'], camera['height']) / 2)
             mask_circle = ((r_px < radius) & (u >= 0.0) & (u < camera['width'] - 1)
                            & (v >= 0.0) & (v < camera['height'] - 1))
         if not np.any(mask_circle):
@@ -2328,7 +2464,8 @@ def colorize_via_direct_rigid(dataset_dir, calib_json_path=None, fps=2.0, dt_ove
             u, v, _ = project_equirectangular(P_v, width, height)
             r_px = np.ones_like(u)
         else:
-            camera_radius = (0.5 * np.hypot(width, height) if params[11] < -997.0
+            camera_radius = (0.5 * np.hypot(width, height)
+                             if (params[11] < -997.0 or (masks_dir is not None and width != height))
                              else 1620.0 * min(width, height) / 3840.0)
             idx_valid = np.flatnonzero(P_cam[:, 2] > 0.15)
             if not len(idx_valid):

@@ -174,7 +174,7 @@ def add_coverage_options(p, *, include_scope: bool = False):
 
 def bag_options(p):
     p.add_argument('--bag',type=Path,nargs='+',required=True,help='One merged bag, or non-overlapping split bags')
-    p.add_argument('--scanner', '--preset', choices=['auto', 'raven', 'eagle'], default='auto', help='Scanner preset (auto, raven, eagle)')
+    p.add_argument('--scanner', '--preset', choices=['auto', 'raven', 'raven_max', 'eagle'], default='auto', help='Scanner preset (auto, raven, raven_max, eagle)')
     p.add_argument('--lidar-topic', default=None, help='LiDAR topic (default: auto-detected)')
     p.add_argument('--imu-topic', default=None, help='IMU topic (default: auto-detected)')
     p.add_argument('--image-topic', default=None, help='Camera topic (default: auto-detected)')
@@ -208,8 +208,11 @@ def parse(argv=None):
     video_preview.add_argument('--fps', type=positive, default=2.)
     video_preview.add_argument('--index', type=int, required=True,
                                help='Zero-based timeline slot to extract')
-    gps=sub.add_parser('extract-gps', help='Extract native INSV GPS and assess whether it supplies a trajectory')
-    gps.add_argument('--insv', type=Path, nargs='+', required=True)
+    gps=sub.add_parser('extract-gps', help='Extract GPS (INSV, scanner GPS .bag or RTK .bin/.nmea/.txt NMEA) and assess whether it supplies a trajectory')
+    gps.add_argument('--insv', type=Path, nargs='+', required=True,
+                     help='INSV videos, or scanner GPS_*.bag / RTK_*.bin / .nmea / .txt files')
+    gps.add_argument('--lidar-bag', type=Path, default=None,
+                     help='LiDAR bag whose clock scanner GPS times are placed on (default: LIDAR_*.bag beside the file)')
     gps.add_argument('--output', type=Path, required=True)
     gps.add_argument('--formats', nargs='+', choices=('geojson', 'gpx', 'csv'), default=None,
                      help='GPS output formats; report JSON is always written (default: CSV and GPX)')
@@ -312,7 +315,7 @@ def parse(argv=None):
     prof_new=prof_sub.add_parser('new',help='New rig from a camera model and a measured mount (then run calibrate --coarse)')
     prof_new.add_argument('--name',required=True)
     prof_new.add_argument('--camera',required=True,help='Camera catalogue id (see: profile cameras)')
-    prof_new.add_argument('--scanner',choices=('raven','eagle','generic'),default='generic')
+    prof_new.add_argument('--scanner',choices=('raven','raven_max','eagle','generic'),default='generic')
     prof_new.add_argument('--scanner-model',default='')
     prof_new.add_argument('--offset-cm',type=finite,nargs=3,default=(0.0,0.0,0.0),metavar=('X','Y','Z'),
                           help='Camera centre in the LiDAR frame (x forward, y left, z up), centimetres')
@@ -349,7 +352,7 @@ def parse(argv=None):
     wf.add_argument('--output',type=optional_path,default=None,help='Output directory for deliverables (optional when --project is given)')
     wf.add_argument('--project',dest='project_file',type=optional_path,default=None,help='Single-file .lc360 project archive to load and update')
     wf.add_argument('--deliverables-dir',dest='deliverables_dir',type=optional_path,default=None,help='External folder for final deliverables when using --project (default: <project_stem>_deliverables)')
-    wf.add_argument('--scanner', '--preset', choices=['auto', 'raven', 'eagle'], default='auto', help='Scanner preset (auto, raven, eagle)')
+    wf.add_argument('--scanner', '--preset', choices=['auto', 'raven', 'raven_max', 'eagle'], default='auto', help='Scanner preset (auto, raven, raven_max, eagle)')
     wf.add_argument('--lidar-topic', default=None, help='LiDAR topic (default: auto-detected)')
     wf.add_argument('--imu-topic', default=None, help='IMU topic (default: auto-detected)')
     wf.add_argument('--lio',action='store_true',default=True,help='LiDAR + IMU SLAM')
@@ -402,6 +405,8 @@ def parse(argv=None):
     wf.add_argument('--seed-percent', type=validate_seed_percent, default=100.0,
                     help='Percentage of LiDAR points exported as the 3DGS seed (default: 100)')
     wf.add_argument('--process-gps', action='store_true', help='Extract GPS metadata automatically; does not infer cloud placement')
+    wf.add_argument('--gps-file', type=Path, default=None,
+                    help='Scanner GPS_*.bag or RTK_*.bin/.nmea/.txt (default: found beside the LiDAR bag); implies --process-gps')
     wf.add_argument('--gps-formats', nargs='+', choices=('geojson', 'gpx', 'csv'),
                     default=('geojson', 'gpx', 'csv'), help='Selected GPS deliverables')
     wf.add_argument('--geo-formats', nargs='+', choices=('laz', 'las', 'ply', 'pcd', 'geojson'),
@@ -679,7 +684,7 @@ def export_options(a):
     if preset == 'eagle':
         if not opts.get('lidar_topic'): opts['lidar_topic'] = '/livox/lidar'
         if not opts.get('imu_topic'): opts['imu_topic'] = '/livox/imu'
-    elif preset == 'raven':
+    elif preset in ('raven', 'raven_max'):
         if not opts.get('lidar_topic'): opts['lidar_topic'] = '/vanjee_722z'
         if not opts.get('imu_topic'): opts['imu_topic'] = '/vanjee_imu_packets'
     return opts
@@ -762,8 +767,17 @@ def run(a):
         from raven_app.insv_gps import export_gps
         if len({p.stem.casefold() for p in a.insv}) != len(a.insv):
             raise ValueError('INSV filenames must be unique within a batch')
-        reports = [export_gps(path, a.output / path.stem, formats=a.formats) for path in a.insv]
-        print(json.dumps(reports, indent=2, ensure_ascii=False))
+        from raven_app.scanner_gps import NMEA_SUFFIXES, export_scanner_gps, read_scanner_gps
+        from raven_app.bag_io import find_adjacent_lidar_bag
+        reports = []
+        for path in a.insv:
+            if path.suffix.lower() == '.bag' or path.suffix.lower() in NMEA_SUFFIXES:
+                lidar = a.lidar_bag or find_adjacent_lidar_bag(path)
+                scanner = read_scanner_gps(path, lidar)
+                reports.append(export_scanner_gps(scanner, a.output / path.stem, a.formats or ('csv', 'gpx')))
+            else:
+                reports.append(export_gps(path, a.output / path.stem, formats=a.formats))
+        print(json.dumps(reports, indent=2, ensure_ascii=False, default=str))
         return 0 if all(r['valid_records'] for r in reports) else 2
     if a.command=='mask-persons':
         from raven_app.person_masks import generate_person_masks, resolve_mask_config
@@ -918,6 +932,9 @@ def run(a):
         return 2 if report.get('status') == 'location_only' else 0
     if a.command=='inspect-bag':
         from raven_app.bag_io import inspect_bags
+        missing = [str(p) for p in a.bag if not Path(p).is_file()]
+        if missing:
+            raise FileNotFoundError(f"Bag file not found: {', '.join(missing)}")
         print(json.dumps(inspect_bags(a.bag),indent=2));return 0
     if a.command=='export-bag':
         from raven_app.bag_io import export_bags
@@ -935,6 +952,13 @@ def run(a):
 
         raw_bags = a.bag if isinstance(a.bag, list) else [a.bag]
         image_bag = getattr(a, 'image_bag_path', None) or (find_adjacent_image_bag(raw_bags[0]) if not a.lio else None)
+        if not a.lio:
+            from raven_app.bag_io import vio_unavailable_reason
+            vio_reason = vio_unavailable_reason(raw_bags, image_bag)
+            if vio_reason:
+                print(f'[!] VIO unavailable: {vio_reason}. Falling back to LIO (LiDAR + IMU).')
+                a.lio = True
+                image_bag = None
         if not a.lio and image_bag and Path(image_bag).is_file() and image_bag not in raw_bags:
             bags = list(raw_bags) + [image_bag]
         else:
@@ -1166,7 +1190,7 @@ def run(a):
         if preset == 'eagle':
             if not lidar_t: lidar_t = '/livox/lidar'
             if not imu_t: imu_t = '/livox/imu'
-        elif preset == 'raven':
+        elif preset in ('raven', 'raven_max'):
             if not lidar_t: lidar_t = '/vanjee_722z'
             if not imu_t: imu_t = '/vanjee_imu_packets'
         elif (not lidar_t or not imu_t) and a.bag is not None and Path(a.bag).is_file():
@@ -1204,6 +1228,7 @@ def run(a):
             colmap_export_dir=a.colmap_export_dir,
             seed_percent=a.seed_percent,
             process_gps=a.process_gps,
+            gps_file=getattr(a, 'gps_file', None),
             gps_formats=a.gps_formats,
             geo_formats=a.geo_formats,
             mask_persons=a.mask_persons,
@@ -1396,7 +1421,7 @@ def run(a):
             'contact': a.contact,
             'diagnostics': gather_diagnostics()
         }
-        res: Dict[str, Any] = {'status': 'processed'}
+        res: dict[str, object] = {'status': 'processed'}
         if a.browser:
             opened = open_github_issue_in_browser(report)
             res['browser_opened'] = opened
@@ -1593,8 +1618,9 @@ def main(argv=None):
         print('Cancelled.', file=sys.stderr)
         return 130
     except Exception as e:
-        import traceback
-        traceback.print_exc()
+        if os.environ.get('LC360_DEBUG', '').strip().lower() in ('1', 'true', 'yes'):
+            import traceback
+            traceback.print_exc()
         # Some errors (MemoryError, bare AssertionError) carry no message: name the type.
         print(f'RavenCalibrator: {str(e) or type(e).__name__}', file=sys.stderr)
         return 2

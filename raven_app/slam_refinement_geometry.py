@@ -313,8 +313,20 @@ def relative_pose(source: Node, target: Node) -> tuple[Rotation, np.ndarray]:
     translation = target.rotation.inv().apply(source.position - target.position)
     return rotation, translation
 
-def estimate_normals(points: np.ndarray, k: int = 20):
-    tree = cKDTree(points)
+def _validate_normal_distribution(normals: np.ndarray) -> dict:
+    good = normals[np.isfinite(normals).all(axis=1)]
+    if len(good) < 200:
+        raise ValueError("Too few locally planar target points for ICP normals")
+    information = (good.T @ good) / len(good)
+    eig = np.linalg.eigvalsh(information)
+    if eig[0] < 0.025 or eig[-1] / max(eig[0], 1e-12) > 35:
+        raise ValueError(f"Degenerate planar-only normal distribution (eigenvalues={eig.tolist()})")
+    return {"count": int(len(good)), "normal_information_eigenvalues": eig.tolist()}
+
+def estimate_point_normals(points: np.ndarray, k: int = 20, *, tree: cKDTree | None = None) -> np.ndarray:
+    """Compute per-point PCA normals (NaN for non-planar points) using k nearest neighbors."""
+    if tree is None:
+        tree = cKDTree(points)
     distances, neighbors = tree.query(points, k=min(k, len(points)), workers=-1)
     del distances
     neighborhoods = points[neighbors]
@@ -325,14 +337,13 @@ def estimate_normals(points: np.ndarray, k: int = 20):
     planar = (values[:, 0] / denom) < 0.18
     normals = vectors[:, :, 0]
     normals[~planar] = np.nan
-    good = normals[np.isfinite(normals).all(axis=1)]
-    if len(good) < 200:
-        raise ValueError("Too few locally planar target points for ICP normals")
-    information = (good.T @ good) / len(good)
-    eig = np.linalg.eigvalsh(information)
-    if eig[0] < 0.025 or eig[-1] / max(eig[0], 1e-12) > 35:
-        raise ValueError(f"Degenerate planar-only normal distribution (eigenvalues={eig.tolist()})")
-    return tree, normals, {"count": int(len(good)), "normal_information_eigenvalues": eig.tolist()}
+    return normals
+
+def estimate_normals(points: np.ndarray, k: int = 20, *, tree: cKDTree | None = None):
+    if tree is None:
+        tree = cKDTree(points)
+    normals = estimate_point_normals(points, k=k, tree=tree)
+    return tree, normals, _validate_normal_distribution(normals)
 
 def _correspondences(source, target, tree, normals, rotation, translation, threshold):
     moved = rotation.apply(source) + translation
@@ -346,7 +357,9 @@ def _conditioned_update(points, targets, normals, residuals):
     scale = max(float(np.median(np.linalg.norm(points, axis=1))), 1.0)
     scaled = design.copy()
     scaled[:, :3] /= scale
-    singular = np.linalg.svd(scaled, compute_uv=False)
+    gram = scaled.T @ scaled
+    eigvals = np.linalg.eigvalsh(gram)
+    singular = np.sqrt(np.maximum(eigvals[::-1], 0.0))
     if len(singular) < 6 or singular[-1] <= 0 or singular[0] / singular[-1] > 1e4:
         raise ValueError(f"Poorly-conditioned point-to-plane constraint (condition={singular[0] / max(singular[-1], 1e-15):.3g})")
     # Huber influence limits transient/dynamic points without trimming the output cloud.
@@ -355,13 +368,22 @@ def _conditioned_update(points, targets, normals, residuals):
     weights = np.ones_like(residuals)
     large = np.abs(residuals) > cutoff
     weights[large] = cutoff / np.abs(residuals[large])
-    root = np.sqrt(weights)
-    solution, *_ = np.linalg.lstsq(scaled * root[:, None], -residuals * root, rcond=None)
+    w_scaled = scaled * weights[:, None]
+    lhs = w_scaled.T @ scaled
+    rhs = -(w_scaled.T @ residuals)
+    try:
+        solution = np.linalg.solve(lhs, rhs)
+    except np.linalg.LinAlgError:
+        solution, *_ = np.linalg.lstsq(lhs, rhs, rcond=None)
     return solution[:3] / scale, solution[3:]
 
 def icp_point_to_plane(source: np.ndarray, target: np.ndarray,
-                       initial_rotation: Rotation, initial_translation: np.ndarray):
-    tree, normals, normal_report = estimate_normals(target)
+                       initial_rotation: Rotation, initial_translation: np.ndarray,
+                       *, precomputed=None):
+    if precomputed is not None:
+        tree, normals, normal_report = precomputed
+    else:
+        tree, normals, normal_report = estimate_normals(target)
     rotation, translation = initial_rotation, initial_translation.copy()
     iterations = []
     for gate in (1.5, 0.7, 0.3):
@@ -397,8 +419,10 @@ def icp_point_to_plane(source: np.ndarray, target: np.ndarray,
     return rotation, translation, {"fitness": fitness, "rms_m": rms, "plane_rms_m": plane_rms,
                                   "iterations": iterations, **normal_report}
 
-def directed_metrics(source: np.ndarray, target: np.ndarray, threshold: float):
-    distances, _ = cKDTree(target).query(source, k=1, workers=-1)
+def directed_metrics(source: np.ndarray, target: np.ndarray, threshold: float, *, tree: cKDTree | None = None):
+    if tree is None:
+        tree = cKDTree(target)
+    distances, _ = tree.query(source, k=1, workers=-1)
     inliers = distances <= threshold
     return {"count": int(len(source)), "overlap": float(inliers.mean()),
             "rms_inlier_m": float(np.sqrt(np.mean(distances[inliers] ** 2))) if inliers.any() else None,
@@ -415,7 +439,8 @@ def heldout_metrics(source: np.ndarray, target: np.ndarray,
                 None if forward["rms_inlier_m"] is None or reverse["rms_inlier_m"] is None else
                 0.5 * (forward["rms_inlier_m"] + reverse["rms_inlier_m"]))}
 
-def propose_loop(source_node: Node, target_node: Node, seed: int, max_m: float = 8., max_deg: float = 20.):
+def propose_loop(source_node: Node, target_node: Node, seed: int, max_m: float = 8., max_deg: float = 20.,
+                 *, target_normals_full: np.ndarray | None = None):
     initial_rotation, initial_translation = relative_pose(source_node, target_node)
     source, target = source_node.points, target_node.points
     rng = np.random.default_rng(seed)
@@ -428,11 +453,18 @@ def propose_loop(source_node: Node, target_node: Node, seed: int, max_m: float =
         raise ValueError("Too few independent held-out points")
 
     base = heldout_metrics(source_test, target_test, initial_rotation, initial_translation)
+    target_fit_tree = cKDTree(target_fit)
     before_fit = directed_metrics(initial_rotation.apply(source_fit) + initial_translation,
-                                  target_fit, 0.3)
+                                  target_fit, 0.3, tree=target_fit_tree)
+    if target_normals_full is not None:
+        normals_fit = target_normals_full[tgt_order[:tgt_cut]]
+        normal_report = _validate_normal_distribution(normals_fit)
+        precomputed = (target_fit_tree, normals_fit, normal_report)
+    else:
+        precomputed = estimate_normals(target_fit, tree=target_fit_tree)
     rotation, translation, icp = icp_point_to_plane(
-        source_fit, target_fit, initial_rotation, initial_translation)
-    fit = directed_metrics(rotation.apply(source_fit) + translation, target_fit, 0.3)
+        source_fit, target_fit, initial_rotation, initial_translation, precomputed=precomputed)
+    fit = directed_metrics(rotation.apply(source_fit) + translation, target_fit, 0.3, tree=target_fit_tree)
     if fit["overlap"] < 0.45:
         raise ValueError(f"Training fitness {fit['overlap']:.3f} is below 0.45")
     if fit["rms_inlier_m"] is None or fit["rms_inlier_m"] >= 0.25:

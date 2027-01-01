@@ -463,13 +463,27 @@ def inverse_range(points, R, C, size=256):
     """1 / distance of the surface along each ray of the ideal fisheye (size, size), from a point cloud."""
     from scipy.ndimage import distance_transform_edt
     from raven_app.openmvs_dense import MAX_THETA, equidistant_project
-    d = points - C
-    px, theta = equidistant_project(d[:, 0:1] * R[:, 0] + d[:, 1:2] * R[:, 1] + d[:, 2:3] * R[:, 2], size)
-    rng = np.sqrt((d * d).sum(axis=1))
+    if not len(points):
+        return np.zeros((size, size), np.float32)
+    C32 = np.asarray(C, np.float32)
+    d = np.asarray(points, np.float32) - C32
+    rng2 = (d * d).sum(axis=1)
+    in_range = (rng2 > (MIN_RANGE * MIN_RANGE)) & (rng2 < (MAX_RANGE * MAX_RANGE))
+    if not in_range.any():
+        return np.zeros((size, size), np.float32)
+    d = d[in_range]
+    rng = np.sqrt(rng2[in_range])
+    R32 = np.asarray(R, np.float32)
+    # Element-wise 3x3 rotation R @ d (matches d @ R.T, thread-safe without OpenBLAS)
+    X = np.empty_like(d)
+    X[:, 0] = d[:, 0] * R32[0, 0] + d[:, 1] * R32[0, 1] + d[:, 2] * R32[0, 2]
+    X[:, 1] = d[:, 0] * R32[1, 0] + d[:, 1] * R32[1, 1] + d[:, 2] * R32[1, 2]
+    X[:, 2] = d[:, 0] * R32[2, 0] + d[:, 1] * R32[2, 1] + d[:, 2] * R32[2, 2]
+    px, theta = equidistant_project(X, size)
     q = np.rint(px).astype(np.int64)
-    ok = (theta < MAX_THETA + 0.1) & (rng > MIN_RANGE) & (rng < MAX_RANGE) & (q >= 0).all(axis=1) & (q < size).all(axis=1)
+    ok = (theta < MAX_THETA + 0.1) & (q[:, 0] >= 0) & (q[:, 0] < size) & (q[:, 1] >= 0) & (q[:, 1] < size)
     inv = np.zeros(size * size, np.float32)
-    np.maximum.at(inv, q[ok, 1] * size + q[ok, 0], (1 / rng[ok]).astype(np.float32))
+    np.maximum.at(inv, q[ok, 1] * size + q[ok, 0], (1.0 / rng[ok]).astype(np.float32))
     inv = inv.reshape(size, size)
     if not (inv > 0).any():
         return inv

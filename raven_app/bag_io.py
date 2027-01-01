@@ -5,6 +5,7 @@ IMU=1: six float64 (gyro XYZ, acceleration XYZ); cloud=2: count * five
 float32 (XYZ, intensity, relative milliseconds); image=3: count encoded bytes.
 All values are little endian. Input starts at the beginning for IMU initialization.
 """
+import logging
 import re
 from pathlib import Path
 import struct
@@ -413,10 +414,171 @@ def discover_bag_image_topics(bag_path: Union[str, Path]) -> List[Dict[str, Any]
                         'topic': c.topic,
                         'msgtype': c.msgtype,
                         'msgcount': getattr(c, 'msgcount', 0),
+                        'side': camera_side_from_topic(c.topic),
                     })
     except Exception:
         pass
+    # Deterministic camera numbering whatever the connection order in the bag:
+    # front, left, right, then any other topic in bag order (the sort is stable).
+    results.sort(key=lambda item: CAMERA_SIDE_ORDER.get(item['side'], len(CAMERA_SIDE_ORDER)))
     return results
+
+
+def is_raven_max_capture(bag_path: Union[str, Path]) -> bool:
+    """True when the calib.json beside a LiDAR bag is a Raven Max's (JMK6, or left + right cameras only)."""
+    import json
+    parent = Path(bag_path).parent
+    for path in (parent / 'calibration' / 'calib.json', parent / 'calib.json'):
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+            sides = set(data.get('camera_info') or {})
+            return (data.get('device') or {}).get('model') == 'JMK6' or (
+                {'left', 'right'} <= sides and 'front' not in sides)
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+    return False
+
+
+CAMERA_SIDE_ORDER = {'front': 0, 'left': 1, 'right': 2}
+FRAME_RANGE_TOLERANCE_S = 0.5
+
+
+def camera_side_from_topic(topic: Optional[str]) -> Optional[str]:
+    """'front', 'left' or 'right' from a topic such as /camera_left/image_raw (None if unknown)."""
+    tokens = [t for t in re.split(r'[^a-z0-9]+', str(topic or '').lower()) if t]
+    for side in CAMERA_SIDE_ORDER:
+        if side in tokens:
+            return side
+    return None
+
+
+_CLOCK_SAMPLE_TYPES = ('Imu', 'PointCloud2', 'CustomMsg', 'Image')
+# Record time minus header stamp up to this much is latency, not a different clock.
+CLOCK_LATENCY_S = 1.0
+
+
+def bag_clock_offset(bag_path: Union[str, Path], topic: Optional[str] = None,
+                     samples: int = 300) -> Optional[Dict[str, Any]]:
+    """Offset between a bag's record clock and its header clock: min(record_time - header stamp).
+
+    The envelope minimum is the transport latency plus the clock difference, stable to a
+    millisecond or so.  Only a sample of the messages is decoded (the start and the middle of
+    the bag; fewer for the big image/cloud messages).  Without ``topic`` the first IMU topic
+    is used, else a point-cloud topic, else an image topic.  Returns None when unreadable.
+    """
+    p = Path(bag_path)
+    if not p.is_file():
+        return None
+    from rosbags.highlevel import AnyReader
+    try:
+        with AnyReader([p]) as reader:
+            conns = list(reader.connections)
+            chosen = None
+            if topic:
+                chosen = next((c for c in conns if c.topic == topic), None)
+            for kind in ('Imu', 'PointCloud2', 'CustomMsg', 'Image'):
+                if chosen is not None:
+                    break
+                chosen = next((c for c in conns if kind in c.msgtype), None)
+            if chosen is None or not reader.message_count:
+                return None
+            heavy = not chosen.msgtype.endswith('Imu')
+            limit = max(10, samples // 5) if heavy else int(samples)
+            start, end = reader.start_time, reader.end_time
+            offsets = []
+            for begin in (start, start + (end - start) // 2):
+                taken = 0
+                for c, ts, raw in reader.messages(connections=[chosen], start=begin):
+                    t = stamp(reader.deserialize(raw, c.msgtype))
+                    if np.isfinite(t):
+                        offsets.append(ts * 1e-9 - t)
+                    taken += 1
+                    if taken >= limit // 2:
+                        break
+            if not offsets:
+                return None
+            return {'offset_s': float(min(offsets)), 'topic': chosen.topic, 'samples': len(offsets),
+                    'start_record_s': start * 1e-9, 'end_record_s': end * 1e-9}
+    except Exception:
+        return None
+
+
+_clock_cache: Dict[Any, Dict[str, Any]] = {}
+
+
+def bag_clock_conversion(lidar_bag: Union[str, Path], image_bag: Union[str, Path]) -> Dict[str, Any]:
+    """How to bring ``image_bag`` header times onto ``lidar_bag``'s header clock.
+
+    The scanner stamps LiDAR/IMU with its own, possibly unsynchronised, clock while the image
+    bag may carry the host clock.  With ``off_x = record - header`` of each bag, an image header
+    time becomes ``t + off_img - off_lidar`` on the LiDAR clock; ``off_img`` counts as 0 when it
+    is below ``CLOCK_LATENCY_S`` (latency, not a clock).  When the result moves times by less than
+    ``CLOCK_LATENCY_S`` the clocks agree and ``shift_s`` is 0 (nothing is converted).
+    ``lidar_start_s``/``lidar_end_s`` are the LiDAR bag's span on its header clock.
+    Keys: differs, shift_s, lidar_offset_s, image_offset_s, lidar_start_s, lidar_end_s, message.
+    """
+    key = []
+    for path in (lidar_bag, image_bag):
+        try:
+            stat = Path(path).stat()
+            key.append((str(Path(path).resolve()), stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            key.append((str(path), 0, 0))
+    key = tuple(key)
+    if key in _clock_cache:
+        return dict(_clock_cache[key])
+    result = {'differs': False, 'shift_s': 0.0, 'lidar_offset_s': None, 'image_offset_s': None,
+              'lidar_start_s': None, 'lidar_end_s': None, 'message': ''}
+    lidar = bag_clock_offset(lidar_bag)
+    image = bag_clock_offset(image_bag)
+    if lidar is not None:
+        result['lidar_offset_s'] = lidar['offset_s']
+        result['lidar_start_s'] = lidar['start_record_s'] - lidar['offset_s']
+        result['lidar_end_s'] = lidar['end_record_s'] - lidar['offset_s']
+    if image is not None:
+        result['image_offset_s'] = image['offset_s']
+    if lidar is not None and image is not None:
+        image_offset = 0.0 if abs(image['offset_s']) < CLOCK_LATENCY_S else image['offset_s']
+        shift = image_offset - lidar['offset_s']
+        if abs(shift) >= CLOCK_LATENCY_S:
+            result.update(differs=True, shift_s=float(shift), message=(
+                f"[*] Camera clock: header minus record time is {-lidar['offset_s']:.3f} s in the LiDAR bag and "
+                f"{-image['offset_s']:.3f} s in the image bag; image times shifted by {shift:+.3f} s "
+                f"onto the LiDAR clock"))
+    _clock_cache[key] = dict(result)
+    return result
+
+
+def vio_unavailable_reason(lidar_bag, image_bag, image_topic='/camera_front/image_raw') -> Optional[str]:
+    """Why FAST-LIVO2's visual path cannot be fed from this image bag (None when it can).
+
+    It needs a front camera topic and image headers on the LiDAR clock.  ``lidar_bag`` may be
+    a list; without an image bag the camera must be in the LiDAR bag(s) themselves.
+    """
+    lidar_bags = [Path(p) for p in (lidar_bag if isinstance(lidar_bag, (list, tuple)) else [lidar_bag])]
+    separate = bool(image_bag) and Path(image_bag).is_file() and Path(image_bag) not in lidar_bags
+    sources = [Path(image_bag)] if separate else lidar_bags
+    try:
+        topics = [t['topic'] for src in sources for t in discover_bag_image_topics(src)]
+    except Exception as exc:  # unreadable bag: the SLAM reports it; do not guess here
+        logging.getLogger(__name__).debug('VIO availability check skipped: %s', exc)
+        return None
+    if not topics:
+        return None  # no camera at all (or unreadable): not a camera-fusion problem to decide here
+    if image_topic not in topics:
+        return (f"there is no front camera topic {image_topic} in "
+                f"{'the image bag' if separate else 'the bag'} (cameras: {', '.join(topics) or 'none'})")
+    if not separate:
+        return None
+    try:
+        clocks = bag_clock_conversion(lidar_bags[0], image_bag)
+    except Exception as exc:
+        logging.getLogger(__name__).debug('VIO clock check skipped: %s', exc)
+        return None
+    if clocks['differs']:
+        return (f"image and LiDAR header clocks differ by {clocks['shift_s']:+.1f} s, so camera frames "
+                f"cannot be fused in the SLAM")
+    return None
 
 
 def first_image_size(bag_path: Union[str, Path], topic: Optional[str] = None) -> Optional[Tuple[int, int]]:
@@ -565,6 +727,10 @@ def extract_bag_auxiliary_frames(
 
     Returns:
         (extracted_paths, timestamp_dict) mapping e.g. 'cam2/frame_000001.jpg' to relative seconds.
+
+    Relative times count from the LiDAR bag's first header stamp (``config.lidar_bag_path``); image
+    stamps on another clock are first shifted onto the LiDAR clock (bag_clock_conversion), and
+    frames outside the LiDAR bag's time range are skipped.
     """
     import json
     import cv2
@@ -584,6 +750,32 @@ def extract_bag_auxiliary_frames(
         fps = 2.0
     rotation_deg = int(getattr(config, 'image_rotation_deg', 0) or 0) % 360
 
+    # Identify target topic (front, left, right, then bag order: see discover_bag_image_topics)
+    topics_info = discover_bag_image_topics(source_p)
+    target_topic = None
+    if getattr(config, 'source_stream_index', None) is not None and 0 <= config.source_stream_index < len(topics_info):
+        target_topic = topics_info[config.source_stream_index]['topic']
+    elif topics_info:
+        # Match by camera name index if multiple topics
+        digits = ''.join(filter(str.isdigit, config.camera_name))
+        cam_idx = (int(digits) - 2) if digits and int(digits) >= 2 else 0
+        if 0 <= cam_idx < len(topics_info):
+            target_topic = topics_info[cam_idx]['topic']
+        else:
+            target_topic = topics_info[0]['topic']
+
+    # Reference LiDAR bag: its first header stamp is the time origin of the frame times.
+    lidar_bag = Path(config.lidar_bag_path) if getattr(config, 'lidar_bag_path', '') else None
+    if lidar_bag is None or not lidar_bag.is_file():
+        cand_lidar_bags = list(source_p.parent.glob("LIDAR_*.bag")) or list(dataset_dir.glob("*.bag"))
+        lidar_bag = cand_lidar_bags[0] if cand_lidar_bags else None
+    ref_start_time = get_bag_start_time(lidar_bag) if lidar_bag else None
+    clock = bag_clock_conversion(lidar_bag, source_p) if lidar_bag else None
+    clock_shift = float(clock['shift_s']) if clock and ref_start_time is not None else 0.0
+    lidar_span = None
+    if clock and ref_start_time is not None and clock['lidar_start_s'] is not None:
+        lidar_span = (clock['lidar_start_s'] - FRAME_RANGE_TOLERANCE_S, clock['lidar_end_s'] + FRAME_RANGE_TOLERANCE_S)
+
     source_stat = source_p.stat()
     aux_sig_key = f"signature_{config.camera_name}"
     curr_sig = {
@@ -593,7 +785,10 @@ def extract_bag_auxiliary_frames(
         "fps": fps,
         "camera_name": config.camera_name,
         "rotation_deg": rotation_deg,
-        "version": 2,
+        "topic": target_topic,
+        "clock_shift_s": round(clock_shift, 6),
+        "lidar_span": [round(v, 3) for v in lidar_span] if lidar_span else None,
+        "version": 3,
     }
 
     manifest_path = images_root / "frames.json"
@@ -615,25 +810,8 @@ def extract_bag_auxiliary_frames(
             print(f"[*] Reusing completed bag frame extraction for '{config.camera_name}' ({len(extracted)} frames; cached).")
             return extracted, matched
 
-    # Identify target topic
-    topics_info = discover_bag_image_topics(source_p)
-    target_topic = None
-    if getattr(config, 'source_stream_index', None) is not None and 0 <= config.source_stream_index < len(topics_info):
-        target_topic = topics_info[config.source_stream_index]['topic']
-    elif topics_info:
-        # Match by camera name index if multiple topics
-        digits = ''.join(filter(str.isdigit, config.camera_name))
-        cam_idx = (int(digits) - 2) if digits and int(digits) >= 2 else 0
-        if 0 <= cam_idx < len(topics_info):
-            target_topic = topics_info[cam_idx]['topic']
-        else:
-            target_topic = topics_info[0]['topic']
-
-    # Find reference start time from LiDAR bag if available
-    ref_start_time = None
-    cand_lidar_bags = list(source_p.parent.glob("LIDAR_*.bag")) or list(dataset_dir.glob("*.bag"))
-    if cand_lidar_bags:
-        ref_start_time = get_bag_start_time(cand_lidar_bags[0])
+    if clock and clock['differs'] and ref_start_time is not None:
+        print(clock['message'])
 
     extracted: List[Path] = []
     timestamps: Dict[str, float] = {}
@@ -655,11 +833,24 @@ def extract_bag_auxiliary_frames(
         if not target_topic or target_topic not in conn_topics:
             raise RuntimeError(f"No valid image topic found in bag: {source_p}")
 
+        # A changed topic, clock or time range yields fewer or other frames: drop this camera's
+        # earlier extraction so no stale image or timestamp survives beside the new ones.
+        prefix = f"{config.camera_name}/"
+        for key in [k for k in existing_timestamps if k.startswith(prefix)]:
+            del existing_timestamps[key]
+        for stale in cam_dir.glob("frame_*.jpg"):
+            stale.unlink()
+
         connections = [conn_topics[target_topic]]
         frame_idx = 1
+        seen = outside = 0
         for c, _, raw in reader.messages(connections=connections):
             msg = reader.deserialize(raw, c.msgtype)
-            t = stamp(msg)
+            t = stamp(msg) + clock_shift   # on the LiDAR header clock
+            seen += 1
+            if lidar_span is not None and not (lidar_span[0] <= t <= lidar_span[1]):
+                outside += 1   # no trajectory there: the frame cannot be placed or coloured
+                continue
             if first_t is None:
                 first_t = t
             if t - last_t < min_interval:
@@ -688,6 +879,13 @@ def extract_bag_auxiliary_frames(
             timestamps[rel_name] = float(t_val)
             extracted.append(frame_path)
             frame_idx += 1
+        if outside:
+            print(f"[*] {config.camera_name}: {outside} of {seen} frames fall outside the LiDAR bag's time range "
+                  f"and were skipped ({frame_idx - 1} kept)")
+        if seen and not extracted:
+            raise RuntimeError(f"No frame of {target_topic} overlaps the LiDAR bag time range "
+                               f"({seen} frames, all outside): the bags are not from the same capture or "
+                               f"their clocks cannot be related")
 
     existing_timestamps.update(timestamps)
     existing_data[aux_sig_key] = curr_sig

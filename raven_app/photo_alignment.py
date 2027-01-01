@@ -104,7 +104,7 @@ def _unproject(params, px):
     return np.stack([u * s, v * s, np.cos(theta)], 1), ok
 
 
-def lens_shutter_maps(camera, motion, inverse):
+def lens_shutter_maps(camera, motion, inverse, *, precomputed_grid=None):
     """(map_x, map_y) that take the rolling shutter out of a photo: where each pixel of the still photo is found in
     the one that was read row by row. Same lens, same size. `motion` and `inverse` as for `shutter_maps`."""
     import cv2
@@ -112,9 +112,12 @@ def lens_shutter_maps(camera, motion, inverse):
     from raven_app.openmvs_dense import equidistant_project
     _, w, h, params = camera
     readout, omega, speed = motion
-    gw, gh = max(8, w // GRID_STEP), max(8, h // GRID_STEP)
-    gx, gy = np.meshgrid((np.arange(gw) + 0.5) * w / gw, (np.arange(gh) + 0.5) * h / gh)
-    rays, ok = _unproject(params, np.column_stack([gx.ravel(), gy.ravel()]))
+    if precomputed_grid is not None:
+        rays, ok, gw, gh = precomputed_grid
+    else:
+        gw, gh = max(8, w // GRID_STEP), max(8, h // GRID_STEP)
+        gx, gy = np.meshgrid((np.arange(gw) + 0.5) * w / gw, (np.arange(gh) + 0.5) * h / gh)
+        rays, ok = _unproject(params, np.column_stack([gx.ravel(), gy.ravel()]))
     near = equidistant_project(rays, inverse.shape[0])[0].astype(np.float32).reshape(gh, gw, 2)
     inv = cv2.remap(cv2.medianBlur(inverse, 5), near[..., 0], near[..., 1], cv2.INTER_LINEAR,
                     borderMode=cv2.BORDER_REPLICATE).ravel()
@@ -142,9 +145,10 @@ def _link(source, target):
         shutil.copy2(source, target)
 
 
-def _signature(dataset_dir, cameras, images, masks_dir):
+def _signature(dataset_dir, cameras, images, masks_dir, include_images=None):
     """Changes whenever the alignment or a file of its photo and mask trees could come out differently."""
-    h = hashlib.sha1(json.dumps([VERSION, cameras, str(masks_dir)], sort_keys=True).encode())
+    inc = sorted(str(n).replace('\\', '/') for n in include_images) if include_images is not None else None
+    h = hashlib.sha1(json.dumps([VERSION, cameras, str(masks_dir), inc], sort_keys=True).encode())
     for name, camera_id, R, C in images:
         h.update(name.encode() + np.round(np.r_[camera_id, np.ravel(R), C], 9).tobytes())
     tracks = [f for f in (dataset_dir / 'sparse/0/images.bin', dataset_dir / 'sparse/images.bin') if f.is_file()][:1]
@@ -161,15 +165,22 @@ def _lidar_points(dataset_dir):
     return load_pcd(active_slam_dir(dataset_dir) / 'pcd' / 'all_raw_points.pcd', return_mask=True)[0]
 
 
-def _write_photos(dataset_dir, out, cameras, images, shutter, masks_dir, lidar_xyz):
+def _write_photos(dataset_dir, out, cameras, images, shutter, masks_dir, lidar_xyz, *, include_images=None):
     """The photo and mask trees. Returns how many photos had their rolling shutter removed."""
     import cv2
     from raven_app.dense_fusion import _voxel_thin
     from raven_app.openmvs_dense import _read_image
     written = set()
+    include_set = {str(n).replace('\\', '/') for n in include_images} if include_images is not None else None
     if shutter is not None:
         lidar = np.asarray(lidar_xyz, np.float64)
-        surface = lidar[_voxel_thin(lidar, 0.05)]
+        surface = np.asarray(lidar[_voxel_thin(lidar, 0.15)], np.float32)
+        grids = {}
+        for cid, (_, w, h, params) in cameras.items():
+            gw, gh = max(8, w // GRID_STEP), max(8, h // GRID_STEP)
+            gx, gy = np.meshgrid((np.arange(gw) + 0.5) * w / gw, (np.arange(gh) + 0.5) * h / gh)
+            rays, ok = _unproject(params, np.column_stack([gx.ravel(), gy.ravel()]))
+            grids[cid] = (rays, ok, gw, gh)
 
         def resample(k):
             name, camera_id, R, C = images[k]
@@ -177,7 +188,10 @@ def _write_photos(dataset_dir, out, cameras, images, shutter, masks_dir, lidar_x
             _, w, h, _ = cameras[camera_id]
             if photo.shape[:2] != (h, w):
                 return
-            mx, my = lens_shutter_maps(cameras[camera_id], shutter[k], pr.inverse_range(surface, R, C))
+            mx, my = lens_shutter_maps(
+                cameras[camera_id], shutter[k], pr.inverse_range(surface, R, C),
+                precomputed_grid=grids[camera_id],
+            )
 
             def save(tree, file, ending, pixels, how, *options):
                 target = out / tree / file
@@ -190,12 +204,17 @@ def _write_photos(dataset_dir, out, cameras, images, shutter, masks_dir, lidar_x
                 keep = _read_image(mask, cv2.IMREAD_UNCHANGED)
                 if keep.shape[:2] != (h, w):       # a photo and its mask move together or not at all
                     return
-                save('masks', f'{name}.png', '.png', keep, cv2.INTER_NEAREST)
-            save('images', name, '.jpg', photo, cv2.INTER_LANCZOS4, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+                save('masks', f'{name}.png', '.png', keep, cv2.INTER_NEAREST, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            save('images', name, '.jpg', photo, cv2.INTER_CUBIC, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
             written.add(name)
 
-        with ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 1)) as pool:
-            list(pool.map(resample, [k for k in range(len(images)) if shutter[k] is not None]))
+        targets = [
+            k for k in range(len(images))
+            if shutter[k] is not None and (include_set is None or images[k][0].replace('\\', '/') in include_set)
+        ]
+        if targets:
+            with ThreadPoolExecutor(max_workers=min(12, os.cpu_count() or 1, len(targets))) as pool:
+                list(pool.map(resample, targets))
     for tree, source in (('images', dataset_dir / 'images'), ('masks', masks_dir)):
         for path in source.rglob('*') if source is not None else ():
             target = out / tree / path.relative_to(source)
@@ -218,7 +237,7 @@ def _load(out, signature):
         return None
 
 
-def align_photos(dataset_dir, calib_path, fps, dt_sync, masks_dir=None, log=print):
+def align_photos(dataset_dir, calib_path, fps, dt_sync, masks_dir=None, log=print, *, include_images=None):
     """`AlignedPhotos` of the run, or None when its photos are used as they are (the reason is logged)."""
     from raven_app.workflow import timelapse_alignment_dt
     dataset_dir = Path(dataset_dir)
@@ -235,7 +254,7 @@ def align_photos(dataset_dir, calib_path, fps, dt_sync, masks_dir=None, log=prin
         if not images:
             log('[*] Photo alignment skipped: it needs fisheye photos and their calibration')
             return None
-        signature = _signature(dataset_dir, cameras, images, masks_dir)
+        signature = _signature(dataset_dir, cameras, images, masks_dir, include_images=include_images)
         ready = _load(out, signature)
         if ready is not None:
             log(f"[+] Photo alignment: the aligned photos of this run are ready ({ready.report['held_out_px']:.2f} px)")
@@ -257,7 +276,10 @@ def align_photos(dataset_dir, calib_path, fps, dt_sync, masks_dir=None, log=prin
         log('[*] Photo alignment: taking the rolling shutter out of the photos...' if shutter else
             '[*] Photo alignment: without a known motion the photos keep their pixels')
         report['photos'] = len(images)
-        report['rolling_shutter_removed'] = _write_photos(dataset_dir, out, cameras, images, shutter, masks_dir, lidar)
+        report['rolling_shutter_removed'] = _write_photos(
+            dataset_dir, out, cameras, images, shutter, masks_dir, lidar,
+            include_images=include_images,
+        )
         (out / 'alignment.json').write_text(json.dumps({
             'version': VERSION, 'signature': signature, 'report': report, 'masks': masks_dir is not None,
             'cameras': {f'cam{c - 1}': list(cameras[c]) for c in cameras},

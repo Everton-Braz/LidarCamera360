@@ -29,7 +29,7 @@ _BACKWARD = np.array([[0, 0, -1], [1, 0, 0], [0, -1, 0]], dtype=float)
 
 # How each scanner holds its LiDAR body relative to an upright camera (roll, pitch, yaw in
 # degrees, 'xyz' extrinsic), measured on the validated Raven and Eagle profiles.
-SCANNER_TILT_DEG = {'raven': (-31.0, 0.0, 0.0), 'eagle': (0.0, -30.0, 0.0), 'generic': (0.0, 0.0, 0.0)}
+SCANNER_TILT_DEG = {'raven': (-31.0, 0.0, 0.0), 'raven_max': (-31.0, 0.0, 0.0), 'eagle': (0.0, -30.0, 0.0), 'generic': (0.0, 0.0, 0.0)}
 
 _X4_FISHEYE = {'fx': 1080.0, 'fy': 1080.0, 'cx': 1920.0, 'cy': 1920.0, 'k1': 0.083, 'k2': -0.0295,
                'p1': 0.0, 'p2': 0.0, 'k3': 0.0109, 'k4': -0.00278, 'sx1': 0.0, 'sy1': 0.0}

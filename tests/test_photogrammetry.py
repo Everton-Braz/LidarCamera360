@@ -346,3 +346,57 @@ def test_no_sky_is_claimed_where_the_lidar_sees_everything_or_nothing():
     ceiling = np.column_stack([x, y, np.full(x.size, 2.0)])
     assert not od.sky_mask(photo, R, np.zeros(3), np.vstack([surface, ceiling]), rays, theta).any()
     assert not od.sky_mask(photo, R, np.zeros(3), np.zeros((0, 3)), rays, theta).any()
+
+
+def test_lidar_views_reuses_zbuffers_and_matches_fresh_call():
+    rng = np.random.default_rng(7)
+    xyz = rng.uniform([-8, -8, 1.0], [8, 8, 12.0], (400, 3))
+    occ = rng.uniform([-8, -8, 1.0], [8, 8, 12.0], (800, 3))
+    images = [
+        ('cam0/0.jpg', 1, np.eye(3), np.array([0.0, 0.0, 0.0])),
+        ('cam0/1.jpg', 1, np.eye(3), np.array([1.5, 0.0, 0.2])),
+        ('cam1/2.jpg', 2, np.eye(3), np.array([-1.0, 0.5, 0.0])),
+    ]
+    masks = [np.ones((od.VIS_SIZE, od.VIS_SIZE), bool) for _ in images]
+    masks[1][:, :100] = False
+    specs = {
+        1: {'kind': 'fisheye', 'width': 512, 'height': 512, 'fx': 146.0, 'fy': 146.0, 'cx': 255.5, 'cy': 255.5},
+        2: {'kind': 'pinhole', 'width': 512, 'height': 384, 'fx': 300.0, 'fy': 300.0, 'cx': 255.5, 'cy': 191.5},
+    }
+    masks[2] = np.ones((384, 512), bool)
+
+    views_fresh, zbufs = od.lidar_views(xyz, images, masks, occ, max_views=3, camera_specs=specs, return_zbuffers=True)
+    assert len(zbufs) == len(images)
+    views_reused = od.lidar_views(xyz, images, masks, None, max_views=3, camera_specs=specs, zbuffers=zbufs)
+    np.testing.assert_array_equal(views_fresh, views_reused)
+
+    # Empty xyz with return_zbuffers works cleanly
+    empty_views, empty_z = od.lidar_views(np.zeros((0, 3)), images, masks, occ, max_views=3, return_zbuffers=True)
+    assert empty_views.shape == (0, 3) and len(empty_z) == len(images)
+
+
+def test_openmvs_densify_presets_and_gpu_flag(tmp_path, monkeypatch):
+    assert od.DENSIFY_PRESETS['balanced'] == (6, 1)
+    assert od.DENSIFY_PRESETS['high'] == (8, 2)
+    seen_cmds = []
+
+    def fake_monitored(cmd, work, **kwargs):
+        seen_cmds.append(cmd)
+        (work / 'dense.ply').write_bytes(b'ply\n')
+        return 0
+
+    monkeypatch.setattr(od, 'run_openmvs_monitored', fake_monitored)
+    od.run_openmvs(tmp_path / 'DensifyPointCloud.exe', tmp_path, 1664,
+                   neighbors=od.DENSIFY_PRESETS['balanced'][0],
+                   geometric_iters=od.DENSIFY_PRESETS['balanced'][1],
+                   log=lambda *_: None)
+    od.run_openmvs(tmp_path / 'DensifyPointCloud.exe', tmp_path, 2496,
+                   neighbors=od.DENSIFY_PRESETS['high'][0],
+                   geometric_iters=od.DENSIFY_PRESETS['high'][1],
+                   log=lambda *_: None)
+    assert seen_cmds[0][seen_cmds[0].index('--gpu-device') + 1] == '-1'
+    assert seen_cmds[0][seen_cmds[0].index('--number-views') + 1] == '6'
+    assert seen_cmds[0][seen_cmds[0].index('--geometric-iters') + 1] == '1'
+    assert seen_cmds[1][seen_cmds[1].index('--gpu-device') + 1] == '-1'
+    assert seen_cmds[1][seen_cmds[1].index('--number-views') + 1] == '8'
+    assert seen_cmds[1][seen_cmds[1].index('--geometric-iters') + 1] == '2'

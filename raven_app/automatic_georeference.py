@@ -43,9 +43,10 @@ def automatic_georeference(insv_path, deliverables_dir, candidate_clouds=None,
     selected = tuple(dict.fromkeys(str(x).lower().lstrip('.') for x in formats))
     if not selected or any(x not in FORMATS for x in selected):
         raise ValueError(f'geo formats must be selected from {FORMATS}')
-    gps = gps_info or calculate_insv_gps(insv_path)
+    gps = gps_info if gps_info is not None else calculate_insv_gps(insv_path)
     if not gps.get('records'):
-        report = {'status': 'skipped', 'reason': 'no_valid_gps', 'quality': 'location_anchor_only', 'outputs': []}
+        report = {'status': 'skipped', 'reason': 'no_valid_gps', 'quality': 'location_anchor_only', 'outputs': [],
+                  'detail': gps.get('reason') or '', 'source_gps': gps.get('source_gps'), 'counts': gps.get('counts')}
         (out / 'automatic_georeference_report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
         return report
     sources = [Path(p) for p in (candidate_clouds or [])]
@@ -101,10 +102,14 @@ def automatic_georeference(insv_path, deliverables_dir, candidate_clouds=None,
     # guessed/unspecified vertical datum into automatic deliverable metadata.
     horizontal_crs_info = {'horizontal_crs': gps['crs_info']['horizontal_crs']}
     geojson = export_geojson(geo_dir, gps_records=gps['records'], cloud_bounds_utm=bounds, crs_info=horizontal_crs_info) if 'geojson' in selected else {}
-    gps_summary = {k: gps[k] for k in ('source_insv', 'total_fixes', 'duration_seconds', 'total_distance_m',
+    gps_summary = {k: gps[k] for k in ('source_insv', 'source_gps', 'source_kind', 'best_quality', 'rtk',
+                                       'total_fixes', 'duration_seconds', 'total_distance_m',
                                        'mean_wgs84', 'bounding_box_wgs84') if k in gps}
     report = {'status': 'complete', 'quality': transform['quality'], 'north_status': transform['north_status'],
-              'validation': transform['validation'], 'north': north, 'source_insv': str(Path(insv_path).resolve()), 'transform': transform,
+              'validation': transform['validation'], 'north': north,
+              'source_insv': str(Path(insv_path).resolve()) if insv_path else gps.get('source_insv'),
+              'source_gps': gps.get('source_gps') or gps.get('source_insv'),
+              'transform': transform,
               'outputs': exported, 'geojson': geojson, 'gps_summary': gps_summary}
     (out / 'automatic_georeference_report.json').write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + '\n', encoding='utf-8')
     return report
